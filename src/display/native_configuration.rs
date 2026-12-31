@@ -10,7 +10,7 @@ use crate::{
         drm_commit_coordinator::DrmCommitStatus,
         drm_output_configuration::{
             ConfigurationChange, ConfigurationRoute, GroupedConfigurationResult,
-            execute_configuration, validate_configuration,
+            execute_configuration_with_forward, validate_configuration,
         },
         drm_output_frames::PreparedDriverConfiguration,
         gbm_surface::{DrmGbmSurface, GbmSurfaceOptions},
@@ -247,6 +247,14 @@ impl NativeBackendSession {
         changes: &[NativeModeChange],
         options: NativeConfigurationOptions,
     ) -> GroupedConfigurationResult {
+        self.configure_native_modes_with_forward(changes, options, &|| true)
+    }
+    pub(crate) fn configure_native_modes_with_forward(
+        &self,
+        changes: &[NativeModeChange],
+        options: NativeConfigurationOptions,
+        admit: &dyn Fn() -> bool,
+    ) -> GroupedConfigurationResult {
         if self.runtime.is_stopped() {
             return failed(
                 DrmCommitStatus::PreparationFailed,
@@ -256,7 +264,7 @@ impl NativeBackendSession {
         // Capture the issuing owners before capture cancellation, which
         // can synchronously deliver application or session notifications.
         let valid = self.runtime.configuration_authority();
-        if !valid() {
+        if !valid() || !admit() {
             return failed(
                 DrmCommitStatus::Invalidated,
                 "native configuration authority unavailable",
@@ -270,11 +278,12 @@ impl NativeBackendSession {
             }
             self.runtime.invalidate_capture_outputs();
         }
-        let result = configure_output_targets(
+        let result = configure_output_targets_with_forward(
             &self.runtime.outputs,
             changes,
             options,
             valid,
+            admit,
             |head, change, route, park, options| {
                 self.prepare_native_change(head, change, route, park, options)
             },
@@ -293,6 +302,22 @@ pub fn configure_output_targets(
     changes: &[NativeModeChange],
     options: NativeConfigurationOptions,
     valid: impl Fn() -> bool,
+    prepare: impl FnMut(
+        &NativeBoundHead,
+        &NativeModeChange,
+        ConfigurationRoute,
+        bool,
+        NativeConfigurationOptions,
+    ) -> Result<PreparedNativeMode, DrmCommitStatus>,
+) -> GroupedConfigurationResult {
+    configure_output_targets_with_forward(outputs, changes, options, valid, || true, prepare)
+}
+pub(crate) fn configure_output_targets_with_forward(
+    outputs: &NativeInitialOutputs,
+    changes: &[NativeModeChange],
+    options: NativeConfigurationOptions,
+    valid: impl Fn() -> bool,
+    admit: impl Fn() -> bool,
     mut prepare: impl FnMut(
         &NativeBoundHead,
         &NativeModeChange,
@@ -302,8 +327,11 @@ pub fn configure_output_targets(
     ) -> Result<PreparedNativeMode, DrmCommitStatus>,
 ) -> GroupedConfigurationResult {
     use DrmCommitStatus::*;
-    if !valid() {
-        return failed(Invalidated, "native topology or session changed");
+    if !valid() || !admit() {
+        return failed(
+            Invalidated,
+            "native topology, session, or forward admission changed",
+        );
     }
     let available_heads = outputs.heads();
     let readers = match required_readers(&available_heads, changes) {
@@ -349,8 +377,11 @@ pub fn configure_output_targets(
     }
     let mut prepared = Vec::new();
     for ((head, change), (route, park)) in heads.iter().zip(changes).zip(routes.iter().zip(parks)) {
-        if !valid() {
-            return failed(Invalidated, "native topology or session changed");
+        if !valid() || !admit() {
+            return failed(
+                Invalidated,
+                "native topology, session, or forward admission changed",
+            );
         }
         if readers.iter().any(|reader| !reader.available()) {
             return failed(
@@ -397,7 +428,8 @@ pub fn configure_output_targets(
         }
         locked.push(lock);
     }
-    let mut result = execute_configuration(requests, options.test_only, &valid);
+    let mut result =
+        execute_configuration_with_forward(requests, options.test_only, &valid, &admit);
     if !options.test_only {
         // Compensation uses its own acknowledged fixed atomic property
         // even when the overall transaction failed and old buffers remain

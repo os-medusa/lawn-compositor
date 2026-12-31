@@ -66,6 +66,8 @@ struct Device {
     reject: Cell<bool>,
     next_blob: Cell<Option<u32>>,
     ops: RefCell<Vec<FileOp>>,
+    after_disable: Cell<Option<Box<dyn FnOnce()>>>,
+    after_commit: Cell<Option<Box<dyn FnOnce()>>>,
 }
 impl DrmFramebufferDevice for Device {
     fn prime_fd_to_handle(&self, _: BorrowedFd<'_>) -> Option<u32> {
@@ -103,10 +105,10 @@ impl DrmFramebufferDevice for Device {
                 .iter()
                 .any(|p| p.object_id == object && p.property_id == property && p.value == 0)
         };
-        if request.flags() & drm_ffi::DRM_MODE_ATOMIC_TEST_ONLY == 0
+        let is_disable = request.flags() & drm_ffi::DRM_MODE_ATOMIC_TEST_ONLY == 0
             && zero(CRTC, 21)
-            && zero(CONNECTOR, 22)
-        {
+            && zero(CONNECTOR, 22);
+        if is_disable {
             self.ops.borrow_mut().push(FileOp::Disable);
         }
         let receipt = request
@@ -115,6 +117,17 @@ impl DrmFramebufferDevice for Device {
         self.log
             .borrow_mut()
             .push((self.index, token, receipt.is_some()));
+        if receipt.is_some()
+            && is_disable
+            && let Some(after) = self.after_disable.take()
+        {
+            after();
+        }
+        if receipt.is_some()
+            && let Some(after) = self.after_commit.take()
+        {
+            after();
+        }
         receipt
     }
 }
@@ -128,6 +141,16 @@ impl Drop for Storage {
 type CaptureHook = Rc<Cell<Option<Box<dyn FnOnce()>>>>;
 struct Host(Rc<Cell<usize>>, CaptureHook);
 impl OutputDrawHost for Host {
+    fn can_replace_composited_target(&self) -> bool {
+        true
+    }
+    // The fixture renderer always supplies its own recorded frame; this
+    // substitutes allocation/target only, not native reservation or KMS.
+    fn replace_composited_target(
+        &mut self,
+        _: Box<dyn crate::backend::drm::scene_output_host::CompositedTarget>,
+    ) {
+    }
     fn capture_transition(
         &mut self,
         _: bool,
@@ -217,6 +240,8 @@ impl Card {
                 reject: Cell::new(false),
                 next_blob: Cell::new(Some(101)),
                 ops: RefCell::default(),
+                after_disable: Cell::default(),
+                after_commit: Cell::default(),
             }),
             source,
         }
@@ -759,17 +784,17 @@ fn initial_commit_driver_busy_preserves_earlier_live_service() {
     initial_plan_with_pending_disable(ConfigureMode::Commit, false);
 }
 
-#[test]
-fn initial_idle_test_and_commit_plan_the_same_native_modeset() {
-    use crate::display::{
-        display_types::{
-            DisplayConfiguration, DisplayConfigurationBase, DisplayMode, DisplayRequest,
-            DisplaySnapshot,
-        },
-        native_exact_configuration::plan_exact_native_configuration,
+fn exact_request_for(
+    head: &NativeBoundHead,
+) -> (
+    HardwareSnapshot,
+    crate::display::display_types::DisplayConfiguration,
+    smithay::reexports::drm::control::Mode,
+) {
+    use crate::display::display_types::{
+        DisplayConfiguration, DisplayConfigurationBase, DisplayMode, DisplayRequest,
+        DisplaySnapshot,
     };
-    let card = Card::new(0, Default::default());
-    let head = Rc::new(card.head(Default::default()));
     let id = DisplayId::new(head.output.binding.model().display_id);
     // Real head starts disabled. Request a valid, advertised timing so the
     // successful plan is nonempty and the driver/color facts affect its contents.
@@ -820,6 +845,16 @@ fn initial_idle_test_and_commit_plan_the_same_native_modeset() {
         }],
         ..Default::default()
     };
+    (hardware, request, native)
+}
+
+#[test]
+fn initial_idle_test_and_commit_plan_the_same_native_modeset() {
+    use crate::display::native_exact_configuration::plan_exact_native_configuration;
+    let card = Card::new(0, Default::default());
+    let head = Rc::new(card.head(Default::default()));
+    let (hardware, request, native) = exact_request_for(&head);
+    let id = request.primary.clone();
     for mode in [ConfigureMode::TestOnly, ConfigureMode::Commit] {
         let states = initial_native_output_states(std::slice::from_ref(&head), mode).unwrap();
         let plan = plan_exact_native_configuration(
@@ -840,4 +875,564 @@ fn initial_idle_test_and_commit_plan_the_same_native_modeset() {
         assert_eq!(change.reference_white, 203);
     }
     assert!(card.device.log.borrow().is_empty());
+}
+
+#[test]
+fn lifecycle_change_in_live_facts_rejects_modeset_and_logical_noop_but_preserves_prior_disable() {
+    use crate::{
+        display::{
+            native_display_delegate::{ConfigureOperation, PowerState},
+            native_exact_configuration::NativeColorPowerPolicy,
+        },
+        session::{session_controller::SessionController, session_state::SessionState},
+    };
+    for noop in [false, true] {
+        let card = Card::new(0, Default::default());
+        let hook = CaptureHook::default();
+        let head = Rc::new(card.head_with_capture_hook(Default::default(), hook.clone()));
+        let heads = std::slice::from_ref(&head);
+        let (hardware, request, native) = exact_request_for(&head);
+        head.config.borrow_mut().mode = native;
+        let runtime = &head.output.runtime;
+        assert!(runtime.enable().unwrap());
+        card.flip(&head, 1);
+        let mut policy = NativeColorPowerPolicy::default();
+        if !noop {
+            policy
+                .power_states
+                .insert(request.primary.clone(), PowerState::Off);
+        }
+        let session = SessionController::new(None, None, SessionState::Active);
+        let origin = || ConfigureOperation::capture(Some(&Rc::downgrade(&session)));
+        let operation = origin();
+        let plan = |mode, origin: &ConfigureOperation| {
+            policy.prepare_exact_plan(&hardware, None, &request, heads, mode, origin)
+        };
+        let disable = runtime.clone();
+        hook.set(Some(Box::new(move || disable.disable())));
+        assert!(runtime.capture_transition(&mut |_| {}).is_err());
+        let s = session.clone();
+        card.device.after_disable.set(Some(Box::new(move || {
+            s.set_sleeping(true);
+            s.set_sleeping(false);
+        })));
+        let (_, tested) = plan(ConfigureMode::TestOnly, &operation).unwrap();
+        assert_eq!(tested.changes.is_empty(), noop);
+        let before = card.device.log.borrow().len();
+        let err = plan(ConfigureMode::Commit, &operation)
+            .err()
+            .expect("stale live facts");
+        assert_eq!(err.code, DisplayErrorCode::StaleConfiguration);
+        assert_eq!(card.device.log.borrow().len(), before + 1);
+        assert_eq!(card.device.log.borrow().last(), Some(&(0, 0, true)));
+        assert!(plan(ConfigureMode::Commit, &origin()).is_ok());
+        card.main.event_loop().dispatch().unwrap();
+        assert_eq!(card.device.log.borrow().len(), before + 1);
+        assert_eq!(
+            card.device
+                .ops
+                .borrow()
+                .iter()
+                .filter(|op| **op == FileOp::Disable)
+                .count(),
+            1
+        );
+    }
+}
+
+mod terminal_reprobe_rescue {
+    use super::*;
+    use crate::{
+        backend::{
+            drm::{
+                composited_buffer::CompositedBuffer,
+                drm_commit_coordinator::DrmCommitStatus,
+                scene_output_host::{CompositedTarget, PreparedCompositedTarget},
+            },
+            session::session::{DeviceId, OpenedDevice, Session},
+        },
+        core::native_session_runtime::{NativeSessionContext, NativeSessionRuntime},
+        display::{
+            callback_native_display_delegate::CallbackNativeDisplayDelegate,
+            display_configurator::DisplayConfigurator,
+            display_manager::DisplayManager,
+            display_types::*,
+            native_configuration::{PreparedNativeMode, configure_output_targets_with_forward},
+            native_exact_configuration::NativeColorPowerPolicy,
+            native_fallback_configuration::configure_with_fallback,
+            native_reprobe_rescue::{ReprobeReceipt, configure_reprobe_rescue},
+        },
+        input::{input_manager::InputManager, seat::Seat},
+        render::egl_renderer::EglRenderer,
+        session::{session_controller::SessionController, session_state::SessionState},
+        wm::window_manager::WindowManager,
+    };
+    use lawn_toolkit::base::signal::Signal;
+    use std::{os::fd::OwnedFd, path::Path};
+
+    #[derive(Default)]
+    struct RecordingSeat(Signal<bool>);
+    impl Session for RecordingSeat {
+        fn seat_name(&self) -> String {
+            "seat0".into()
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        fn open_device(&self, _: &Path) -> Option<OpenedDevice> {
+            None
+        }
+        fn close_device(&self, _: DeviceId) {}
+        fn open_device_owned(&self, _: &Path) -> Result<(DeviceId, OwnedFd), i32> {
+            Err(libc::ENODEV)
+        }
+        fn close_device_owned(&self, _: DeviceId, _: OwnedFd) {}
+        fn with_device_fd(&self, _: DeviceId, _: &mut dyn FnMut(BorrowedFd<'_>)) -> bool {
+            false
+        }
+        fn switch_session(&self, _: i32) {}
+        fn active_changed(&self) -> &Signal<bool> {
+            &self.0
+        }
+    }
+    struct Target;
+    impl CompositedTarget for Target {
+        fn begin(&mut self, _: &mut EglRenderer) -> bool {
+            false
+        }
+        fn finish(&mut self, _: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
+            (false, None)
+        }
+    }
+
+    struct Fixture {
+        cards: [Card; 2],
+        log: Log,
+        session: Rc<SessionController>,
+        runtime: Rc<NativeSessionRuntime>,
+        policy: Rc<RefCell<NativeColorPowerPolicy>>,
+        hardware: HardwareSnapshot,
+        request: DisplayConfiguration,
+        after_test: CaptureHook,
+        _delegate: Rc<CallbackNativeDisplayDelegate>,
+        configurator: Rc<DisplayConfigurator>,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let log = Log::default();
+            let cards = [Card::new(0, log.clone()), Card::new(1, log.clone())];
+            // Empty real native driver owners: no lit frame, no old BO.
+            let heads = cards.each_ref().map(|c| c.head(Default::default()));
+            let mut parts = heads.iter().map(exact_request_for);
+            let (mut hardware, mut request, _) = parts.next().unwrap();
+            let (mut other, other_request, _) = parts.next().unwrap();
+            other.displays[0].persistent_key = "second".into();
+            other.displays[0].port_key = "DP-2".into();
+            other.displays[0].connector_name = "DP-2".into();
+            hardware.displays.extend(other.displays);
+            request.displays.extend(other_request.displays);
+            request.placements.push(DisplayPlacement {
+                display: DisplayId::new("head1"),
+                parent: DisplayId::new("head0"),
+                edge: LayoutEdge::Right,
+                offset: 0,
+            });
+            request.allow_mode_fallback = true;
+            let outputs = Rc::new(NativeInitialOutputs::new(heads.into_iter().collect()));
+            let manager = Rc::new(DisplayManager::default());
+            assert!(manager.install_hardware(hardware.clone(), None));
+            let revision = 1;
+            request.base.applied_revision = revision;
+            assert!(manager.install_applied(
+                AppliedConfiguration {
+                    compositor_instance_id: hardware.compositor_instance_id.clone(),
+                    topology_generation: hardware.topology_generation,
+                    revision,
+                    physical_displays: hardware.displays.clone(),
+                    ..Default::default()
+                },
+                None
+            ));
+            let scene = Rc::new(Scene::default());
+            let ev = cards[0].main.event_loop();
+            let compositor = SurfaceDispatcher::with_surface_container(ev.clone(), scene.root());
+            let seat = Seat::new();
+            let session = SessionController::new(None, None, SessionState::Active);
+            let runtime = NativeSessionRuntime::attach(
+                outputs,
+                NativeSessionContext {
+                    seat: Rc::new(RecordingSeat::default()),
+                    session: session.clone(),
+                    manager: manager.clone(),
+                    compositor: compositor.clone(),
+                    scene,
+                    window_manager: WindowManager::new(
+                        compositor.clone(),
+                        ev.clone(),
+                        Some(seat.clone()),
+                    ),
+                    input: InputManager::new(seat, compositor, ev.clone()),
+                    input_backend: None,
+                    scene_sync: None,
+                },
+            );
+            // Use the real binding/authority boundary of the native owner.
+            runtime.rebind_head_subscriptions();
+            assert!(runtime.configuration_authority()());
+            let policy = Rc::new(RefCell::new(NativeColorPowerPolicy::default()));
+            let after_test = CaptureHook::default();
+            let native = CallbackNativeDisplayDelegate::new(
+                ev,
+                hardware.clone(),
+                Some(&session),
+                Some(Rc::new({
+                    let runtime = runtime.clone();
+                    let manager = manager.clone();
+                    let policy = policy.clone();
+                    let after_test = after_test.clone();
+                    let ev = ev.clone();
+                    move |request, mode, operation| {
+                        let mut policy = policy.borrow_mut();
+                        let execute=|changes:&[crate::display::native_configuration::NativeModeChange],options,admit:&dyn Fn()->bool| {
+                        configure_output_targets_with_forward(&runtime.outputs,changes,options,runtime.configuration_authority(),admit,
+                            |head,change,_,park,_| {
+                                let prepare=head.output.runtime.inspect(|driver|{
+                                    let reservation=driver.reserve_configuration(change.mode,change.enabled,change.blanked,change.reference_white,None)?;
+                                    driver.complete_configuration(reservation,change.enabled.then(||CompositedBuffer{primary:PlaneContent{plane_id:PLANE,framebuffer_id:81,format:FORMAT,source_rect:Rect::from(SIZE),display_rect:Rect::from(SIZE),..Default::default()},storage:Box::new(Storage(Default::default()))}))
+                                }).ok().flatten().ok_or(DrmCommitStatus::PreparationFailed)?;
+                                Ok(PreparedNativeMode{driver:Some(prepare),target:change.enabled.then(||PreparedCompositedTarget::egl(Box::new(Target))),carried:None,park})
+                            })
+                    };
+                        let result = configure_reprobe_rescue(
+                            &runtime.outputs,
+                            || runtime.topology_epoch(),
+                            &manager,
+                            &mut policy,
+                            operation,
+                            request,
+                            mode,
+                            |policy, request, mode, proof| {
+                                policy.configure_exact_with(
+                                    &runtime.outputs,
+                                    || runtime.topology_epoch(),
+                                    &manager,
+                                    request,
+                                    mode,
+                                    operation,
+                                    Some(proof),
+                                    execute,
+                                )
+                            },
+                        )
+                        .unwrap_or_else(|| {
+                            let hardware = manager.hardware().unwrap();
+                            configure_with_fallback(
+                                &hardware,
+                                manager.applied().unwrap().revision,
+                                request,
+                                mode,
+                                |request, phase| {
+                                    policy.configure_exact_with(
+                                        &runtime.outputs,
+                                        || runtime.topology_epoch(),
+                                        &manager,
+                                        request,
+                                        phase,
+                                        operation,
+                                        None,
+                                        execute,
+                                    )
+                                },
+                                || operation.is_current(),
+                                || false,
+                            )
+                        });
+                        if mode == ConfigureMode::TestOnly
+                            && result.succeeded
+                            && let Some(hook) = after_test.take()
+                        {
+                            ev.post(move |_| hook());
+                        }
+                        result
+                    }
+                })),
+                None,
+            );
+            let configurator = DisplayConfigurator::new(native.clone());
+            Self {
+                cards,
+                log,
+                session,
+                runtime,
+                policy,
+                hardware,
+                request,
+                after_test,
+                _delegate: native,
+                configurator,
+            }
+        }
+        fn lose(&self, i: usize) {
+            self.cards[i].writer.send(&[1, 2, 3]).unwrap();
+            self.cards[i].main.event_loop().dispatch().unwrap();
+            assert!(self.cards[i].source.take_error().is_some());
+        }
+        fn apply(&self, probe: bool) -> ConfigurationResult {
+            let out = Rc::new(RefCell::new(None));
+            let done = out.clone();
+            let callback = Box::new(move |r| {
+                done.replace(Some(r));
+            });
+            if probe {
+                let proof = ReprobeReceipt::bound(
+                    &self.hardware,
+                    &self.runtime.outputs,
+                    self.runtime.topology_epoch(),
+                );
+                self.configurator.apply_reprobe(
+                    &self.hardware,
+                    1,
+                    &self.request,
+                    Some(proof),
+                    callback,
+                );
+            } else {
+                self.configurator
+                    .apply(&self.hardware, 1, &self.request, callback);
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while out.borrow().is_none() {
+                self.cards[0].main.event_loop().dispatch().unwrap();
+                assert!(Instant::now() < deadline);
+            }
+            out.take().unwrap()
+        }
+        fn enabled(&self, i: usize) -> bool {
+            self.runtime.outputs.heads()[i]
+                .output
+                .runtime
+                .inspect(|d| d.enabled())
+                .unwrap()
+        }
+        fn disables(&self, i: usize) -> usize {
+            self.cards[i]
+                .device
+                .ops
+                .borrow()
+                .iter()
+                .filter(|op| **op == FileOp::Disable)
+                .count()
+        }
+    }
+
+    #[test]
+    fn terminal_reprobe_rescue_real_posted_test_commit_and_eventful_healthy_frame() {
+        for terminal in [0, 1] {
+            let f = Fixture::new();
+            f.lose(terminal);
+            let result = f.apply(true);
+            assert!(result.succeeded && result.degraded, "{:?}", result.error);
+            let healthy = 1 - terminal;
+            let selected = result.selected.unwrap();
+            assert_eq!(selected.primary, DisplayId::new(format!("head{healthy}")));
+            assert!(selected.displays[healthy].enabled && !selected.displays[terminal].enabled);
+            assert!(selected.placements.is_empty() && selected.mirror_groups.is_empty());
+            assert!(f.enabled(healthy) && !f.enabled(terminal));
+            assert_eq!(f.disables(terminal), 1, "real acknowledged B disable");
+            assert!(f.log.borrow().contains(&(terminal, 0, true)));
+            let heads = f.runtime.outputs.heads();
+            heads[healthy]
+                .output
+                .runtime
+                .schedule_frame(Reason::Scene, true);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !f
+                .log
+                .borrow()
+                .iter()
+                .any(|(i, t, ok)| *i == healthy && *t != 0 && *ok)
+            {
+                f.cards[healthy].main.event_loop().dispatch().unwrap();
+                assert!(Instant::now() < deadline, "healthy next page flip");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let frame = heads[healthy]
+                .output
+                .runtime
+                .inspect(|driver| driver.frames().pending_frame())
+                .unwrap()
+                .expect("actual pending healthy frame");
+            f.cards[healthy].flip(&heads[healthy], frame);
+            assert!(
+                heads[healthy]
+                    .output
+                    .runtime
+                    .inspect(|driver| driver.frames().pending_frame() != Some(frame)
+                        && driver.token_for_frame(frame).is_none()
+                        && driver.frames().scanout_frame() == Some(frame))
+                    .unwrap(),
+                "matching page-flip receipt retires the token"
+            );
+            assert!(
+                !f.log
+                    .borrow()
+                    .iter()
+                    .any(|(i, t, _)| *i == terminal && *t != 0)
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_reprobe_rescue_does_not_apply_to_startup_user_or_removed_peer() {
+        let f = Fixture::new();
+        f.lose(1);
+        let baseline = f.cards.each_ref().map(|c| c.device.ops.borrow().len());
+        let result = f.apply(false);
+        assert!(!result.succeeded && !result.degraded);
+        assert_eq!(result.error.code, DisplayErrorCode::StaleConfiguration);
+        assert!(
+            result
+                .error
+                .message
+                .contains("ordinary configuration has no page-flip reader"),
+            "{:?}",
+            result.error
+        );
+        assert_eq!(
+            f.cards.each_ref().map(|c| c.device.ops.borrow().len()),
+            baseline
+        );
+        assert!(f.log.borrow().is_empty());
+        let f = Fixture::new();
+        f.lose(1);
+        f.cards[1].source.stop_removed_device();
+        let result = f.apply(true);
+        assert!(!result.succeeded && !result.degraded);
+        assert!(f.log.borrow().is_empty());
+        let f = Fixture::new();
+        f.lose(1);
+        f.policy.borrow_mut().startup_cover_showing = true;
+        let result = f.apply(true);
+        assert!(!result.succeeded && !result.degraded);
+        assert!(f.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn terminal_reprobe_rescue_requires_exactly_one_terminal_reader() {
+        let f = Fixture::new();
+        f.lose(0);
+        f.lose(1);
+        let result = f.apply(true);
+        assert!(!result.succeeded && !result.degraded);
+        assert!(f.log.borrow().is_empty());
+        let f = Fixture::new();
+        let result = f.apply(true);
+        assert!(
+            result.succeeded && !result.degraded,
+            "ordinary two-live-head restoration: {:?}",
+            result.error
+        );
+        assert!(f.enabled(0) && f.enabled(1));
+        assert_eq!(f.disables(0) + f.disables(1), 0);
+    }
+
+    #[test]
+    fn terminal_reprobe_rescue_commit_revalidates_lifecycle_reader_bound_head_and_power() {
+        for invalidation in 0..5 {
+            let f = Fixture::new();
+            f.lose(1);
+            let s = f.session.clone();
+            let runtime = f.runtime.clone();
+            let reader = f.cards[1].source.clone();
+            let a_reader = f.cards[0].source.clone();
+            let a_writer = f.cards[0].writer.try_clone().unwrap();
+            let a_loop = f.cards[0].main.event_loop().clone();
+            let policy = f.policy.clone();
+            f.after_test.set(Some(Box::new(move || match invalidation {
+                0 => {
+                    s.set_sleeping(true);
+                    s.set_sleeping(false);
+                }
+                1 => reader.stop_removed_device(),
+                2 => {
+                    let mut heads = runtime.outputs.heads();
+                    heads.reverse();
+                    runtime.outputs.replace_heads(heads);
+                    runtime.rebind_head_subscriptions();
+                }
+                3 => {
+                    policy.borrow_mut().power_states.insert(
+                        DisplayId::new("head0"),
+                        crate::display::native_display_delegate::PowerState::Off,
+                    );
+                }
+                4 => {
+                    a_writer.send(&[1, 2, 3]).unwrap();
+                    a_loop.dispatch().unwrap();
+                    assert!(a_reader.take_error().is_some());
+                }
+                _ => unreachable!(),
+            })));
+            let result = f.apply(true);
+            assert!(
+                !result.succeeded && result.error.code == DisplayErrorCode::StaleConfiguration,
+                "{invalidation}: {:?}",
+                result.error
+            );
+            assert!(
+                f.log.borrow().is_empty(),
+                "no COMMIT after proof revocation"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_reprobe_rescue_rejected_peer_disable_compensates_accepted_healthy_modeset() {
+        let f = Fixture::new();
+        f.lose(1);
+        let peer = f.cards[1].device.clone();
+        f.after_test
+            .set(Some(Box::new(move || peer.reject.set(true))));
+        let result = f.apply(true);
+        assert!(!result.succeeded);
+        assert!(!f.enabled(0) && !f.enabled(1));
+        assert_eq!(*f.log.borrow(), [(0, 0, true), (1, 0, false), (0, 0, true)]);
+        assert_eq!(f.disables(0), 1, "actual rollback A disable");
+    }
+
+    #[test]
+    fn terminal_reprobe_rescue_forward_loss_does_not_revoke_existing_rollback() {
+        let f = Fixture::new();
+        f.lose(1);
+        let peer = f.cards[1].source.clone();
+        f.cards[0]
+            .device
+            .after_commit
+            .set(Some(Box::new(move || peer.stop_removed_device())));
+        let result = f.apply(true);
+        assert!(!result.succeeded);
+        assert_eq!(*f.log.borrow(), [(0, 0, true), (0, 0, true)]);
+        assert_eq!(
+            f.disables(0),
+            1,
+            "actual rollback despite lost forward proof"
+        );
+        assert!(!f.enabled(0) && !f.enabled(1));
+    }
+
+    #[test]
+    fn terminal_reprobe_rescue_does_not_erase_accepted_disable_on_later_reader_state() {
+        let f = Fixture::new();
+        f.lose(1);
+        let peer = f.cards[1].source.clone();
+        f.cards[1]
+            .device
+            .after_commit
+            .set(Some(Box::new(move || peer.stop_removed_device())));
+        let result = f.apply(true);
+        assert!(result.succeeded && result.degraded, "{:?}", result.error);
+        assert!(f.enabled(0) && !f.enabled(1));
+        assert_eq!(f.disables(1), 1);
+        assert!(f.log.borrow().contains(&(1, 0, true)));
+    }
 }

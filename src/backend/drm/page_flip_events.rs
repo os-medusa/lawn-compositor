@@ -219,6 +219,12 @@ impl PageFlipAdmission {
     pub(crate) fn available(&self) -> bool {
         self.0.accepts_event_commits()
     }
+    pub(crate) fn terminal_loss(&self) -> bool {
+        self.0.loss_observable()
+    }
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
 }
 impl DrmPageFlipSource {
     pub fn new(event_loop: Rc<EventLoop>, fd: Rc<dyn AsFd>) -> io::Result<Self> {

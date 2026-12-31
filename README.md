@@ -145,6 +145,12 @@ cargo fmt --check
 cargo check --locked
 ```
 
+GPU clock management is left to the driver (default dynamic frequency/voltage
+scaling); Lawn has no forced AMDGPU PEAK mode or clock-release worker. VRR,
+frame pacing, damage tracking and the secure sleep barrier are independent of
+that policy. Hardware animation/power measurements use this default-clock
+baseline.
+
 See the historical [port status](docs/port-status.md) and [source inventory](docs/source-inventory.tsv); the pointer acceleration entries are superseded by the [licensing migration](docs/licensing.md).
 
 ### Application launcher shortcut

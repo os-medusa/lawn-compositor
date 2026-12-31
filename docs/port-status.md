@@ -2650,7 +2650,11 @@ callbacks. The real session bus, actual runtime service registration and
 physical DRM power/color programming remain to be verified in the integrated
 compositor. No user's displays, session settings or hardware were changed.
 
-## Stage 192 — Source GPU boost policy and AMDGPU context worker
+## Stage 192 — Source GPU boost policy and AMDGPU context worker (historical; removed)
+
+**Superseded:** Lawn no longer implements this worker, private AMDGPU pstate
+FFI, GPU-boost policy, or its power-profile listener. The descriptions below
+record the previous port, not an available runtime feature.
 
 | Source | Rust | Status |
 |---|---|---|
@@ -2964,11 +2968,12 @@ No physical DRM, HDR transition, or full session-to-DRM host verification.
 | Source | Rust | Status |
 |---|---|---|
 | e6f5c43 src/core/compositor_shell.cpp/.h (SecureScanoutPolicy) | src/core/session_policies.rs | Source weak runtime binding preserves blocked status and distinguishes Locking/Unlocking as fresh secure presentation phases. Runtime interface is ready for the full DisplayRuntime adapter; source secure frame core is exercised through real native output loop. |
-| Source GpuSleepPolicy and DrmBackend::setSleeping | src/core/session_policies.rs | Source session sleep observer forwards to optional real AmdgpuBoost worker via weak ownership; release settles before returning from sleep notification. |
-| Source session observer regressions | tests/drm_framebuffer.rs; tests/amdgpu_boost.rs | Fake KMS native event loop proves an old secure lock flip cannot complete Unlocking, new secure frame does. Mock pstate worker verifies release before session sleep returns, no peak while sleeping, reactivation on wake. |
+| Source GpuSleepPolicy and DrmBackend::setSleeping | retired GPU-specific observer | Historical optional GPU worker integration, now removed. Native sleep state, logind delay inhibitor and secure presentation retain their own owners. |
+| Source session observer regressions | tests/drm_framebuffer.rs; tests/session_services.rs | Fake KMS native event loop proves an old secure lock flip cannot complete Unlocking, new secure frame does. Logind delay fd remains owned until the secure presentation barrier, independent of GPU clocks. |
 
-Actual GPU pstate operations, full DRM DisplayRuntime HDR suspension and
-multi-output secure presentation aggregation remain unverified/pending.
+GPU pstate overrides are intentionally unsupported now. This historical
+stage did not qualify full DRM DisplayRuntime HDR suspension or multi-output
+secure presentation aggregation.
 
 ## Stage 218 — Source DisplayRuntime output frame token routing
 
@@ -3466,13 +3471,15 @@ requires those positive tests and does not silently skip them.
 - Software/native protocol tests and recording KMS fixtures are distinct from
   physical device test results. No stable release or hardware parity claim.
 
-Energy policy: the native AMDGPU worker remains inactive by default. A live
-read-only power-profiles owner must explicitly report non-degraded
-Performance; consecutive measured GPU-induced deadline misses are required,
-and activation is time-bounded with worker-side watchdog/cooldown. Unknown,
-power-saver, balanced, inactive and blocked states do not request PEAK.
-Pure policy/scheduler and worker fixtures are distinct from actual PPD/driver
-and battery measurements on a physical system.
+Energy policy: GPU clocks are managed by the driver and its normal dynamic
+voltage/frequency scaling. Lawn creates no AMDGPU PEAK/stable-pstate context,
+does not override power profiles, and never forces a clock on animation or a
+missed frame. Frame scheduling, adaptive queue depth, VRR, damage tracking and
+the measured timing counters are retained. Suspend still follows logind and
+the existing secure-presentation barrier, without a separate GPU worker
+release wait. This is the hardware-test baseline; animation cadence, actual
+GPU clocks and power must be measured on real devices before drawing
+performance/energy conclusions.
 
 ## Native-session integration checkpoint
 

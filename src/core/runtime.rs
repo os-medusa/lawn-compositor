@@ -191,10 +191,7 @@ impl NativeShell {
         common.windows.desks().set_tree_screenshotter(Some(
             capture.desk_screenshotter(&backend.runtime.outputs, &common.desk_overlays)?,
         ));
-        common.attach_native_auth(
-            backend.runtime.has_native_input(),
-            backend.backend.primary.boost_handle(),
-        )?;
+        common.attach_native_auth(backend.runtime.has_native_input())?;
         common
             .services
             .set_native_output_stats(&backend.runtime.outputs);

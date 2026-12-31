@@ -425,11 +425,7 @@ impl SessionRuntime {
     /// Native input must exist before starting a trusted login/lock owner.
     /// An ordinary compositing session without input can still run, but cannot
     /// promise an accessible lock screen. A greeter must fail closed.
-    pub(crate) fn attach_native_auth(
-        &self,
-        input_available: bool,
-        boost: Option<&Rc<crate::backend::drm::amdgpu_boost::AmdgpuBoost>>,
-    ) -> io::Result<()> {
+    pub(crate) fn attach_native_auth(&self, input_available: bool) -> io::Result<()> {
         if (self.options.login || self.options.recovery) && !input_available {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -473,20 +469,7 @@ impl SessionRuntime {
         // compositor startup explicitly continues without lock support.
         if let Ok(bus) = Connection::system() {
             if self.sleep_lock.borrow().is_none() {
-                let preparation = boost.map(|boost| {
-                    let weak = Rc::downgrade(boost);
-                    let ready: Rc<dyn Fn() -> bool> = Rc::new(move || {
-                        weak.upgrade()
-                            .is_none_or(|boost| boost.sleep_release_confirmed())
-                    });
-                    (ready, &boost.sleep_release_changed)
-                });
-                let monitor = SleepLock::start_native_with_display_preparation(
-                    &self.event_loop,
-                    &self.session,
-                    bus.clone(),
-                    preparation,
-                );
+                let monitor = SleepLock::start_native(&self.event_loop, &self.session, bus.clone());
                 if monitor.is_none() {
                     super::logging::cf_wayland().log(super::logging::LogLevel::Warning, |l| {
                         l.append("Native sleep notification subscription unavailable");

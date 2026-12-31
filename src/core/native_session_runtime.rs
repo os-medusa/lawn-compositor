@@ -2,10 +2,7 @@
 //! observers around the actual bound DRM output runtimes.
 use crate::{
     backend::{
-        drm::{
-            amdgpu_boost::AmdgpuBoost, drm_output_frames::OutputFrameEvent,
-            drm_output_runtime::DrmOutputRuntime,
-        },
+        drm::{drm_output_frames::OutputFrameEvent, drm_output_runtime::DrmOutputRuntime},
         input::libinput_backend::LibinputBackend,
         session::session::Session,
     },
@@ -13,7 +10,7 @@ use crate::{
     core::{
         client_work::ClientWorkScope,
         scene_sync::SceneSync,
-        session_policies::{GpuSleepPolicy, SecurePresentationRuntime, SecureScanoutPolicy},
+        session_policies::{SecurePresentationRuntime, SecureScanoutPolicy},
     },
     display::{
         display_manager::DisplayManager,
@@ -56,9 +53,7 @@ pub struct NativeSessionRuntime {
     // reprobe, but cannot admit a late flip from those routes.
     secure_bound_topology: Cell<Option<u64>>,
     context: NativeSessionContext,
-    boost: Weak<AmdgpuBoost>,
     _secure_policy: Rc<SecureScanoutPolicy>,
-    _sleep_policy: Rc<GpuSleepPolicy>,
     subscriptions: RefCell<Vec<Subscription>>,
     head_subscriptions: RefCell<Vec<Subscription>>,
     capture_owner: RefCell<Option<Weak<crate::core::capture_runtime::CaptureRuntime>>>,
@@ -66,21 +61,11 @@ pub struct NativeSessionRuntime {
     terminal_pending: Cell<bool>,
 }
 impl NativeSessionRuntime {
-    pub fn attach(
-        outputs: Rc<NativeInitialOutputs>,
-        context: NativeSessionContext,
-        boost: Option<&Rc<AmdgpuBoost>>,
-    ) -> Rc<Self> {
+    pub fn attach(outputs: Rc<NativeInitialOutputs>, context: NativeSessionContext) -> Rc<Self> {
         context.session.set_seat_active(context.seat.is_active());
         let secure_policy = SecureScanoutPolicy::new(&context.session);
         let runtime: Rc<dyn SecurePresentationRuntime> = outputs.clone();
         secure_policy.set_runtime(Some(&runtime));
-        let sleep_policy = GpuSleepPolicy::new(&context.session);
-        sleep_policy.set_boost(boost);
-        if let Some(boost) = boost {
-            boost.set_active(context.seat.is_active());
-            boost.set_sleeping(context.session.is_sleeping());
-        }
         if let Some(applied) = context.manager.applied() {
             let session = context.session.clone();
             context.compositor.mutate_when_idle(move |tree| {
@@ -94,9 +79,7 @@ impl NativeSessionRuntime {
             topology_epoch: Cell::new(0),
             secure_bound_topology: Cell::new(None),
             context,
-            boost: boost.map_or_else(Weak::new, Rc::downgrade),
             _secure_policy: secure_policy,
-            _sleep_policy: sleep_policy,
             subscriptions: RefCell::default(),
             head_subscriptions: RefCell::default(),
             capture_owner: Default::default(),
@@ -223,11 +206,8 @@ impl NativeSessionRuntime {
         if self.is_stopped() {
             return;
         }
-        if let Some(boost) = self.boost.upgrade() {
-            boost.clear_pressure();
-        }
         let topology = self.topology_epoch.get();
-        for (source, head) in self.outputs.heads().into_iter().enumerate() {
+        for head in self.outputs.heads() {
             let weak = Rc::downgrade(self);
             let route_head = Rc::downgrade(&head);
             let secure = head
@@ -272,28 +252,9 @@ impl NativeSessionRuntime {
                 });
             let weak = Rc::downgrade(self);
             let event_head = Rc::downgrade(&head);
-            let boost = head.output.runtime.events().connect(move |event| {
+            let events = head.output.runtime.events().connect(move |event| {
                 let Some(this) = weak.upgrade() else { return };
                 match event {
-                    OutputFrameEvent::DeadlinePressure(pressured)
-                        if !this.is_stopped()
-                            && this.topology_epoch.get() == topology
-                            && this.secure_bound_topology.get() == Some(topology)
-                            && event_head.upgrade().is_some_and(|head| {
-                                this.outputs
-                                    .heads()
-                                    .get(source)
-                                    .is_some_and(|current| Rc::ptr_eq(current, &head))
-                            }) =>
-                    {
-                        // Invalidation clears pressure before asynchronous
-                        // reprobe retires the old subscriptions. Only the
-                        // exact established head/index can contribute fresh
-                        // pressure after that boundary.
-                        if let Some(boost) = this.boost.upgrade() {
-                            boost.observe_deadline_pressure(source as u64, pressured);
-                        }
-                    }
                     OutputFrameEvent::HdrRenderFailed
                         if !this.is_stopped()
                             && this.topology_epoch.get() == topology
@@ -333,7 +294,7 @@ impl NativeSessionRuntime {
                 });
             self.head_subscriptions
                 .borrow_mut()
-                .extend([secure, boost, fatal]);
+                .extend([secure, events, fatal]);
         }
         if self.context.session.is_blocked() {
             // Rebinding discards old route credits. Retained heads must also
@@ -456,6 +417,9 @@ impl NativeSessionRuntime {
                 && self.context.seat.is_active()
         }
     }
+    pub(crate) fn owns_configuration_session(&self, session: &Rc<SessionController>) -> bool {
+        Rc::ptr_eq(&self.context.session, session)
+    }
     pub(crate) fn invalidate_capture_outputs(&self) {
         // Release the owner slot borrow before retiring pending capture frames.
         let capture = self.capture_owner.borrow().as_ref().and_then(Weak::upgrade);
@@ -470,16 +434,12 @@ impl NativeSessionRuntime {
         // reprobe ultimately restores exactly the same output name/geometry.
         self.invalidate_capture_outputs();
         self.context.session.withdraw_route_presentations();
-        if let Some(boost) = self.boost.upgrade() {
-            boost.clear_pressure();
-        }
         self.topology_epoch
             .set(self.topology_epoch.get().wrapping_add(1));
         self.outputs_invalidated.emit(());
     }
     /// Prime a scene frame on the current heads, including hotplug replacements.
-    /// Unlike the old source boost hint, a gesture is not evidence of missed
-    /// GPU deadlines and never grants a performance-profile boost.
+    /// This is a frame demand hint only; GPU clocks are managed by the driver.
     pub(crate) fn warm_up_gesture_outputs(&self) {
         if self.is_stopped()
             || !self.context.seat.is_active()
@@ -641,9 +601,6 @@ impl NativeSessionRuntime {
         if let Some(input) = &self.context.input_backend {
             input.set_active(false);
         }
-        if let Some(boost) = self.boost.upgrade() {
-            boost.set_active(false);
-        }
         for head in self.outputs.heads() {
             head.output.runtime.disable();
         }
@@ -659,9 +616,6 @@ impl NativeSessionRuntime {
         // Revoke application controls and authentication proof before the
         // asynchronous output/input reconfiguration of a normal seat edge.
         self.context.session.set_seat_active(active);
-        if let Some(boost) = self.boost.upgrade() {
-            boost.set_active(active);
-        }
         if active {
             // Source output reprobe/transaction listener handles re-enable.
             self.invalidate_outputs();
@@ -889,7 +843,6 @@ impl NativeBackendSession {
                 input_backend,
                 scene_sync: d.scene_sync,
             },
-            backend.primary.boost_handle(),
         );
         Ok(Self {
             runtime,

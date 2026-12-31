@@ -338,7 +338,7 @@ fn accepted_variable_refresh_retires_exact_frames_and_wakes_only_on_demand() {
     let began = f.now.get();
     f.pending = f.s.begin();
     assert_ne!(f.pending, 0);
-    assert!(f.s.submitted_with_compositor_work(f.pending, true));
+    assert!(f.s.submitted(f.pending));
     assert_eq!(f.s.frame_time(), began);
     assert_eq!(f.s.sample_time(), began);
     assert_eq!(f.s.aimed_presentation_time(), None);
@@ -349,7 +349,6 @@ fn accepted_variable_refresh_retires_exact_frames_and_wakes_only_on_demand() {
     assert_eq!(f.s.deadline(), None);
     f.at(began + 137 * MS);
     let stamp = began + 123 * MS;
-    assert!(!f.s.compositor_deadline_pressure(f.pending, Some(stamp)));
     assert!(f.s.complete(f.pending, Some(stamp)));
     f.pending = 0;
     assert_eq!(
@@ -941,38 +940,39 @@ fn actual_native_clock_matches_monotonic_and_invalid_period_rejected() {
 }
 
 #[test]
-fn boost_pressure_requires_measured_punctual_compositor_deadline_miss() {
-    fn proposed(compositor: bool, measured: bool, late: bool, actual_miss: bool) -> bool {
-        let mut f = Fixture::new();
-        f.establish_vblank();
-        f.request();
-        f.due();
-        if late {
-            f.advance(2 * MS);
-        }
-        let frame = f.s.begin();
-        assert_ne!(frame, 0);
-        assert!(f.s.submitted_with_compositor_work(frame, compositor));
-        let aimed = f.s.frame_time() + PERIOD;
-        f.at(if actual_miss { aimed + PERIOD } else { aimed });
-        if measured {
-            let end = if actual_miss {
-                aimed + PERIOD / 4
-            } else {
-                aimed - MS
-            };
-            f.s.drawn(frame, end);
-        }
-        assert!(!f.s.compositor_deadline_pressure(frame.wrapping_add(1), Some(f.now.get())));
-        assert!(!f.s.compositor_deadline_pressure(frame, None));
-        let pressure = f.s.compositor_deadline_pressure(frame, Some(f.now.get()));
-        assert!(f.s.complete(frame, Some(f.now.get())));
-        assert!(!f.s.compositor_deadline_pressure(frame, Some(f.now.get())));
-        pressure
-    }
-    assert!(proposed(true, true, false, true));
-    assert!(!proposed(false, true, false, true));
-    assert!(!proposed(true, false, false, true));
-    assert!(!proposed(true, true, true, true));
-    assert!(!proposed(true, true, false, false));
+fn expensive_punctual_frame_still_records_measured_miss_without_clock_policy() {
+    let mut f = Fixture::new();
+    f.establish_vblank();
+    let before = f.s.stats().clone();
+    f.request();
+    f.due();
+    let frame = f.s.begin();
+    assert_ne!(frame, 0);
+    let aimed = f.s.aimed_presentation_time().unwrap();
+    assert!(f.s.submitted(frame));
+    f.at(aimed + PERIOD);
+    f.s.drawn(frame, aimed + PERIOD / 4);
+    assert!(f.s.complete(frame, Some(f.now.get())));
+    let after = f.s.stats();
+    assert_eq!(
+        after.fixed_measured_presents,
+        before.fixed_measured_presents + 1
+    );
+    assert_eq!(
+        after.fixed_measured_misses,
+        before.fixed_measured_misses + 1
+    );
+    assert_eq!(after.timed_draws, before.timed_draws + 1);
+    assert_eq!(f.s.pending_frames(), 0);
+    assert_eq!(
+        f.s.deadline(),
+        None,
+        "a late frame is not additional scene demand"
+    );
+
+    f.request();
+    f.due();
+    f.submit();
+    f.stamp_aimed();
+    assert_eq!(f.s.pending_frames(), 0);
 }

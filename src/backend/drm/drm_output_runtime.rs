@@ -1300,6 +1300,39 @@ impl DrmOutputRuntime {
             .map_err(|_| io::ErrorKind::WouldBlock)?;
         Ok(driver.configuration_reader(enabled, blanked))
     }
+    /// A passive, jointly sampled route/reader proof for a freshly-bound
+    /// unlit ordinary output. Never service or acquire a driver here.
+    pub(crate) fn disabled_reprobe_reader(
+        &self,
+    ) -> io::Result<
+        Option<(
+            super::drm_output_configuration::ConfigurationRoute,
+            super::page_flip_events::PageFlipAdmission,
+        )>,
+    > {
+        let driver = self
+            .0
+            .driver
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let route = driver.configuration_route();
+        let facts = OutputConfigurationFacts::read(&driver);
+        if facts.enabled
+            || facts.blanked
+            || facts.hdr_active
+            || route.configuring
+            || route.retiring
+            || !route.session_active
+            || route.secure_scanout
+            || route.inherited_hdr
+            || !self.0.renderer_issue.get()
+        {
+            return Ok(None);
+        }
+        Ok(driver
+            .configuration_reader(true, false)
+            .map(|reader| (route, reader)))
+    }
     /// An initial TEST_ONLY plan reads owned values without draining pending
     /// work. Each such operation still belongs to its original service wake.
     pub(crate) fn peek_configuration_facts(&self) -> io::Result<OutputConfigurationFacts> {

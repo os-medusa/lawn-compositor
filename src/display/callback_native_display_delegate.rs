@@ -5,12 +5,14 @@
 // Upstream: chromium/src/ui/display/types/native_display_delegate.cc
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 use super::{display_types::*, native_display_delegate::*};
+use crate::session::session_controller::SessionController;
 use lawn_toolkit::base::{event_loop::EventLoop, signal::Signal};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
-pub type ConfigureHandler = Rc<dyn Fn(&DisplayConfiguration, ConfigureMode) -> ConfigurationResult>;
+pub type ConfigureHandler =
+    Rc<dyn Fn(&DisplayConfiguration, ConfigureMode, &ConfigureOperation) -> ConfigurationResult>;
 pub type PowerHandler = Rc<dyn Fn(&[DisplayId], PowerState) -> ConfigurationResult>;
 fn failure(code: DisplayErrorCode, message: &str) -> ConfigurationResult {
     ConfigurationResult {
@@ -25,6 +27,7 @@ fn failure(code: DisplayErrorCode, message: &str) -> ConfigurationResult {
 pub struct CallbackNativeDisplayDelegate {
     this: Weak<Self>,
     ev: Rc<EventLoop>,
+    session: Option<Weak<SessionController>>,
     epoch: Cell<u64>,
     snapshot: RefCell<HardwareSnapshot>,
     configure: Option<ConfigureHandler>,
@@ -35,12 +38,14 @@ impl CallbackNativeDisplayDelegate {
     pub fn new(
         ev: &Rc<EventLoop>,
         snapshot: HardwareSnapshot,
+        session: Option<&Rc<SessionController>>,
         configure: Option<ConfigureHandler>,
         power: Option<PowerHandler>,
     ) -> Rc<Self> {
         Rc::new_cyclic(|this| Self {
             this: this.clone(),
             ev: ev.clone(),
+            session: session.map(Rc::downgrade),
             epoch: Cell::new(0),
             snapshot: RefCell::new(snapshot),
             configure,
@@ -79,10 +84,14 @@ impl NativeDisplayDelegate for CallbackNativeDisplayDelegate {
             );
         }
     }
+    fn begin_configuration(&self) -> ConfigureOperation {
+        ConfigureOperation::capture(self.session.as_ref())
+    }
     fn configure(
         &self,
         configuration: &DisplayConfiguration,
         mode: ConfigureMode,
+        operation: ConfigureOperation,
         callback: ConfigureCallback,
     ) {
         let weak = self.this.clone();
@@ -99,6 +108,10 @@ impl NativeDisplayDelegate for CallbackNativeDisplayDelegate {
                 ));
                 return;
             }
+            if !operation.current_for(this.session.as_ref()) {
+                callback(ConfigureOperation::stale());
+                return;
+            }
             callback(this.configure.as_ref().map_or_else(
                 || {
                     failure(
@@ -106,7 +119,7 @@ impl NativeDisplayDelegate for CallbackNativeDisplayDelegate {
                         "No display backend is available",
                     )
                 },
-                |configure| configure(&request, mode),
+                |configure| configure(&request, mode, &operation),
             ));
         });
     }

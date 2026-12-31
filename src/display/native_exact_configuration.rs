@@ -8,9 +8,10 @@ use super::{
         DisplayErrorCode, DisplayId, DisplayMode, HardwareSnapshot, OutputColorSettings,
     },
     native_configuration::{NativeConfigurationOptions, NativeModeChange},
-    native_display_delegate::{ConfigureMode, PowerState},
+    native_display_delegate::{ConfigureMode, ConfigureOperation, PowerState},
     native_hdr_runtime::HdrNote,
     native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
+    native_reprobe_rescue::RescueReceipt,
 };
 use crate::{
     backend::drm::{
@@ -288,12 +289,61 @@ impl NativeColorPowerPolicy {
             .get(id)
             .is_some_and(|state| *state != PowerState::On)
     }
-    pub fn configure_exact(
+    /// Even the logical-only path collects live facts in COMMIT. Servicing
+    /// these reads can cross a lifecycle boundary before native authority is
+    /// acquired. Reject here, not after a modeset has received its receipt.
+    pub(crate) fn prepare_exact_plan(
+        &self,
+        hardware: &HardwareSnapshot,
+        applied: Option<&AppliedConfiguration>,
+        configuration: &DisplayConfiguration,
+        heads: &[Rc<NativeBoundHead>],
+        mode: ConfigureMode,
+        operation: &ConfigureOperation,
+    ) -> Result<(Vec<NativeOutputState>, NativeExactPlan), DisplayError> {
+        let ready = initial_native_output_states(heads, mode).and_then(|states| {
+            let plan =
+                plan_exact_native_configuration(hardware, applied, configuration, &states, self)?;
+            Ok((states, plan))
+        });
+        if operation.is_current() {
+            ready
+        } else {
+            Err(ConfigureOperation::stale().error)
+        }
+    }
+    pub(crate) fn configure_exact(
         &mut self,
         backend: &NativeBackendSession,
         manager: &DisplayManager,
         configuration: &DisplayConfiguration,
         mode: ConfigureMode,
+        operation: &ConfigureOperation,
+        rescue: Option<&RescueReceipt>,
+    ) -> ConfigurationResult {
+        self.configure_exact_with(
+            &backend.runtime.outputs,
+            || backend.runtime.topology_epoch(),
+            manager,
+            configuration,
+            mode,
+            operation,
+            rescue,
+            |changes, options, forward| {
+                backend.configure_native_modes_with_forward(changes, options, forward)
+            },
+        )
+    }
+    pub(crate) fn configure_exact_with(
+        &mut self,
+        outputs: &NativeInitialOutputs,
+        epoch: impl Fn() -> u64,
+        manager: &DisplayManager,
+        configuration: &DisplayConfiguration,
+        mode: ConfigureMode,
+        operation: &ConfigureOperation,
+        rescue: Option<&RescueReceipt>,
+        execute:impl FnOnce(&[NativeModeChange],NativeConfigurationOptions,&dyn Fn()->bool)->crate::backend::drm::drm_output_configuration::GroupedConfigurationResult,
     ) -> ConfigurationResult {
         use DisplayErrorCode::*;
         let Some(hardware) = manager.hardware() else {
@@ -304,22 +354,35 @@ impl NativeColorPowerPolicy {
             ));
         };
         let applied = manager.applied();
-        let states = match initial_native_output_states(&backend.runtime.outputs.heads(), mode) {
-            Ok(states) => states,
-            Err(error) => return failure(error),
-        };
-        let plan = match plan_exact_native_configuration(
+        let (states, plan) = match self.prepare_exact_plan(
             &hardware,
             applied.as_ref(),
             configuration,
-            &states,
-            self,
+            &outputs.heads(),
+            mode,
+            operation,
         ) {
-            Ok(plan) => plan,
+            Ok(ready) => ready,
             Err(error) => return failure(error),
         };
+        // COMMIT's live facts may service queued native work. Recheck the
+        // exact projected receipt now, before acquiring issuing authority.
+        // The same read-only forward proof then follows target preparation
+        // and every new native issue, not compensation/adoption.
+        if let Some(proof) = rescue {
+            if !proof.current(outputs, epoch(), manager, self, operation, configuration)
+                || !proof.matches_plan(&plan)
+            {
+                return failure(error(
+                    StaleConfiguration,
+                    "Native reprobe rescue admission changed before issue",
+                    vec![],
+                ));
+            }
+        }
+        let forward = || rescue.is_none_or(|proof| proof.forward(outputs));
         if !plan.changes.is_empty() {
-            let result = backend.configure_native_modes(
+            let result = execute(
                 &plan.changes,
                 NativeConfigurationOptions {
                     test_only: mode == ConfigureMode::TestOnly,
@@ -327,6 +390,7 @@ impl NativeColorPowerPolicy {
                     keep_carried_frame: self.keep_carried_frame,
                     carry_over_while_secure: self.carry_over_while_secure,
                 },
+                &forward,
             );
             if !result.succeeded() {
                 let affected = states
@@ -366,8 +430,11 @@ impl NativeColorPowerPolicy {
             }
             self.suspended_color.extend(plan.deferred_hdr);
             for change in &plan.changes {
+                if !operation.is_current() {
+                    break;
+                }
                 if !change.hdr {
-                    if let Some(head) = backend.runtime.outputs.heads().into_iter().find(|head| {
+                    if let Some(head) = outputs.heads().into_iter().find(|head| {
                         head.output.binding.model().display_id == change.display.value()
                     }) {
                         head.output

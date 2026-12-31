@@ -1,7 +1,6 @@
 //! Source DrmBackend::open/closeDevice, with the actual libseat file loan
 //! retained by the native DRM/GBM owners instead of a borrowed integer fd.
 use super::{
-    amdgpu_boost::AmdgpuBoost,
     drm_device_api::{DrmCursorDevice, DrmFramebufferDevice, NativeDrmDevice},
     drm_framebuffer::DrmFramebufferImporter,
     drm_output_discovery::{
@@ -147,7 +146,6 @@ fn select_device(
 /// Actual device members shared by every output of one source DRM backend.
 /// Destroy page-flip/GBM/import owners before returning the seat descriptor.
 pub struct NativeBackendDevice {
-    boost: Option<Rc<AmdgpuBoost>>,
     pub page_flips: Rc<DrmPageFlipSource>,
     pub importer: DrmFramebufferImporter,
     pub cursor_device: Rc<dyn DrmCursorDevice>,
@@ -161,7 +159,7 @@ pub struct NativeBackendDevice {
 impl NativeBackendDevice {
     /// Empty path is source automatic discovery. A foreign scanout device
     /// passes renderer_device=false: it owns KMS and a page-flip reader, never
-    /// a second renderer GBM device or AMDGPU worker.
+    /// a second renderer GBM device.
     pub fn open(
         session: Rc<dyn Session>,
         requested: Option<&Path>,
@@ -212,13 +210,7 @@ impl NativeBackendDevice {
             Rc::new(fd.clone()),
             crtc_reporting,
         )?);
-        let boost = if renderer_device && driver == "amdgpu" {
-            AmdgpuBoost::create(&event_loop, fd.as_fd())
-        } else {
-            None
-        };
         Ok(Self {
-            boost,
             page_flips,
             importer: DrmFramebufferImporter::new(framebuffer),
             cursor_device,
@@ -229,12 +221,6 @@ impl NativeBackendDevice {
             monotonic_presentation_clock,
             fd,
         })
-    }
-    pub(crate) fn boost_handle(&self) -> Option<&Rc<AmdgpuBoost>> {
-        self.boost.as_ref()
-    }
-    pub fn boost(&self) -> Option<&AmdgpuBoost> {
-        self.boost.as_deref()
     }
     pub fn fd(&self) -> &SessionDrmFd {
         &self.fd

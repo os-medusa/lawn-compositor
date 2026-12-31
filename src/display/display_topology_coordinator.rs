@@ -3,7 +3,8 @@ use super::{
     display_configuration_controller::DisplayConfigurationController,
     display_configuration_validator::validate_extended, display_manager::DisplayManager,
     display_preferences::DisplayPreferences, display_types::*,
-    recommended_scale::recommended_scale,
+    native_reprobe_rescue::ReprobeReceipt, recommended_scale::recommended_scale,
+    recovery_intent::RecoverySource,
 };
 use lawn_toolkit::base::{
     event_loop::EventLoop,
@@ -17,18 +18,31 @@ use std::{
     time::Duration,
 };
 pub type Probe = Rc<dyn Fn() -> Option<HardwareSnapshot>>;
+pub(super) struct ProbeOutcome {
+    pub hardware: HardwareSnapshot,
+    pub reprobe: Option<ReprobeReceipt>,
+}
+type NativeProbe = Rc<dyn Fn() -> Option<ProbeOutcome>>;
+
+// Local request generations are not DRM topology generations: even a failed
+// probe (no new hardware snapshot) may have been superseded by another request.
+enum Run {
+    Idle,
+    Publishing(u64),
+    Applying { generation: u64, token: String },
+}
 pub struct DisplayTopologyCoordinator {
     manager: Rc<DisplayManager>,
     delegate: Rc<CallbackNativeDisplayDelegate>,
     controller: Rc<DisplayConfigurationController>,
-    probe: Probe,
+    probe: NativeProbe,
     preferences: DisplayPreferences,
     retry: Rc<Timer>,
     _operation_finished: Subscription,
     previous: RefCell<Option<AppliedConfiguration>>,
-    pending: Cell<bool>,
-    running: Cell<bool>,
-    operation_token: RefCell<String>,
+    requested: Cell<u64>,
+    consumed: Cell<u64>,
+    owner: RefCell<Run>,
     attempts: Cell<u32>,
     revision: Cell<u64>,
     pub reconciled: Signal<bool>,
@@ -40,6 +54,28 @@ impl DisplayTopologyCoordinator {
         delegate: Rc<CallbackNativeDisplayDelegate>,
         controller: Rc<DisplayConfigurationController>,
         probe: Probe,
+        preferences: DisplayPreferences,
+    ) -> Rc<Self> {
+        Self::new_with_probe(
+            ev,
+            manager,
+            delegate,
+            controller,
+            Rc::new(move || {
+                probe().map(|hardware| ProbeOutcome {
+                    hardware,
+                    reprobe: None,
+                })
+            }),
+            preferences,
+        )
+    }
+    pub(super) fn new_with_probe(
+        ev: &Rc<EventLoop>,
+        manager: Rc<DisplayManager>,
+        delegate: Rc<CallbackNativeDisplayDelegate>,
+        controller: Rc<DisplayConfigurationController>,
+        probe: NativeProbe,
         preferences: DisplayPreferences,
     ) -> Rc<Self> {
         Rc::new_cyclic(|weak: &Weak<Self>| {
@@ -58,20 +94,11 @@ impl DisplayTopologyCoordinator {
                 .connect(move |(token, result)| {
                     let this = this.clone();
                     let succeeded = result.succeeded;
-                    // Keep source operation-token publication after the caller's turn.
+                    // A completion belongs to its controller operation even if a
+                    // same-turn subscriber invalidates before reconciliation.
                     ev.post(move |_| {
-                        let Some(this) = this.upgrade() else {
-                            return;
-                        };
-                        if this.running.get() && *this.operation_token.borrow() == token {
-                            this.running.set(false);
-                            if !this.pending.get() {
-                                this.controller.set_topology_pending(false);
-                            }
-                            this.reconciled.emit(succeeded);
-                        }
-                        if this.pending.get() {
-                            let _ = this.retry.start_with(Duration::ZERO);
+                        if let Some(this) = this.upgrade() {
+                            this.operation_finished(&token, succeeded);
                         }
                     });
                 });
@@ -84,9 +111,9 @@ impl DisplayTopologyCoordinator {
                 retry,
                 _operation_finished: finished,
                 previous: RefCell::default(),
-                pending: Cell::new(false),
-                running: Cell::new(false),
-                operation_token: RefCell::default(),
+                requested: Cell::new(0),
+                consumed: Cell::new(0),
+                owner: RefCell::new(Run::Idle),
                 attempts: Cell::new(0),
                 revision: Cell::new(0),
                 reconciled: Signal::default(),
@@ -94,8 +121,8 @@ impl DisplayTopologyCoordinator {
         })
     }
     pub fn invalidate(&self) {
-        if !self.pending.get()
-            && !self.running.get()
+        if !self.pending()
+            && self.idle()
             && self
                 .manager
                 .applied()
@@ -110,48 +137,127 @@ impl DisplayTopologyCoordinator {
         self.schedule();
     }
     fn schedule(&self) {
-        self.pending.set(true);
+        self.requested.set(
+            self.requested
+                .get()
+                .checked_add(1)
+                .expect("topology request generation exhausted"),
+        );
         self.attempts.set(0);
         self.controller.set_topology_pending(true);
         self.delegate.invalidate_snapshots();
-        if !self.retry.is_active() {
-            let _ = self.retry.start_with(Duration::from_millis(100));
+        self.arm_pending(Duration::from_millis(100));
+    }
+    fn pending(&self) -> bool {
+        self.requested.get() != self.consumed.get()
+    }
+    fn idle(&self) -> bool {
+        matches!(*self.owner.borrow(), Run::Idle)
+    }
+    fn arm_pending(&self, delay: Duration) {
+        if self.pending() && self.idle() && !self.controller.busy() && !self.retry.is_active() {
+            let _ = self.retry.start_with(delay);
         }
     }
-    fn candidate(&self, hardware: &HardwareSnapshot, revision: u64) -> DisplayConfiguration {
-        source_topology_candidate(
+    // Drop the synchronous owner without consuming the replacement request.
+    fn superseded(&self, generation: u64) -> bool {
+        debug_assert!(matches!(*self.owner.borrow(), Run::Publishing(g) if g == generation));
+        if self.requested.get() == generation {
+            return false;
+        }
+        self.owner.replace(Run::Idle);
+        self.arm_pending(Duration::ZERO);
+        true
+    }
+    fn finish_current(&self, generation: u64, succeeded: bool) {
+        debug_assert_eq!(self.requested.get(), generation);
+        self.owner.replace(Run::Idle);
+        self.consumed.set(generation);
+        self.controller.set_topology_pending(false);
+        self.reconciled.emit(succeeded);
+    }
+    fn operation_finished(&self, token: &str, succeeded: bool) {
+        let matching = match &*self.owner.borrow() {
+            Run::Applying {
+                generation,
+                token: expected,
+            } if expected == token => Some(*generation),
+            _ => None,
+        };
+        if let Some(generation) = matching {
+            if self.requested.get() == generation {
+                self.finish_current(generation, succeeded);
+                return;
+            }
+            // The controller keeps its real (possibly committed) receipt. It
+            // cannot close the external gate or settle a newer reconciliation.
+            self.owner.replace(Run::Idle);
+        }
+        // Also wake pending work after an unrelated external operation.
+        self.arm_pending(Duration::ZERO);
+    }
+    fn candidate(
+        &self,
+        hardware: &HardwareSnapshot,
+        revision: u64,
+    ) -> (DisplayConfiguration, RecoverySource) {
+        topology_candidate(
             hardware,
             revision,
             self.previous.borrow().as_ref(),
             &self.preferences,
+            self.controller.desired_recovery(hardware, revision),
         )
     }
     fn run(&self) {
-        if !self.pending.get() || self.running.get() || self.controller.busy() {
+        if !self.pending() || !self.idle() || self.controller.busy() {
             return;
         }
+        let generation = self.requested.get();
+        self.owner.replace(Run::Publishing(generation));
         if let Some(applied) = self.manager.applied() {
             self.revision.set(self.revision.get().max(applied.revision));
         }
-        let Some(hardware) = (self.probe)().filter(HardwareSnapshot::is_valid) else {
+        let Some(ProbeOutcome { hardware, reprobe }) =
+            (self.probe)().filter(|p| p.hardware.is_valid())
+        else {
+            if self.superseded(generation) {
+                return;
+            }
             self.attempts.set(self.attempts.get() + 1);
             if self.attempts.get() < 3 {
-                let _ = self.retry.start_with(Duration::from_millis(250));
+                self.owner.replace(Run::Idle);
+                self.arm_pending(Duration::from_millis(250));
             } else {
-                self.pending.set(false);
-                self.controller.set_topology_pending(false);
-                self.reconciled.emit(false);
+                self.finish_current(generation, false);
             }
             return;
         };
+        if self.requested.get() != generation {
+            // A successful probe can already have retired/rebound the old
+            // heads. Publish its hardware receipt, but don't select a plan.
+            self.manager.install_hardware(hardware, None);
+            self.superseded(generation);
+            return;
+        }
+        // Sample the preferences before any publication callback can change
+        // them, just as on ordinary startup. Invalidation discards this plan.
         let revision = self.revision.get().wrapping_add(1);
         self.revision.set(revision);
-        let request = self.candidate(&hardware, revision);
-        if !self.manager.install_hardware(hardware.clone(), None) {
+        let (request, source) = self.candidate(&hardware, revision);
+        let installed = self.manager.install_hardware(hardware.clone(), None);
+        if self.superseded(generation) {
+            return;
+        }
+        if !installed {
+            self.owner.replace(Run::Idle);
             self.reconciled.emit(false);
             return;
         }
         self.delegate.set_snapshot(hardware.clone());
+        if self.superseded(generation) {
+            return;
+        }
         let mut empty = AppliedConfiguration {
             compositor_instance_id: hardware.compositor_instance_id.clone(),
             topology_generation: hardware.topology_generation,
@@ -162,19 +268,27 @@ impl DisplayTopologyCoordinator {
         for physical in &mut empty.physical_displays {
             physical.current_mode = None;
         }
-        if !self.manager.install_applied(empty, None) {
+        let installed = self.manager.install_applied(empty, None);
+        if self.superseded(generation) {
+            return;
+        }
+        if !installed {
+            self.owner.replace(Run::Idle);
             self.reconciled.emit(false);
             return;
         }
-        self.pending.set(false);
         if hardware.displays.is_empty() {
-            self.controller.set_topology_pending(false);
-            self.reconciled.emit(true);
+            self.finish_current(generation, true);
             return;
         }
-        self.running.set(true);
-        let operation = self.controller.apply(&request, "topology", -1);
-        self.operation_token.replace(operation);
+        self.controller
+            .apply_topology(&request, source, reprobe, |token| {
+                self.consumed.set(generation);
+                self.owner.replace(Run::Applying {
+                    generation,
+                    token: token.into(),
+                });
+            });
     }
 }
 
@@ -186,10 +300,22 @@ pub fn source_topology_candidate(
     previous: Option<&AppliedConfiguration>,
     preferences: &DisplayPreferences,
 ) -> DisplayConfiguration {
+    topology_candidate(hardware, revision, previous, preferences, None).0
+}
+fn topology_candidate(
+    hardware: &HardwareSnapshot,
+    revision: u64,
+    previous: Option<&AppliedConfiguration>,
+    preferences: &DisplayPreferences,
+    desired: Option<DisplayConfiguration>,
+) -> (DisplayConfiguration, RecoverySource) {
     if let Some(saved) = preferences.restore(hardware, revision, None)
         && validate_extended(hardware, revision, &saved).succeeded
     {
-        return saved;
+        return (saved, RecoverySource::Saved);
+    }
+    if let Some(desired) = desired {
+        return (desired, RecoverySource::Retained);
     }
     let mut result = DisplayConfiguration {
         base: DisplayConfigurationBase {
@@ -287,7 +413,7 @@ pub fn source_topology_candidate(
         }
     }
     if validate_extended(hardware, revision, &result).succeeded {
-        return result;
+        return (result, RecoverySource::Previous);
     }
     result.placements.clear();
     let mut parent = result.primary.clone();
@@ -306,5 +432,5 @@ pub fn source_topology_candidate(
         });
         parent = request.display.clone();
     }
-    result
+    (result, RecoverySource::Previous)
 }

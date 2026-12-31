@@ -185,6 +185,32 @@ fn a_buffer_on_a_plane_is_not_released_until_scanout_completion() {
 #[test]
 fn buffer_kept_on_plane_does_not_collect_signalled_fds_per_flip() {
     let _guard = LOCK.lock().unwrap();
+    const CHILD: &str = "LAWN_SYNC_FENCE_FD_COUNT_CHILD";
+    const CHECKED: &str = "sync-fence-fd-count-checked";
+    // The leak oracle counts process-wide descriptors, not just those owned
+    // by Buffer. LOCK serializes fixture bodies, but cannot serialize other
+    // work in the parallel test process. Measure in a fresh single-test child.
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "buffer_kept_on_plane_does_not_collect_signalled_fds_per_flip",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.lines().any(|line| line == CHECKED),
+            "child status: {}\nstdout: {}\nstderr: {}",
+            result.status,
+            stdout,
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
     let buffer = Buffer::new(true);
     buffer.on_attach(false);
     buffer.on_scanout_acquired();
@@ -197,6 +223,7 @@ fn buffer_kept_on_plane_does_not_collect_signalled_fds_per_flip() {
         buffer.on_scanout_released(out.take());
     }
     assert_eq!(count(), before);
+    println!("\n{CHECKED}");
 }
 
 #[test]

@@ -8,7 +8,9 @@ use super::{
     display_identity::DisplayIdentity,
     display_manager::DisplayManager,
     display_preferences::DisplayPreferences,
-    display_topology_coordinator::{DisplayTopologyCoordinator, source_topology_candidate},
+    display_topology_coordinator::{
+        DisplayTopologyCoordinator, ProbeOutcome, source_topology_candidate,
+    },
     display_types::{
         AppliedConfiguration, ConfigurationResult, DisplayError, DisplayErrorCode, DisplayId,
         HardwareSnapshot,
@@ -19,6 +21,7 @@ use super::{
     native_hdr_runtime::NativeHdrBackendRef,
     native_output_publisher::{NativeOutputPublisher, NativePublisherContext},
     native_power::reconcile_reprobed_policy,
+    native_reprobe_rescue::{ReprobeReceipt, configure_reprobe_rescue},
     native_wake_retry::NativeWakeRetry,
     night_light::NightLight,
 };
@@ -110,6 +113,12 @@ impl NativeDisplayController {
         let manager = publisher_context.manager.clone();
         let input = publisher_context.input.clone();
         let compositor = publisher_context.compositor.clone();
+        if !backend.runtime.owns_configuration_session(&session) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Native display lifecycle owner differs from the backend",
+            ));
+        }
         if !Rc::ptr_eq(&publisher_context.outputs, &backend.runtime.outputs) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -144,7 +153,7 @@ impl NativeDisplayController {
             let backend = Rc::downgrade(&backend);
             let policy = Rc::downgrade(&policy);
             let manager = manager.clone();
-            move |request, mode| {
+            move |request, mode, operation| {
                 let (Some(backend), Some(policy)) = (backend.upgrade(), policy.upgrade()) else {
                     return busy();
                 };
@@ -167,6 +176,34 @@ impl NativeDisplayController {
                 let alternatives = RefCell::new(policy.route_alternatives.clone());
                 let experimental_hdr_enabled = policy.experimental_hdr_enabled;
                 let color_transform = policy.color_transform;
+                let current = || {
+                    operation.is_current()
+                        && manager
+                            .hardware()
+                            .is_some_and(|h| h.topology_generation == hardware.topology_generation)
+                        && backend.runtime.topology_epoch() == epoch
+                };
+                if let Some(result) = configure_reprobe_rescue(
+                    &backend.runtime.outputs,
+                    || backend.runtime.topology_epoch(),
+                    &manager,
+                    &mut policy,
+                    operation,
+                    request,
+                    mode,
+                    |policy, candidate, phase, proof| {
+                        policy.configure_exact(
+                            &backend,
+                            &manager,
+                            candidate,
+                            phase,
+                            operation,
+                            Some(proof),
+                        )
+                    },
+                ) {
+                    return result;
+                }
                 let result = configure_with_fallback(
                     &hardware,
                     revision,
@@ -174,20 +211,19 @@ impl NativeDisplayController {
                     mode,
                     |candidate, phase| {
                         policy.linear_buffers = linear.get();
-                        policy.configure_exact(&backend, &manager, candidate, phase)
+                        policy
+                            .configure_exact(&backend, &manager, candidate, phase, operation, None)
                     },
-                    || {
-                        manager
-                            .hardware()
-                            .is_some_and(|h| h.topology_generation == hardware.topology_generation)
-                            && backend.runtime.topology_epoch() == epoch
-                    },
+                    current,
                     || {
                         // The source first retries with a linear GBM allocation
                         // without changing connector routes. Never replace live targets.
                         let Ok(states) = native_output_states(&backend.runtime.outputs) else {
                             return false;
                         };
+                        if !current() {
+                            return false;
+                        }
                         if can_try_linear_recovery(linear.get(), &states) {
                             linear.set(true);
                             return true;
@@ -202,6 +238,7 @@ impl NativeDisplayController {
                             &mut alternatives.borrow_mut(),
                             experimental_hdr_enabled,
                             color_transform,
+                            current,
                         );
                         if changed {
                             linear.set(false);
@@ -276,8 +313,13 @@ impl NativeDisplayController {
         });
         let display_input: Rc<dyn DisplayInput> = manager.clone();
         input.set_display_manager(Some(&display_input));
-        let delegate =
-            CallbackNativeDisplayDelegate::new(&event_loop, snapshot, Some(configure), Some(power));
+        let delegate = CallbackNativeDisplayDelegate::new(
+            &event_loop,
+            snapshot,
+            Some(&session),
+            Some(configure),
+            Some(power),
+        );
         let controller = DisplayConfigurationController::new(
             &event_loop,
             manager.clone(),
@@ -293,7 +335,7 @@ impl NativeDisplayController {
                     }
                 }
             });
-            let topology = DisplayTopologyCoordinator::new(
+            let topology = DisplayTopologyCoordinator::new_with_probe(
                 &event_loop,
                 manager.clone(),
                 delegate.clone(),
@@ -516,7 +558,7 @@ impl NativeDisplayController {
             None,
             &DisplayPreferences::new(self.preferences_path.clone()),
         );
-        Ok(Some(self.controller.apply(&request, "topology", -1)))
+        Ok(Some(self.controller.restore_startup(&request)))
     }
     fn startup_frame(self: &Rc<Self>) {
         let restore = {
@@ -575,7 +617,7 @@ impl NativeDisplayController {
     /// replacement EGL/GBM targets and callback owners are prepared before
     /// retiring a still-working route. The coordinator installs the new
     /// hardware snapshot and empty baseline, then tests/commits its layout.
-    pub fn reprobe_existing(&self) -> Option<HardwareSnapshot> {
+    pub(super) fn reprobe_existing(&self) -> Option<ProbeOutcome> {
         let hardware = self.manager.hardware()?;
         if self.controller.busy()
             || self.manager.is_publishing()
@@ -697,7 +739,22 @@ impl NativeDisplayController {
         if !old_hdr.is_empty() {
             self.refresh_color_later();
         }
-        Some(retired.hardware)
+        // Publication/bind callbacks can supersede the accepted hardware
+        // result. Keep that result, but never mint fresh rescue evidence for
+        // a replaced native generation.
+        let reprobe = (self.backend.runtime.topology_epoch() == retired.epoch
+            && self.backend.runtime.configuration_authority()())
+        .then(|| {
+            ReprobeReceipt::bound(
+                &retired.hardware,
+                &self.backend.runtime.outputs,
+                retired.epoch,
+            )
+        });
+        Some(ProbeOutcome {
+            hardware: retired.hardware,
+            reprobe,
+        })
     }
     /// Register the already-built service on the host's authorized session
     /// bus, after native display initialization as in CompositorShell::initDisplay.

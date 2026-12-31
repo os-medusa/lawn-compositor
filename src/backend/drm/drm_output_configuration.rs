@@ -171,6 +171,17 @@ pub fn execute_configuration(
     test_only: bool,
     valid: impl Fn() -> bool,
 ) -> GroupedConfigurationResult {
+    execute_configuration_with_forward(requests, test_only, valid, || true)
+}
+/// Extra forward-only receipt admission for a single exact reprobe rescue.
+/// This predicate never participates in compensating or adopting accepted
+/// native transactions, just as the required next-frame readers do not.
+pub(crate) fn execute_configuration_with_forward(
+    requests: Vec<PreparedOutputRequest>,
+    test_only: bool,
+    valid: impl Fn() -> bool,
+    admit: impl Fn() -> bool,
+) -> GroupedConfigurationResult {
     use DrmCommitStatus::*;
     let mut batches: Vec<DeviceBatch> = Vec::new();
     let mut required_readers = Vec::new();
@@ -225,7 +236,8 @@ pub fn execute_configuration(
     }
     // Forward admission is a group-wide promise of a drawable next frame.
     // It is NOT authority to adopt a receipt or to restore a prior route.
-    let forward = || valid() && required_readers.iter().all(PageFlipAdmission::available);
+    let forward =
+        || valid() && admit() && required_readers.iter().all(PageFlipAdmission::available);
     if !forward() {
         return collect(Invalidated, String::new(), None);
     }

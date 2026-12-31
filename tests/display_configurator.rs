@@ -85,9 +85,10 @@ fn source_test_commit_order_busy_and_native_power_contract() {
     let native = CallbackNativeDisplayDelegate::new(
         main.event_loop(),
         hardware.clone(),
+        None,
         Some(Rc::new({
             let calls = calls.clone();
-            move |request, mode| {
+            move |request, mode, _| {
                 calls.borrow_mut().push((mode, request.clone()));
                 ConfigurationResult {
                     succeeded: true,
@@ -174,11 +175,12 @@ fn source_snapshot_invalidation_during_test_prevents_commit_and_during_commit_re
     let native = CallbackNativeDisplayDelegate::new(
         main.event_loop(),
         hardware.clone(),
+        None,
         Some(Rc::new({
             let slot = native_slot.clone();
             let calls = calls.clone();
             let invalidate = invalidate.clone();
-            move |_, mode| {
+            move |_, mode, _| {
                 calls.borrow_mut().push(mode);
                 if invalidate.get() == Some(mode) {
                     slot.borrow().upgrade().unwrap().invalidate_snapshots();
@@ -237,11 +239,12 @@ fn source_native_selected_fallback_must_be_authorized_and_revalidated() {
     let native = CallbackNativeDisplayDelegate::new(
         main.event_loop(),
         hardware.clone(),
+        None,
         Some(Rc::new({
             let calls = calls.clone();
             let invalid = invalid.clone();
             let second = second.clone();
-            move |request, mode| {
+            move |request, mode, _| {
                 calls.borrow_mut().push((mode, request.clone()));
                 if mode == ConfigureMode::TestOnly {
                     let mut selected = request.clone();
@@ -303,7 +306,7 @@ fn source_async_delegate_lifetime_and_unsupported_power() {
     let hardware = hardware();
     let request = configuration(&hardware);
     let native =
-        CallbackNativeDisplayDelegate::new(main.event_loop(), hardware.clone(), None, None);
+        CallbackNativeDisplayDelegate::new(main.event_loop(), hardware.clone(), None, None, None);
     let result = Rc::new(RefCell::new(None));
     native.set_display_power(&[request.primary.clone()], PowerState::Off, record(&result));
     wait(&main, || result.borrow().is_some());
@@ -312,14 +315,19 @@ fn source_async_delegate_lifetime_and_unsupported_power() {
         DisplayErrorCode::UnsupportedProperty
     );
     result.borrow_mut().take();
-    native.configure(&request, ConfigureMode::TestOnly, record(&result));
+    native.configure(
+        &request,
+        ConfigureMode::TestOnly,
+        native.begin_configuration(),
+        record(&result),
+    );
     drop(native);
     for _ in 0..3 {
         main.event_loop().dispatch().unwrap();
     }
     assert!(result.borrow().is_none());
     let native =
-        CallbackNativeDisplayDelegate::new(main.event_loop(), hardware.clone(), None, None);
+        CallbackNativeDisplayDelegate::new(main.event_loop(), hardware.clone(), None, None, None);
     let configurator = DisplayConfigurator::new(native.clone());
     configurator.apply(&hardware, 7, &request, record(&result));
     drop(configurator);
@@ -327,4 +335,153 @@ fn source_async_delegate_lifetime_and_unsupported_power() {
         main.event_loop().dispatch().unwrap();
     }
     assert!(result.borrow().is_none());
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LifecycleEdge {
+    BeforeTest,
+    AfterTest,
+    AfterCommit,
+    RouteOnly,
+    None,
+}
+
+fn posted_lifecycle_contract(edge: LifecycleEdge) {
+    use lawn_compositor::session::{
+        session_controller::SessionController, session_state::SessionState,
+    };
+    let main = MainLoop::new().unwrap();
+    let hardware = hardware();
+    let request = configuration(&hardware);
+    let session = SessionController::new(None, None, SessionState::Active);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let native = CallbackNativeDisplayDelegate::new(
+        main.event_loop(),
+        hardware.clone(),
+        Some(&session),
+        Some(Rc::new({
+            let calls = calls.clone();
+            let session = session.clone();
+            let ev = main.event_loop().clone();
+            move |_, mode, _| {
+                calls.borrow_mut().push(mode);
+                if mode == ConfigureMode::TestOnly && edge == LifecycleEdge::AfterTest {
+                    let s = session.clone();
+                    // Runs after this TEST receipt, before the posted COMMIT.
+                    ev.post(move |_| {
+                        s.set_sleeping(true);
+                        s.set_sleeping(false);
+                    });
+                }
+                if mode == ConfigureMode::Commit && edge == LifecycleEdge::AfterCommit {
+                    // The recorded native effect already happened: never rewrite its receipt.
+                    session.set_sleeping(true);
+                }
+                if mode == ConfigureMode::TestOnly && edge == LifecycleEdge::RouteOnly {
+                    session.withdraw_route_presentations();
+                }
+                ConfigurationResult {
+                    succeeded: true,
+                    ..Default::default()
+                }
+            }
+        })),
+        None,
+    );
+    let configurator = DisplayConfigurator::new(native);
+    let result = Rc::new(RefCell::new(None));
+    if edge == LifecycleEdge::None {
+        session.set_sleeping(true);
+    }
+    configurator.apply(&hardware, 7, &request, record(&result));
+    if edge == LifecycleEdge::BeforeTest {
+        session.set_sleeping(true);
+        session.set_sleeping(false);
+    }
+    wait(&main, || result.borrow().is_some());
+    let receipt = result.borrow_mut().take().unwrap();
+    match edge {
+        LifecycleEdge::BeforeTest | LifecycleEdge::AfterTest => {
+            assert_eq!(receipt.error.code, DisplayErrorCode::StaleConfiguration);
+            assert_eq!(
+                calls.borrow().as_slice(),
+                if edge == LifecycleEdge::BeforeTest {
+                    &[][..]
+                } else {
+                    &[ConfigureMode::TestOnly][..]
+                }
+            );
+        }
+        _ => {
+            assert!(receipt.succeeded);
+            assert_eq!(
+                calls.borrow().as_slice(),
+                &[ConfigureMode::TestOnly, ConfigureMode::Commit]
+            );
+        }
+    }
+}
+#[test]
+fn lifecycle_aba_before_posted_test() {
+    posted_lifecycle_contract(LifecycleEdge::BeforeTest);
+}
+#[test]
+fn lifecycle_aba_between_successful_test_and_commit() {
+    posted_lifecycle_contract(LifecycleEdge::AfterTest);
+}
+#[test]
+fn lifecycle_change_after_accepted_commit_preserves_receipt() {
+    posted_lifecycle_contract(LifecycleEdge::AfterCommit);
+}
+#[test]
+fn lifecycle_presentation_only_withdrawal_keeps_commit() {
+    posted_lifecycle_contract(LifecycleEdge::RouteOnly);
+}
+#[test]
+fn lifecycle_fresh_request_in_sleeping_phase() {
+    posted_lifecycle_contract(LifecycleEdge::None);
+}
+
+#[test]
+fn callback_delegate_rejects_foreign_missing_or_dropped_lifecycle_owner() {
+    use lawn_compositor::session::{
+        session_controller::SessionController, session_state::SessionState,
+    };
+    let main = MainLoop::new().unwrap();
+    let hardware = hardware();
+    let request = configuration(&hardware);
+    let owner = SessionController::new(None, None, SessionState::Active);
+    let other = SessionController::new(None, None, SessionState::Active);
+    let delegate = |owner| {
+        CallbackNativeDisplayDelegate::new(
+            main.event_loop(),
+            hardware.clone(),
+            owner,
+            Some(Rc::new(|_, _, _| {
+                panic!("foreign/dead operation reached native handler")
+            })),
+            None,
+        )
+    };
+    let target = delegate(Some(&owner));
+    let other_op = delegate(Some(&other)).begin_configuration();
+    let missing = delegate(None).begin_configuration();
+    let dead = target.begin_configuration();
+    for op in [missing, other_op] {
+        let result = Rc::new(RefCell::new(None));
+        target.configure(&request, ConfigureMode::TestOnly, op, record(&result));
+        wait(&main, || result.borrow().is_some());
+        assert_eq!(
+            result.take().unwrap().error.code,
+            DisplayErrorCode::StaleConfiguration
+        );
+    }
+    drop(owner);
+    let result = Rc::new(RefCell::new(None));
+    target.configure(&request, ConfigureMode::Commit, dead, record(&result));
+    wait(&main, || result.borrow().is_some());
+    assert_eq!(
+        result.take().unwrap().error.code,
+        DisplayErrorCode::StaleConfiguration
+    );
 }

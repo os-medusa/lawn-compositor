@@ -160,7 +160,7 @@ fn source_state_serializes_actual_native_manager_and_current_mode() {
     let hardware = hardware();
     let manager = Rc::new(DisplayManager::default());
     let native_delegate =
-        CallbackNativeDisplayDelegate::new(main.event_loop(), hardware.clone(), None, None);
+        CallbackNativeDisplayDelegate::new(main.event_loop(), hardware.clone(), None, None, None);
     let controller = DisplayConfigurationController::new(
         main.event_loop(),
         manager.clone(),
