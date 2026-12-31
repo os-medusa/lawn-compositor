@@ -3,7 +3,8 @@ use super::{
     display_configuration_controller::DisplayConfigurationController,
     display_configuration_validator::validate_extended, display_manager::DisplayManager,
     display_preferences::DisplayPreferences, display_types::*,
-    recommended_scale::recommended_scale, recovery_intent::RecoverySource,
+    native_reprobe_rescue::ReprobeReceipt, recommended_scale::recommended_scale,
+    recovery_intent::RecoverySource,
 };
 use lawn_toolkit::base::{
     event_loop::EventLoop,
@@ -17,6 +18,12 @@ use std::{
     time::Duration,
 };
 pub type Probe = Rc<dyn Fn() -> Option<HardwareSnapshot>>;
+pub(super) struct ProbeOutcome {
+    pub hardware: HardwareSnapshot,
+    pub reprobe: Option<ReprobeReceipt>,
+}
+type NativeProbe = Rc<dyn Fn() -> Option<ProbeOutcome>>;
+
 // Local request generations are not DRM topology generations: even a failed
 // probe (no new hardware snapshot) may have been superseded by another request.
 enum Run {
@@ -28,7 +35,7 @@ pub struct DisplayTopologyCoordinator {
     manager: Rc<DisplayManager>,
     delegate: Rc<CallbackNativeDisplayDelegate>,
     controller: Rc<DisplayConfigurationController>,
-    probe: Probe,
+    probe: NativeProbe,
     preferences: DisplayPreferences,
     retry: Rc<Timer>,
     _operation_finished: Subscription,
@@ -47,6 +54,28 @@ impl DisplayTopologyCoordinator {
         delegate: Rc<CallbackNativeDisplayDelegate>,
         controller: Rc<DisplayConfigurationController>,
         probe: Probe,
+        preferences: DisplayPreferences,
+    ) -> Rc<Self> {
+        Self::new_with_probe(
+            ev,
+            manager,
+            delegate,
+            controller,
+            Rc::new(move || {
+                probe().map(|hardware| ProbeOutcome {
+                    hardware,
+                    reprobe: None,
+                })
+            }),
+            preferences,
+        )
+    }
+    pub(super) fn new_with_probe(
+        ev: &Rc<EventLoop>,
+        manager: Rc<DisplayManager>,
+        delegate: Rc<CallbackNativeDisplayDelegate>,
+        controller: Rc<DisplayConfigurationController>,
+        probe: NativeProbe,
         preferences: DisplayPreferences,
     ) -> Rc<Self> {
         Rc::new_cyclic(|weak: &Weak<Self>| {
@@ -189,7 +218,9 @@ impl DisplayTopologyCoordinator {
         if let Some(applied) = self.manager.applied() {
             self.revision.set(self.revision.get().max(applied.revision));
         }
-        let Some(hardware) = (self.probe)().filter(HardwareSnapshot::is_valid) else {
+        let Some(ProbeOutcome { hardware, reprobe }) =
+            (self.probe)().filter(|p| p.hardware.is_valid())
+        else {
             if self.superseded(generation) {
                 return;
             }
@@ -250,13 +281,14 @@ impl DisplayTopologyCoordinator {
             self.finish_current(generation, true);
             return;
         }
-        self.controller.apply_topology(&request, source, |token| {
-            self.consumed.set(generation);
-            self.owner.replace(Run::Applying {
-                generation,
-                token: token.into(),
+        self.controller
+            .apply_topology(&request, source, reprobe, |token| {
+                self.consumed.set(generation);
+                self.owner.replace(Run::Applying {
+                    generation,
+                    token: token.into(),
+                });
             });
-        });
     }
 }
 

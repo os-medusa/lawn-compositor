@@ -11,6 +11,7 @@ use super::{
     native_display_delegate::{ConfigureMode, ConfigureOperation, PowerState},
     native_hdr_runtime::HdrNote,
     native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
+    native_reprobe_rescue::RescueReceipt,
 };
 use crate::{
     backend::drm::{
@@ -318,6 +319,31 @@ impl NativeColorPowerPolicy {
         configuration: &DisplayConfiguration,
         mode: ConfigureMode,
         operation: &ConfigureOperation,
+        rescue: Option<&RescueReceipt>,
+    ) -> ConfigurationResult {
+        self.configure_exact_with(
+            &backend.runtime.outputs,
+            || backend.runtime.topology_epoch(),
+            manager,
+            configuration,
+            mode,
+            operation,
+            rescue,
+            |changes, options, forward| {
+                backend.configure_native_modes_with_forward(changes, options, forward)
+            },
+        )
+    }
+    pub(crate) fn configure_exact_with(
+        &mut self,
+        outputs: &NativeInitialOutputs,
+        epoch: impl Fn() -> u64,
+        manager: &DisplayManager,
+        configuration: &DisplayConfiguration,
+        mode: ConfigureMode,
+        operation: &ConfigureOperation,
+        rescue: Option<&RescueReceipt>,
+        execute:impl FnOnce(&[NativeModeChange],NativeConfigurationOptions,&dyn Fn()->bool)->crate::backend::drm::drm_output_configuration::GroupedConfigurationResult,
     ) -> ConfigurationResult {
         use DisplayErrorCode::*;
         let Some(hardware) = manager.hardware() else {
@@ -332,15 +358,31 @@ impl NativeColorPowerPolicy {
             &hardware,
             applied.as_ref(),
             configuration,
-            &backend.runtime.outputs.heads(),
+            &outputs.heads(),
             mode,
             operation,
         ) {
             Ok(ready) => ready,
             Err(error) => return failure(error),
         };
+        // COMMIT's live facts may service queued native work. Recheck the
+        // exact projected receipt now, before acquiring issuing authority.
+        // The same read-only forward proof then follows target preparation
+        // and every new native issue, not compensation/adoption.
+        if let Some(proof) = rescue {
+            if !proof.current(outputs, epoch(), manager, self, operation, configuration)
+                || !proof.matches_plan(&plan)
+            {
+                return failure(error(
+                    StaleConfiguration,
+                    "Native reprobe rescue admission changed before issue",
+                    vec![],
+                ));
+            }
+        }
+        let forward = || rescue.is_none_or(|proof| proof.forward(outputs));
         if !plan.changes.is_empty() {
-            let result = backend.configure_native_modes(
+            let result = execute(
                 &plan.changes,
                 NativeConfigurationOptions {
                     test_only: mode == ConfigureMode::TestOnly,
@@ -348,6 +390,7 @@ impl NativeColorPowerPolicy {
                     keep_carried_frame: self.keep_carried_frame,
                     carry_over_while_secure: self.carry_over_while_secure,
                 },
+                &forward,
             );
             if !result.succeeded() {
                 let affected = states
@@ -391,7 +434,7 @@ impl NativeColorPowerPolicy {
                     break;
                 }
                 if !change.hdr {
-                    if let Some(head) = backend.runtime.outputs.heads().into_iter().find(|head| {
+                    if let Some(head) = outputs.heads().into_iter().find(|head| {
                         head.output.binding.model().display_id == change.display.value()
                     }) {
                         head.output

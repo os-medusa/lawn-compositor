@@ -6,7 +6,7 @@
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 use super::{
     display_configuration_validator::validate_extended, display_types::*,
-    native_display_delegate::*,
+    native_display_delegate::*, native_reprobe_rescue::ReprobeReceipt,
 };
 use lawn_toolkit::base::signal::Subscription;
 use std::{
@@ -57,7 +57,7 @@ impl DisplayConfigurator {
         request: &DisplayConfiguration,
         completion: ConfigureCallback,
     ) {
-        self.run(hardware, revision, request, false, completion);
+        self.run(hardware, revision, request, false, None, completion);
     }
     pub fn apply(
         &self,
@@ -66,7 +66,17 @@ impl DisplayConfigurator {
         request: &DisplayConfiguration,
         completion: ConfigureCallback,
     ) {
-        self.run(hardware, revision, request, true, completion);
+        self.run(hardware, revision, request, true, None, completion);
+    }
+    pub(crate) fn apply_reprobe(
+        &self,
+        hardware: &HardwareSnapshot,
+        revision: u64,
+        request: &DisplayConfiguration,
+        reprobe: Option<ReprobeReceipt>,
+        completion: ConfigureCallback,
+    ) {
+        self.run(hardware, revision, request, true, reprobe, completion);
     }
     fn run(
         &self,
@@ -74,6 +84,7 @@ impl DisplayConfigurator {
         revision: u64,
         request: &DisplayConfiguration,
         commit: bool,
+        reprobe: Option<ReprobeReceipt>,
         completion: ConfigureCallback,
     ) {
         if self.busy.get() {
@@ -96,7 +107,7 @@ impl DisplayConfigurator {
         let weak = self.this.clone();
         let hardware = hardware.clone();
         let normalized = validated.normalized.clone();
-        let operation = self.delegate.begin_configuration();
+        let operation = self.delegate.begin_configuration().with_reprobe(reprobe);
         self.delegate.configure(
             &validated.normalized,
             ConfigureMode::TestOnly,

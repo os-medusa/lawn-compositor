@@ -11,6 +11,7 @@ use super::{
     display_preferences::DisplayPreferences,
     display_types::*,
     native_display_delegate::{NativeDisplayDelegate, PowerState},
+    native_reprobe_rescue::ReprobeReceipt,
     recovery_intent::{RecoveryIntent, RecoverySource},
 };
 use lawn_toolkit::base::{
@@ -60,7 +61,7 @@ fn inherit_color(request: &mut DisplayConfiguration, applied: &AppliedConfigurat
 enum RequestKind {
     Layout,
     Color(DisplayId, OutputColorSettings),
-    Automatic(RecoverySource),
+    Automatic(RecoverySource, Option<ReprobeReceipt>),
 }
 #[derive(Clone)]
 struct Preview {
@@ -331,7 +332,7 @@ impl DisplayConfigurationController {
             "topology",
             -1,
             next_token("apply"),
-            RequestKind::Automatic(RecoverySource::Startup),
+            RequestKind::Automatic(RecoverySource::Startup, None),
         )
     }
     // Reconciliation must own the operation before even a synchronous rejection
@@ -340,6 +341,7 @@ impl DisplayConfigurationController {
         &self,
         request: &DisplayConfiguration,
         source: RecoverySource,
+        reprobe: Option<ReprobeReceipt>,
         register: impl FnOnce(&str),
     ) {
         let token = next_token("apply");
@@ -349,7 +351,7 @@ impl DisplayConfigurationController {
             "topology",
             -1,
             token,
-            RequestKind::Automatic(source),
+            RequestKind::Automatic(source, reprobe),
         );
     }
     fn apply_with_token(
@@ -360,7 +362,7 @@ impl DisplayConfigurationController {
         token: String,
         kind: RequestKind,
     ) -> String {
-        let automatic = matches!(kind, RequestKind::Automatic(_));
+        let automatic = matches!(kind, RequestKind::Automatic(..));
         if self.busy()
             || self.preview.borrow().is_some()
             || self.manager.is_publishing()
@@ -397,10 +399,15 @@ impl DisplayConfigurationController {
         let normalized = validated.normalized.clone();
         let hardware_copy = hardware.clone();
         let revision = previous.revision;
-        self.configurator.apply(
+        let reprobe = match &kind {
+            RequestKind::Automatic(_, reprobe) => reprobe.clone(),
+            _ => None,
+        };
+        self.configurator.apply_reprobe(
             &hardware,
             revision,
             &normalized,
+            reprobe,
             Box::new(move |mut result| {
                 let Some(this) = weak.upgrade() else {
                     return;
@@ -431,7 +438,7 @@ impl DisplayConfigurationController {
                 if applied.revision <= previous.revision {
                     applied.revision = previous.revision.wrapping_add(1);
                 }
-                if let RequestKind::Automatic(source) = kind {
+                if let RequestKind::Automatic(source, _) = kind {
                     // Own the original desired layout before any manager
                     // subscriber can invalidate topology during publication.
                     if result.degraded
@@ -568,7 +575,7 @@ impl DisplayConfigurationController {
                 }
                 true
             }
-            RequestKind::Automatic(_) => unreachable!("automatic recovery has no user preview"),
+            RequestKind::Automatic(..) => unreachable!("automatic recovery has no user preview"),
         }
     }
     pub fn confirm(&self, token: &str, owner: &str) -> String {

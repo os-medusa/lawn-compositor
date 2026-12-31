@@ -7,25 +7,58 @@
 use super::display_types::{
     ConfigurationResult, DisplayConfiguration, DisplayError, DisplayId, HardwareSnapshot,
 };
+use super::native_reprobe_rescue::{ReprobeReceipt, RescueReceipt};
 use crate::session::session_controller::SessionController;
 use lawn_toolkit::base::signal::Signal;
-use std::rc::Weak;
+use std::{
+    cell::OnceCell,
+    rc::{Rc, Weak},
+};
 
 /// Process-local rejection check shared by TEST and COMMIT. Neither this
 /// snapshot nor its absence grants native authority or describes IPC state.
 #[derive(Clone)]
-pub struct ConfigureOperation(Option<(Weak<SessionController>, u64)>);
+pub struct ConfigureOperation {
+    lifecycle: Option<(Weak<SessionController>, u64)>,
+    reprobe: Option<ReprobeReceipt>,
+    rescue: Rc<OnceCell<RescueReceipt>>,
+}
 
 impl ConfigureOperation {
     pub(crate) fn capture(session: Option<&Weak<SessionController>>) -> Self {
-        Self(session.map(|owner| {
-            let revision = owner.upgrade().map_or(0, |s| s.last_lifecycle_transition());
-            (owner.clone(), revision)
-        }))
+        Self {
+            lifecycle: session.map(|owner| {
+                let revision = owner.upgrade().map_or(0, |s| s.last_lifecycle_transition());
+                (owner.clone(), revision)
+            }),
+            reprobe: None,
+            rescue: Rc::new(OnceCell::new()),
+        }
     }
 
+    pub(crate) fn with_reprobe(mut self, reprobe: Option<ReprobeReceipt>) -> Self {
+        self.reprobe = reprobe;
+        self
+    }
+    pub(super) fn reprobe(&self) -> Option<&ReprobeReceipt> {
+        self.reprobe.as_ref()
+    }
+    pub(super) fn rescue(&self) -> Option<&RescueReceipt> {
+        self.rescue.get()
+    }
+    pub(super) fn record_rescue(&self, receipt: RescueReceipt) -> bool {
+        self.rescue.set(receipt).is_ok()
+    }
+    pub(super) fn ordinary_active(&self) -> bool {
+        self.is_current()
+            && self
+                .lifecycle
+                .as_ref()
+                .and_then(|(owner, _)| owner.upgrade())
+                .is_some_and(|s| s.allows_supervised_shell())
+    }
     pub(crate) fn is_current(&self) -> bool {
-        self.0.as_ref().is_none_or(|(owner, revision)| {
+        self.lifecycle.as_ref().is_none_or(|(owner, revision)| {
             owner
                 .upgrade()
                 .is_some_and(|s| s.last_lifecycle_transition() == *revision)
@@ -33,7 +66,7 @@ impl ConfigureOperation {
     }
 
     pub(crate) fn current_for(&self, session: Option<&Weak<SessionController>>) -> bool {
-        match (&self.0, session) {
+        match (&self.lifecycle, session) {
             (Some((origin, _)), Some(owner)) => origin.ptr_eq(owner) && self.is_current(),
             (None, None) => true,
             _ => false,

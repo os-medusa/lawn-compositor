@@ -8,7 +8,9 @@ use super::{
     display_identity::DisplayIdentity,
     display_manager::DisplayManager,
     display_preferences::DisplayPreferences,
-    display_topology_coordinator::{DisplayTopologyCoordinator, source_topology_candidate},
+    display_topology_coordinator::{
+        DisplayTopologyCoordinator, ProbeOutcome, source_topology_candidate,
+    },
     display_types::{
         AppliedConfiguration, ConfigurationResult, DisplayError, DisplayErrorCode, DisplayId,
         HardwareSnapshot,
@@ -19,6 +21,7 @@ use super::{
     native_hdr_runtime::NativeHdrBackendRef,
     native_output_publisher::{NativeOutputPublisher, NativePublisherContext},
     native_power::reconcile_reprobed_policy,
+    native_reprobe_rescue::{ReprobeReceipt, configure_reprobe_rescue},
     native_wake_retry::NativeWakeRetry,
     night_light::NightLight,
 };
@@ -180,6 +183,27 @@ impl NativeDisplayController {
                             .is_some_and(|h| h.topology_generation == hardware.topology_generation)
                         && backend.runtime.topology_epoch() == epoch
                 };
+                if let Some(result) = configure_reprobe_rescue(
+                    &backend.runtime.outputs,
+                    || backend.runtime.topology_epoch(),
+                    &manager,
+                    &mut policy,
+                    operation,
+                    request,
+                    mode,
+                    |policy, candidate, phase, proof| {
+                        policy.configure_exact(
+                            &backend,
+                            &manager,
+                            candidate,
+                            phase,
+                            operation,
+                            Some(proof),
+                        )
+                    },
+                ) {
+                    return result;
+                }
                 let result = configure_with_fallback(
                     &hardware,
                     revision,
@@ -187,7 +211,8 @@ impl NativeDisplayController {
                     mode,
                     |candidate, phase| {
                         policy.linear_buffers = linear.get();
-                        policy.configure_exact(&backend, &manager, candidate, phase, operation)
+                        policy
+                            .configure_exact(&backend, &manager, candidate, phase, operation, None)
                     },
                     current,
                     || {
@@ -310,7 +335,7 @@ impl NativeDisplayController {
                     }
                 }
             });
-            let topology = DisplayTopologyCoordinator::new(
+            let topology = DisplayTopologyCoordinator::new_with_probe(
                 &event_loop,
                 manager.clone(),
                 delegate.clone(),
@@ -592,7 +617,7 @@ impl NativeDisplayController {
     /// replacement EGL/GBM targets and callback owners are prepared before
     /// retiring a still-working route. The coordinator installs the new
     /// hardware snapshot and empty baseline, then tests/commits its layout.
-    pub fn reprobe_existing(&self) -> Option<HardwareSnapshot> {
+    pub(super) fn reprobe_existing(&self) -> Option<ProbeOutcome> {
         let hardware = self.manager.hardware()?;
         if self.controller.busy()
             || self.manager.is_publishing()
@@ -714,7 +739,22 @@ impl NativeDisplayController {
         if !old_hdr.is_empty() {
             self.refresh_color_later();
         }
-        Some(retired.hardware)
+        // Publication/bind callbacks can supersede the accepted hardware
+        // result. Keep that result, but never mint fresh rescue evidence for
+        // a replaced native generation.
+        let reprobe = (self.backend.runtime.topology_epoch() == retired.epoch
+            && self.backend.runtime.configuration_authority()())
+        .then(|| {
+            ReprobeReceipt::bound(
+                &retired.hardware,
+                &self.backend.runtime.outputs,
+                retired.epoch,
+            )
+        });
+        Some(ProbeOutcome {
+            hardware: retired.hardware,
+            reprobe,
+        })
     }
     /// Register the already-built service on the host's authorized session
     /// bus, after native display initialization as in CompositorShell::initDisplay.
