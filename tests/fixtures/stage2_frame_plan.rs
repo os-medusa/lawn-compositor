@@ -41,12 +41,12 @@ use std::{
 };
 
 #[derive(Default)]
-struct Observation {
+struct Observation<const N: usize = 2> {
     begins: Cell<u64>,
     contexts: RefCell<Vec<OutputRenderContext>>,
     final_tokens: RefCell<Vec<u64>>,
-    // Pixels (6,5) outside and (7,6) inside the 2x2 SHM damage.
-    pixels: RefCell<Vec<[u32; 2]>>,
+    // Exact device-space sample pixels from every completed software frame.
+    pixels: RefCell<Vec<[u32; N]>>,
     callbacks: Cell<u64>,
 }
 
@@ -54,13 +54,13 @@ struct Observation {
 // not a scanout BO; no framebuffer, export or physical GPU is asserted.
 struct LocalEglStorage;
 impl CompositedFrameStorage for LocalEglStorage {}
-struct EglTarget {
+struct EglTarget<const N: usize = 2> {
     context: Rc<EglContext>,
     target: Rc<RefCell<EglRenderTarget>>,
-    observed: Rc<Observation>,
-    samples: [(i32, i32); 2],
+    observed: Rc<Observation<N>>,
+    samples: [(i32, i32); N],
 }
-impl CompositedTarget for EglTarget {
+impl<const N: usize> CompositedTarget for EglTarget<N> {
     fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
         let context = renderer.state().output_context().clone();
         let ok = renderer.begin_frame(self.target.clone());
@@ -73,7 +73,7 @@ impl CompositedTarget for EglTarget {
     #[allow(unsafe_code)]
     fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
         let gl = self.context.gl().unwrap();
-        let mut pixels = [0; 2];
+        let mut pixels = [0; N];
         for (index, (x, y)) in self.samples.into_iter().enumerate() {
             let mut rgba = [0; 4];
             // SAFETY: the real EGL target is current and the 1x1 RGBA

@@ -6,6 +6,8 @@ use lawn_compositor::{
     compositor::{
         fence_watch::SurfaceDispatcher,
         output::{Output, OutputView},
+        output_scale::OutputScale,
+        sub_surface::SurfaceId,
     },
     core::main_loop::MainLoop,
     display::{
@@ -27,10 +29,11 @@ use lawn_compositor::{
     },
     wm::{
         desks::{DesksCreationRemovalSource, DesksSwitchSource},
+        window::Window,
         window_manager::WindowManager,
     },
 };
-use lawn_toolkit::base::geometry::Rect;
+use lawn_toolkit::base::geometry::{Rect, Size};
 use std::{
     cell::RefCell,
     fs::File,
@@ -198,6 +201,16 @@ struct Peer {
 }
 impl Peer {
     fn start(server: &Rc<Server<ProtocolState>>, title: &'static str, initial: Bgra) -> Self {
+        Self::start_scaled(server, title, initial, 1, patch_rect())
+    }
+
+    fn start_scaled(
+        server: &Rc<Server<ProtocolState>>,
+        title: &'static str,
+        initial: Bgra,
+        buffer_scale: i32,
+        physical_patch: Rect,
+    ) -> Self {
         let (s, c) = UnixStream::pair().unwrap();
         server.insert_client(s).unwrap();
         let (commands, requests) = mpsc::channel();
@@ -217,13 +230,21 @@ impl Peer {
             let mut state = ClientState::default();
             queue.roundtrip(&mut state).unwrap();
             assert!(state.configure.is_some());
+            // Preserve the original 1× protocol workload; for the scaled
+            // case buffer_scale is applied with the first real attachment.
+            if buffer_scale != 1 {
+                surface.set_buffer_scale(buffer_scale);
+            }
             let mut buffers = Vec::new();
             let mut commit = |frame: Frame| {
                 let mut pixels = frame.background.repeat((SIDE * SIDE) as usize);
                 if let Some(pixel) = frame.patch {
-                    let patch = patch_rect();
-                    let offset = ((patch.y() * SIDE + patch.x()) * 4) as usize;
-                    pixels[offset..offset + 4].copy_from_slice(&pixel);
+                    for y in physical_patch.y()..physical_patch.y() + physical_patch.height() {
+                        for x in physical_patch.x()..physical_patch.x() + physical_patch.width() {
+                            let offset = ((y * SIDE + x) * 4) as usize;
+                            pixels[offset..offset + 4].copy_from_slice(&pixel);
+                        }
+                    }
                 }
                 let mut file = File::from(
                     rustix::fs::memfd_create(
@@ -313,11 +334,22 @@ impl Peer {
     }
 }
 
-#[test]
-fn native_workspace_reveal_copies_latest_deferred_shm_and_delivers_callbacks() {
+struct WorkspaceFixture<const N: usize> {
+    compositor: SurfaceDispatcher,
+    wm: Rc<WindowManager>,
+    server: Rc<Server<ProtocolState>>,
+    outputs: [NativeRuntimeFixture; 1],
+    observed: Rc<Observation<N>>,
+    _binding: SceneOutputBinding,
+}
+
+fn workspace_fixture<const N: usize>(
+    model: Output,
+    samples: [(i32, i32); N],
+) -> WorkspaceFixture<N> {
     let main = MainLoop::new().unwrap();
     let scene = Rc::new(Scene::default());
-    scene.set_size(SIZE);
+    scene.set_size(model.logical_size());
     let compositor =
         SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
     let wm = WindowManager::new(
@@ -325,12 +357,6 @@ fn native_workspace_reveal_copies_latest_deferred_shm_and_delivers_callbacks() {
         main.event_loop().clone(),
         Some(Seat::new()),
     );
-    let model = Output {
-        name: "workspace-reveal".into(),
-        display_id: "workspace-reveal".into(),
-        pixel_size: SIZE,
-        ..Default::default()
-    };
     compositor
         .mutate(|tree| {
             wm.set_output_bounds(tree, model.logical_bounds());
@@ -347,8 +373,8 @@ fn native_workspace_reveal_copies_latest_deferred_shm_and_delivers_callbacks() {
     create_shm_global(&server.handle());
     create_xdg_shell_global(&server, &wm, Duration::from_secs(2)).unwrap();
     let context = EglContext::create_surfaceless(8).unwrap();
-    let observed = Rc::new(Observation::default());
-    let (output, _binding) =
+    let observed = Rc::new(Observation::<N>::default());
+    let (output, binding) =
         NativeRuntimeFixture::new_with(main, no_color_config(), |driver, event_loop| {
             let bound = SceneOutputBinding::new(
                 driver.without_plane_promotion(),
@@ -358,7 +384,7 @@ fn native_workspace_reveal_copies_latest_deferred_shm_and_delivers_callbacks() {
                         EglRenderTarget::create_pbuffer(&context, SIZE).unwrap(),
                     )),
                     observed: observed.clone(),
-                    samples: [(16, 18), (19, 17)], // outside, inside the one-pixel patch
+                    samples,
                 },
                 &SceneOutputContext {
                     renderer: Rc::new(RefCell::new(EglRenderer::new(context.clone()))),
@@ -397,6 +423,54 @@ fn native_workspace_reveal_copies_latest_deferred_shm_and_delivers_callbacks() {
     assert!(output.runtime.enable().unwrap());
     output.flip(1, 1);
     quiesce(&outputs);
+    WorkspaceFixture {
+        compositor,
+        wm,
+        server,
+        outputs,
+        observed,
+        _binding: binding,
+    }
+}
+
+fn place(compositor: &SurfaceDispatcher, window: &Rc<Window>, bounds: Rect) -> SurfaceId {
+    let surface = window.root_surface().unwrap();
+    compositor
+        .mutate(|tree| {
+            window.set_decorated(tree, false);
+            window.set_bounds(tree, bounds);
+            assert_eq!(window.content_bounds(), bounds);
+            assert_eq!(tree.surface(surface).unwrap().content_size(), bounds.size());
+            assert_eq!(
+                tree.surface_node(surface)
+                    .unwrap()
+                    .with(|n| n.absolute_geometry()),
+                Some(bounds)
+            );
+        })
+        .unwrap();
+    surface
+}
+
+#[test]
+fn native_workspace_reveal_copies_latest_deferred_shm_and_delivers_callbacks() {
+    let WorkspaceFixture {
+        compositor,
+        wm,
+        server,
+        outputs,
+        observed,
+        _binding,
+    } = workspace_fixture(
+        Output {
+            name: "workspace-reveal".into(),
+            display_id: "workspace-reveal".into(),
+            pixel_size: SIZE,
+            ..Default::default()
+        },
+        [(16, 18), (19, 17)], // outside, inside the one-pixel patch
+    );
+    let output = &outputs[0];
     let desk_a = wm.desks().active_desk();
     let find = |title| {
         wm.windows()
@@ -404,27 +478,7 @@ fn native_workspace_reveal_copies_latest_deferred_shm_and_delivers_callbacks() {
             .find(|w| w.title() == title)
             .expect("mapped real XDG window")
     };
-    let place = |window: &Rc<lawn_compositor::wm::window::Window>| {
-        let surface = window.root_surface().unwrap();
-        compositor
-            .mutate(|tree| {
-                window.set_decorated(tree, false);
-                window.set_bounds(tree, bounds());
-                assert_eq!(window.content_bounds(), bounds());
-                assert_eq!(
-                    tree.surface(surface).unwrap().content_size(),
-                    bounds().size()
-                );
-                assert_eq!(
-                    tree.surface_node(surface)
-                        .unwrap()
-                        .with(|n| n.absolute_geometry()),
-                    Some(bounds())
-                );
-            })
-            .unwrap();
-        surface
-    };
+    let place = |window: &Rc<Window>| place(&compositor, window, bounds());
     let pixels = || *observed.pixels.borrow().last().unwrap();
     let uploads = || compositor.read(|tree| tree.texture_upload_work());
     let stats = || output.runtime.inspect(|d| d.statistics()).unwrap();
@@ -622,6 +676,318 @@ fn native_workspace_reveal_copies_latest_deferred_shm_and_delivers_callbacks() {
         "quiet follow-up performs no duplicate upload"
     );
     for peer in [a, b] {
+        peer.command(Command::Stop, &server, output);
+        peer.join.join().unwrap();
+    }
+    quiesce(&outputs);
+}
+
+#[test]
+fn native_workspace_reveal_coalesces_two_scaled_hidden_clients_independently() {
+    const CYAN: Bgra = [255, 255, 0, 255];
+    const MAGENTA: Bgra = [255, 0, 255, 255];
+    const WHITE: Bgra = [255, 255, 255, 255];
+    const BLACK: Bgra = [0, 0, 0, 255];
+    const SCALE: i32 = 2;
+    let model = Output {
+        name: "workspace-reveal-2x".into(),
+        display_id: "workspace-reveal-2x".into(),
+        pixel_size: SIZE,
+        scale: OutputScale::from_numerator(240).unwrap(),
+        render_scale: 2.0,
+        ..Default::default()
+    };
+    let viewport = Rect::new(0, 0, 32, 24);
+    assert_eq!(model.logical_bounds(), viewport);
+    assert_eq!(model.pixel_size, Size::new(64, 48));
+    // Each independent 16×16 physical SHM buffer is 8×8 logical at
+    // wl_surface.buffer_scale=2. DamageBuffer remains in physical units:
+    // [6,10)² buffer pixels is [3,5)² logical, well inside each window.
+    let left = Rect::new(2, 3, 8, 8);
+    let right = Rect::new(18, 3, 8, 8);
+    let physical_patch = Rect::new(6, 6, 4, 4);
+    assert!(!left.intersects(right));
+    let WorkspaceFixture {
+        compositor,
+        wm,
+        server,
+        outputs,
+        observed,
+        _binding,
+    } = workspace_fixture(
+        model,
+        // Per window, local physical (4,8) outside and (7,7) inside
+        // the patch, clear of the painted rounded-corner highlight.
+        // Device positions include the independently placed logical origin.
+        [(8, 14), (11, 13), (40, 14), (43, 13)],
+    );
+    let output = &outputs[0];
+    let desk_a = wm.desks().active_desk();
+    let find = |title| {
+        wm.windows()
+            .into_iter()
+            .find(|w| w.title() == title)
+            .expect("mapped real XDG window")
+    };
+    let pixels = || *observed.pixels.borrow().last().unwrap();
+    let uploads = || compositor.read(|tree| tree.texture_upload_work());
+    let stats = || output.runtime.inspect(|d| d.statistics()).unwrap();
+    let poll = |peer: &Peer| peer.command(Command::Poll, &server, output);
+    let check_mapping = |surface| {
+        compositor.read(|tree| {
+            let surface = tree.surface(surface).unwrap();
+            assert_eq!(surface.mapping().buffer_scale, SCALE);
+            assert_eq!(surface.buffer_size(), Size::new(SIDE, SIDE));
+            assert_eq!(
+                surface.content_size(),
+                Size::new(SIDE / SCALE, SIDE / SCALE)
+            );
+        });
+    };
+    let initial_receipts = Receipts {
+        releases: vec![0],
+        callbacks: vec![0],
+    };
+
+    // Both eventual hidden windows really map, render and release their
+    // initial SHM buffers on the same desk, with distinct physical samples.
+    let hidden = [
+        ("scaled hidden A", RED, left),
+        ("scaled hidden C", BLUE, right),
+    ]
+    .map(|(title, color, bounds)| {
+        let peer = Peer::start_scaled(&server, title, color, SCALE, physical_patch);
+        peer.receive(&server, output);
+        let window = find(title);
+        let surface = place(&compositor, &window, bounds);
+        check_mapping(surface);
+        assert_eq!(wm.desks().desk_of(&window).unwrap().id(), desk_a.id());
+        assert!(compositor.read(|tree| tree.effectively_visible(surface)));
+        quiesce(&outputs);
+        assert_eq!(poll(&peer), initial_receipts);
+        (peer, window, surface)
+    });
+    assert_eq!(pixels(), [argb(RED), argb(RED), argb(BLUE), argb(BLUE)]);
+
+    let desk_b = wm
+        .desks()
+        .new_desk(DesksCreationRemovalSource::Keyboard, "scaled visible B")
+        .unwrap();
+    compositor
+        .mutate(|tree| {
+            wm.desks()
+                .activate_desk(tree, &desk_b, DesksSwitchSource::DeskRestored)
+        })
+        .unwrap();
+    assert_eq!(wm.desks().active_desk().id(), desk_b.id());
+    for (_, window, surface) in &hidden {
+        assert!(window.is_desk_hidden());
+        assert!(!compositor.read(|tree| tree.effectively_visible(*surface)));
+    }
+    // A third, independent real client on the active desk overlaps the
+    // left probe pair only (the hidden clients are on another desk).
+    let b = Peer::start_scaled(&server, "scaled visible B", WHITE, SCALE, physical_patch);
+    b.receive(&server, output);
+    let wb = find("scaled visible B");
+    let bid = place(&compositor, &wb, left);
+    check_mapping(bid);
+    assert_eq!(wm.desks().desk_of(&wb).unwrap().id(), desk_b.id());
+    assert!(compositor.read(|tree| tree.effectively_visible(bid)));
+    quiesce(&outputs);
+    assert_eq!(poll(&b), initial_receipts);
+    // The default Scene clear is opaque black; neither stale hidden C
+    // sample may survive the actual desk switch.
+    assert_eq!(
+        pixels(),
+        [argb(WHITE), argb(WHITE), argb(BLACK), argb(BLACK)]
+    );
+    let baseline = uploads();
+    assert_eq!(baseline.pending, 0);
+
+    let patch = |tag, background, color| Frame {
+        tag,
+        background,
+        patch: Some(color),
+        damage: physical_patch,
+    };
+    let hidden_updates = [
+        [Frame::full(1, GREEN), Frame::full(1, CYAN)],
+        [patch(2, GREEN, RED), patch(2, CYAN, MAGENTA)],
+        [patch(3, GREEN, YELLOW), patch(3, CYAN, RED)],
+    ];
+    // Independently exercise correct 2× partial damage on the visible
+    // client as well, instead of only observing hidden full-copy debt.
+    let visible_updates = [
+        Frame::full(1, RED),
+        patch(2, RED, MAGENTA),
+        patch(3, RED, WHITE),
+    ];
+    let assert_deferred = |peer: &Peer, surface: SurfaceId, tag: u32| {
+        assert_eq!(
+            poll(peer),
+            Receipts {
+                releases: (0..tag).collect(),
+                callbacks: vec![0],
+            }
+        );
+        compositor.read(|tree| {
+            assert!(tree.can_defer_texture_upload(surface));
+            assert!(!tree.effectively_visible(surface));
+            assert_eq!(
+                tree.surface(surface)
+                    .unwrap()
+                    .committed_frame_callback_count(),
+                tag as usize
+            );
+            assert_eq!(
+                tree.surface(surface)
+                    .unwrap()
+                    .in_flight_frame_callback_count(),
+                0
+            );
+        });
+    };
+    for (frames, visible) in hidden_updates.into_iter().zip(visible_updates) {
+        let tag = frames[0].tag;
+        assert_eq!(visible.tag, tag);
+        let before = uploads();
+        for (index, ((peer, _, surface), frame)) in hidden.iter().zip(frames).enumerate() {
+            assert_eq!(frame.tag, tag);
+            peer.command(Command::Commit(frame), &server, output);
+            check_mapping(*surface);
+            quiesce(&outputs);
+            let deferred = uploads();
+            assert_eq!(
+                deferred.copied_storage_transactions_accepted,
+                before.copied_storage_transactions_accepted
+            );
+            // At most one pending storage transaction per hidden surface,
+            // independently coalesced across each client's further attaches.
+            assert_eq!(deferred.pending, if tag == 1 { index + 1 } else { 2 });
+            assert_deferred(peer, *surface, tag);
+        }
+        // Every visible buffer is a positive control: normal rendering,
+        // actual matching recording-KMS completion, exactly one accepted
+        // upload and delivery of that client's own callbacks/releases.
+        let before_frame = stats();
+        let before_begins = observed.begins.get();
+        b.command(Command::Commit(visible), &server, output);
+        check_mapping(bid);
+        quiesce(&outputs);
+        assert_eq!(
+            pixels(),
+            [
+                argb(visible.background),
+                argb(visible.patch.unwrap_or(visible.background)),
+                argb(BLACK),
+                argb(BLACK),
+            ],
+        );
+        assert!(observed.begins.get() > before_begins);
+        let after_frame = stats();
+        assert!(
+            after_frame.kms_commits > before_frame.kms_commits
+                && after_frame.unique_completions > before_frame.unique_completions
+        );
+        assert_eq!(
+            uploads().copied_storage_transactions_accepted,
+            baseline.copied_storage_transactions_accepted + u64::from(tag)
+        );
+        assert_eq!(uploads().pending, 2);
+        assert_eq!(
+            poll(&b),
+            Receipts {
+                releases: (0..=tag).collect(),
+                callbacks: (0..=tag).collect(),
+            }
+        );
+        for (peer, _, surface) in &hidden {
+            assert_deferred(peer, *surface, tag);
+        }
+    }
+    assert!(uploads().deferral_decisions > baseline.deferral_decisions);
+
+    let before_reveal = uploads();
+    let old_frames = observed.pixels.borrow().len();
+    let before_frame = stats();
+    // Only the real nonanimated WM desk switch can reveal the two latest
+    // backings; no new hidden-client commit or manually forced repaint.
+    compositor
+        .mutate(|tree| {
+            wm.desks()
+                .activate_desk(tree, &desk_a, DesksSwitchSource::DeskRestored)
+        })
+        .unwrap();
+    assert_eq!(wm.desks().active_desk().id(), desk_a.id());
+    assert!(wb.is_desk_hidden());
+    assert!(!compositor.read(|tree| tree.effectively_visible(bid)));
+    for (_, window, surface) in &hidden {
+        assert!(!window.is_desk_hidden());
+        assert!(compositor.read(|tree| tree.effectively_visible(*surface)));
+    }
+    quiesce(&outputs);
+    let expected_pixels = [argb(GREEN), argb(YELLOW), argb(CYAN), argb(RED)];
+    let frames = observed.pixels.borrow();
+    assert!(frames.len() > old_frames);
+    assert_eq!(
+        frames[old_frames], expected_pixels,
+        "first revealed 2× frame must copy both latest independent whole backings"
+    );
+    assert_eq!(*frames.last().unwrap(), expected_pixels);
+    drop(frames);
+    let after_frame = stats();
+    assert!(
+        after_frame.kms_commits > before_frame.kms_commits
+            && after_frame.unique_completions > before_frame.unique_completions
+    );
+    assert_eq!(
+        uploads().copied_storage_transactions_accepted,
+        before_reveal.copied_storage_transactions_accepted + 2
+    );
+    assert_eq!(uploads().pending, 0);
+    let expected = Receipts {
+        releases: (0..=3).collect(),
+        callbacks: (0..=3).collect(),
+    };
+    for (peer, _, surface) in &hidden {
+        assert_eq!(poll(peer), expected);
+        compositor.read(|tree| {
+            assert_eq!(
+                tree.surface(*surface)
+                    .unwrap()
+                    .committed_frame_callback_count(),
+                0
+            );
+            assert_eq!(
+                tree.surface(*surface)
+                    .unwrap()
+                    .in_flight_frame_callback_count(),
+                0
+            );
+        });
+    }
+    assert_eq!(poll(&b), expected);
+    // Verify actual native rendering used the 2× output context rather
+    // than merely requesting a scale in the test model.
+    assert!(observed.contexts.borrow().iter().all(|context| {
+        context.output_id == "workspace-reveal-2x"
+            && context.logical_viewport == viewport
+            && context.native_target_size == SIZE
+            && context.scale == 2.0
+    }));
+    let settled = uploads();
+    quiesce(&outputs);
+    for (peer, _, _) in &hidden {
+        assert_eq!(poll(peer), expected);
+    }
+    assert_eq!(poll(&b), expected);
+    assert_eq!(
+        uploads(),
+        settled,
+        "quiet follow-up performs no duplicate upload"
+    );
+
+    for peer in hidden.into_iter().map(|(peer, _, _)| peer).chain([b]) {
         peer.command(Command::Stop, &server, output);
         peer.join.join().unwrap();
     }
