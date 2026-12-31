@@ -402,6 +402,13 @@ fn native_visual_shape_outline_cache_and_client_snap_at_fractional_scale() {
     state.outline_color = RED;
     state.highlight_color = Color { a: 0., ..BLACK };
     f.renderer.clear(BLACK);
+
+    f.renderer.state_mut().paint_clip = Some(Rect::new(18, 18, 65, 45));
+    let translated = AffineTransform::from_translate(120., 0.);
+    paint_shape_outline(&mut f.renderer, &state, &translated, 1.);
+    assert_eq!(f.renderer.state().texture_cache_misses(), 0);
+    f.renderer.state_mut().paint_clip = None;
+
     paint_shape_outline(&mut f.renderer, &state, &AffineTransform::default(), 1.);
     assert_eq!(f.renderer.state().texture_cache_misses(), 1);
     let first = f.rgba(24, 50);

@@ -120,6 +120,10 @@ pub fn paint_shape_outline(
         renderer.state().raster_scale(),
         state.outline_width_px.ceil() as i32 + 1,
     );
+    let target = transform.map_rect_f(raster.target());
+    if !renderer.draws_into(target.to_enclosing_rect()) {
+        return;
+    }
     let color = |c: Color| format!(":{},{},{},{}", c.r, c.g, c.b, c.a);
     let key = format!(
         "shape-outline:{}{}{}{}{}",
@@ -147,11 +151,8 @@ pub fn paint_shape_outline(
             "window outline",
         )]
     });
-    let target = transform.map_rect_f(raster.target());
     if let Some(texture) = textures.first().and_then(|t| t.as_ref()) {
-        if renderer.draws_into(target.to_enclosing_rect()) {
-            renderer.draw_texture_f(texture.as_ref(), target, opacity);
-        }
+        renderer.draw_texture_f(texture.as_ref(), target, opacity);
     }
 }
 pub fn client_body_snap(
