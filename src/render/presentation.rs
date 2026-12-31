@@ -130,6 +130,10 @@ pub struct PresentationSubmission {
 }
 
 impl PresentationSubmission {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.participants.is_empty()
+    }
+
     pub fn add(&mut self, content: Option<&Rc<PresentationContent>>, zero_copy: bool) {
         let Some(content) = content else {
             return;
