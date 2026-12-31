@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! Real output runtime and synthetic DRM-file events, with recorded atomic
+//! requests. The only substituted boundary is native allocation/commit.
+use super::*;
+use crate::{
+    backend::drm::{
+        drm_device_api::{
+            AtomicCommitReceipt, AtomicCommitRequest, AtomicTestRequest, DrmFramebufferDevice,
+            FramebufferParams,
+        },
+        drm_framebuffer::DrmFramebufferImporter,
+        drm_output_discovery::NativeOutputConfig,
+        drm_output_frames::{DrawRequest, DrmOutputFrames, OutputDrawHost, PreparedFrame},
+        drm_output_runtime::DrmOutputRuntime,
+        drm_plane::DrmPlane,
+        drm_properties::DrmPropertyMap,
+        page_flip_events::DrmPageFlipSource,
+        scanout_controller::{PlaneContent, ScanoutConfig, ScanoutController},
+        scene_output_host::SceneDrawSettings,
+        submitted_frame::CompositedFrameStorage,
+    },
+    compositor::{fence_watch::SurfaceDispatcher, output::Output},
+    core::main_loop::MainLoop,
+    display::{
+        native_initial_outputs::NativeOutputDevice,
+        native_scene_output::SceneOutputBinding,
+        output_frame_binding::{FrameTokens, OutputFrameBinding},
+    },
+    render::output_scheduler::{Reason, monotonic_now},
+    scene::scene::Scene,
+};
+use lawn_toolkit::base::geometry::{Rect, Size};
+use std::{
+    cell::{Cell, RefCell},
+    os::{fd::BorrowedFd, unix::net::UnixDatagram},
+    time::{Duration, Instant},
+};
+
+const SIZE: Size = Size::new(64, 48);
+const FORMAT: u32 = Fourcc::Xrgb8888 as u32;
+const CRTC: u32 = 5;
+const CONNECTOR: u32 = 6;
+const PLANE: u32 = 10;
+type Log = Rc<RefCell<Vec<(usize, u64, bool)>>>;
+struct Device {
+    index: usize,
+    log: Log,
+    reject: Cell<bool>,
+}
+impl DrmFramebufferDevice for Device {
+    fn prime_fd_to_handle(&self, _: BorrowedFd<'_>) -> Option<u32> {
+        None
+    }
+    fn close_handle(&self, _: u32) -> bool {
+        true
+    }
+    fn add_framebuffer(&self, _: &FramebufferParams) -> Option<u32> {
+        None
+    }
+    fn remove_framebuffer(&self, _: u32) -> bool {
+        true
+    }
+    fn test_atomic(&self, _: AtomicTestRequest<'_>) -> bool {
+        true
+    }
+    fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<AtomicCommitReceipt> {
+        let token = request.event_token();
+        let receipt = request
+            .issue(|| (!self.reject.get()).then_some(()).ok_or(()))
+            .ok();
+        self.log
+            .borrow_mut()
+            .push((self.index, token, receipt.is_some()));
+        receipt
+    }
+}
+struct Storage(Rc<Cell<usize>>);
+impl CompositedFrameStorage for Storage {}
+impl Drop for Storage {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+struct Host(Rc<Cell<usize>>);
+impl OutputDrawHost for Host {
+    fn render_attempt(
+        &mut self,
+        request: DrawRequest,
+        prepared: &mut bool,
+        _: &mut ScanoutController,
+    ) -> Option<PreparedFrame> {
+        *prepared = true;
+        Some(PreparedFrame {
+            planes: vec![PlaneContent {
+                plane_id: PLANE,
+                framebuffer_id: 50 + request.frame as u32,
+                format: FORMAT,
+                source_rect: Rect::from(SIZE),
+                display_rect: Rect::from(SIZE),
+                ..Default::default()
+            }],
+            presentation: Default::default(),
+            composited: Some(Box::new(Storage(self.0.clone()))),
+            drawn_at: None,
+            drawn_mark: Default::default(),
+            drawn_fence: Default::default(),
+            secure_content: false,
+        })
+    }
+}
+fn config() -> ScanoutConfig {
+    let mut props = DrmPropertyMap::default();
+    for (i, name) in [
+        "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W",
+        "CRTC_H",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        props.insert(name, i as u32 + 1, 0);
+    }
+    let mut crtc = DrmPropertyMap::default();
+    crtc.insert("MODE_ID", 20, 0);
+    crtc.insert("ACTIVE", 21, 0);
+    let mut connector = DrmPropertyMap::default();
+    connector.insert("CRTC_ID", 22, 0);
+    ScanoutConfig {
+        crtc_id: CRTC,
+        connector_id: CONNECTOR,
+        mode_size: SIZE,
+        crtc_properties: crtc,
+        connector_properties: connector,
+        planes: vec![DrmPlane {
+            id: PLANE,
+            possible_crtcs: 1,
+            plane_type: drm_ffi::DRM_PLANE_TYPE_PRIMARY,
+            properties: props,
+            formats: BTreeMap::from([(FORMAT, vec![0])]),
+        }],
+        ..Default::default()
+    }
+}
+struct Card {
+    main: MainLoop,
+    writer: UnixDatagram,
+    device: Rc<Device>,
+    source: Rc<DrmPageFlipSource>,
+}
+impl Card {
+    fn new(index: usize, log: Log) -> Self {
+        let main = MainLoop::new().unwrap();
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let source =
+            Rc::new(DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap());
+        Self {
+            main,
+            writer,
+            device: Rc::new(Device {
+                index,
+                log,
+                reject: Cell::new(false),
+            }),
+            source,
+        }
+    }
+    fn head(&self, dropped: Rc<Cell<usize>>) -> NativeBoundHead {
+        let name = format!("head{}", self.device.index);
+        let scanout = config();
+        let driver = DrmOutputFrames::new(
+            ScanoutController::new(
+                DrmFramebufferImporter::new(self.device.clone()),
+                scanout.clone(),
+            ),
+            self.source.clone(),
+            77,
+            100.,
+            monotonic_now,
+            true,
+            true,
+            || true,
+        );
+        let runtime = DrmOutputRuntime::new(driver, Host(dropped), self.main.event_loop().clone());
+        let scene = Scene::default();
+        let binding = OutputFrameBinding::new(
+            SurfaceDispatcher::with_surface_container(self.main.event_loop().clone(), scene.root()),
+            &runtime,
+            Output {
+                name: name.clone(),
+                display_id: name.clone(),
+                pixel_size: SIZE,
+                ..Default::default()
+            },
+            Rc::new(FrameTokens::default()),
+            false,
+        )
+        .unwrap();
+        let mode = drm_ffi::drm_mode_modeinfo {
+            hdisplay: SIZE.width as u16,
+            vdisplay: SIZE.height as u16,
+            ..Default::default()
+        }
+        .into();
+        NativeBoundHead {
+            config: RefCell::new(NativeOutputConfig {
+                scanout,
+                primary_plane_id: PLANE,
+                mode,
+                modes: vec![mode],
+                name: name.clone(),
+                edid: vec![],
+                port_path: name.clone(),
+                physical_size_mm: SIZE,
+                subpixel: smithay::reexports::drm::control::connector::SubPixel::HorizontalRgb,
+                plane_properties: Default::default(),
+                allow_hdr: false,
+            }),
+            carried_frame: RefCell::default(),
+            device: NativeOutputDevice {
+                key: name.clone(),
+                path: name,
+                driver: "recording".into(),
+                foreign_renderer: false,
+                format: FORMAT,
+            },
+            output: SceneOutputBinding {
+                runtime: runtime.clone(),
+                binding,
+                settings: Rc::new(SceneDrawSettings::default()),
+                native_hdr: None,
+            },
+            cursor_sink: Rc::new(runtime),
+        }
+    }
+    fn flip(&self, head: &NativeBoundHead, frame: u64) {
+        let token = head
+            .output
+            .runtime
+            .inspect(|d| d.token_for_frame(frame).unwrap())
+            .unwrap();
+        let now = monotonic_now();
+        let mut bytes = Vec::new();
+        bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+        bytes.extend(32u32.to_ne_bytes());
+        bytes.extend(token.to_ne_bytes());
+        for word in [
+            (now / 1_000_000_000) as u32,
+            ((now % 1_000_000_000) / 1000) as u32,
+            frame as u32,
+            CRTC,
+        ] {
+            bytes.extend(word.to_ne_bytes());
+        }
+        self.writer.send(&bytes).unwrap();
+        self.main.event_loop().dispatch().unwrap();
+        assert_eq!(
+            head.output
+                .runtime
+                .inspect(|d| d.frames().scanout_frame())
+                .unwrap(),
+            Some(frame)
+        );
+    }
+}
+struct Pair {
+    cards: [Card; 2],
+    old: NativeInitialOutputs,
+    replacement: Vec<Rc<NativeBoundHead>>,
+    drop_counts: [Rc<Cell<usize>>; 2],
+    log: Log,
+}
+impl Pair {
+    fn new() -> Self {
+        let log: Log = Default::default();
+        let cards = [0, 1].map(|i| Card::new(i, log.clone()));
+        let drop_counts: [Rc<Cell<usize>>; 2] = Default::default();
+        let old = NativeInitialOutputs::new(
+            cards
+                .iter()
+                .zip(&drop_counts)
+                .map(|(card, dropped)| card.head(dropped.clone()))
+                .collect(),
+        );
+        for (head, card) in old.heads().iter().zip(&cards) {
+            assert!(head.output.runtime.enable().unwrap());
+            card.flip(head, 1);
+        }
+        let replacement = cards
+            .iter()
+            .map(|card| Rc::new(card.head(Default::default())))
+            .collect();
+        Self {
+            cards,
+            old,
+            replacement,
+            drop_counts,
+            log,
+        }
+    }
+    fn prepared(&self) -> NativePreparedReprobe {
+        NativePreparedReprobe {
+            epoch: 42,
+            heads: vec![], // The bound-head factory substitutes only native allocation.
+            connector_ids: self
+                .replacement
+                .iter()
+                .map(|h| (h.device.path.clone(), BTreeSet::from([CONNECTOR])))
+                .collect(),
+            routes: self
+                .replacement
+                .iter()
+                .map(|h| ReprobeRoute::from_config(&h.device.path, &h.config.borrow()))
+                .collect(),
+            device_formats: BTreeMap::new(),
+            secondary_devices: vec![],
+        }
+    }
+    fn stage(&self, removed: impl Fn(&NativeBoundHead) -> bool) -> io::Result<StagedNativeReprobe> {
+        self.prepared().stage(
+            &self.old.heads(),
+            removed,
+            DisplayIdentity::default(),
+            |heads, _| {
+                assert!(heads.is_empty());
+                Ok((
+                    self.replacement.clone(),
+                    HardwareSnapshot {
+                        topology_generation: 43,
+                        ..Default::default()
+                    },
+                ))
+            },
+        )
+    }
+    fn assert_retained(&self, which: usize, head: &NativeBoundHead) {
+        assert_eq!(self.drop_counts[which].get(), 0);
+        head.output
+            .runtime
+            .inspect(|d| {
+                assert!(d.enabled());
+                assert_eq!(d.frames().scanout_frame(), Some(1));
+                assert!(d.frames().retained_planes().is_some());
+                assert!(!d.configuration_route().retiring);
+            })
+            .unwrap();
+    }
+    fn assert_retired(&self, which: usize, head: &NativeBoundHead) {
+        assert_eq!(self.drop_counts[which].get(), 1);
+        head.output
+            .runtime
+            .inspect(|d| {
+                assert!(!d.enabled());
+                assert!(d.frames().retained_planes().is_none());
+                assert!(d.configuration_route().retiring);
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn abandoned_stale_and_reincarnated_stage_never_retire_old_scanout() {
+    let p = Pair::new();
+    let old = p.old.heads();
+    let before = p.log.borrow().clone();
+    // Drop a staged candidate whose fresh targets have no other owners.
+    let weak = RefCell::new(Vec::new());
+    let abandoned = p
+        .prepared()
+        .stage(
+            &old,
+            |_| false,
+            DisplayIdentity::default(),
+            |_, _| {
+                let replacement = p
+                    .cards
+                    .iter()
+                    .map(|card| Rc::new(card.head(Default::default())))
+                    .collect::<Vec<_>>();
+                weak.replace(replacement.iter().map(Rc::downgrade).collect());
+                Ok((replacement, HardwareSnapshot::default()))
+            },
+        )
+        .unwrap();
+    drop(abandoned);
+    assert!(weak.borrow().iter().all(|head| head.upgrade().is_none()));
+    // Binding failure and a genuinely borrowed old route are preparation
+    // failures; neither can reach the real retire call.
+    assert!(
+        p.prepared()
+            .stage(
+                &old,
+                |_| false,
+                DisplayIdentity::default(),
+                |_, _| Err(io::ErrorKind::WouldBlock.into())
+            )
+            .is_err()
+    );
+    {
+        let _borrowed = old[1].config.borrow_mut();
+        assert!(p.stage(|_| false).is_err());
+    }
+    assert!(matches!(
+        p.stage(|_| false)
+            .unwrap()
+            .retire(&p.old, |epoch| epoch == 43),
+        Err(ReprobeRetirementFailure::BeforeRetirement)
+    ));
+    let stage = p.stage(|_| false).unwrap();
+    // Same connector names and routes, different actual owner references.
+    p.old.replace_heads(p.replacement.clone());
+    assert!(matches!(
+        stage.retire(&p.old, |epoch| epoch == 42),
+        Err(ReprobeRetirementFailure::BeforeRetirement)
+    ));
+    p.old.replace_heads(old.clone());
+    assert_eq!(*p.log.borrow(), before);
+    for (i, head) in old.iter().enumerate() {
+        p.assert_retained(i, head);
+    }
+    // A real subsequent scheduler frame/flip still uses the original owner.
+    let head = &old[0];
+    head.output.runtime.schedule_frame(Reason::Scene, true);
+    let until = Instant::now() + Duration::from_secs(2);
+    while p.log.borrow().len() == before.len() {
+        assert!(Instant::now() < until, "healthy route did not commit");
+        std::thread::sleep(Duration::from_millis(1));
+        p.cards[0].main.event_loop().dispatch().unwrap();
+    }
+    p.cards[0].flip(head, 2);
+}
+
+#[test]
+fn stage_is_one_shot_and_returns_exact_bound_heads_only_after_ordered_retirement() {
+    let p = Pair::new();
+    let old = p.old.heads();
+    let before = p.log.borrow().len();
+    let stage = p.stage(|_| false).unwrap();
+    assert_eq!(p.log.borrow().len(), before);
+    let retired = stage.retire(&p.old, |epoch| epoch == 42).unwrap();
+    assert_eq!(&p.log.borrow()[before..], &[(0, 0, true), (1, 0, true)]);
+    for (i, head) in old.iter().enumerate() {
+        p.assert_retired(i, head);
+    }
+    assert_eq!(retired.epoch, 42);
+    assert_eq!(retired.hardware.topology_generation, 43);
+    for (actual, expected) in retired.replacement.iter().zip(&p.replacement) {
+        assert!(Rc::ptr_eq(actual, expected));
+    }
+    // No publication yet: the original heads remain in the output list.
+    for (actual, expected) in p.old.heads().iter().zip(&old) {
+        assert!(Rc::ptr_eq(actual, expected));
+    }
+    for head in &retired.replacement {
+        assert!(!head.output.runtime.inspect(|d| d.enabled()).unwrap());
+    }
+}
+
+#[test]
+fn failure_or_revocation_after_first_retirement_never_returns_ready_replacement() {
+    for revoke in [false, true] {
+        let p = Pair::new();
+        let old = p.old.heads();
+        let before = p.log.borrow().len();
+        p.cards[1].device.reject.set(!revoke);
+        let result = p.stage(|_| false).unwrap().retire(&p.old, |epoch| {
+            epoch == 42 && (!revoke || p.log.borrow().len() == before)
+        });
+        assert!(matches!(
+            result,
+            Err(ReprobeRetirementFailure::RetirementStarted)
+        ));
+        p.assert_retired(0, &old[0]);
+        assert_eq!(p.drop_counts[1].get(), 0);
+        old[1]
+            .output
+            .runtime
+            .inspect(|d| assert_eq!(d.frames().scanout_frame(), Some(1)))
+            .unwrap();
+        if revoke {
+            assert_eq!(&p.log.borrow()[before..], &[(0, 0, true)]);
+        } else {
+            assert_eq!(&p.log.borrow()[before..], &[(0, 0, true), (1, 0, false)]);
+        }
+        for (actual, expected) in p.old.heads().iter().zip(&old) {
+            assert!(Rc::ptr_eq(actual, expected));
+        }
+        p.cards[1].device.reject.set(false);
+    }
+}
+
+#[test]
+fn already_removed_device_is_not_issued_again_by_surviving_stage() {
+    let p = Pair::new();
+    let old = p.old.heads();
+    let before = p.log.borrow().len();
+    p.cards[1].source.stop_removed_device();
+    old[1].output.runtime.retire_removed_device().unwrap();
+    p.assert_retired(1, &old[1]);
+    let mut prepared = p.prepared();
+    prepared
+        .routes
+        .retain(|route| route.device_path != old[1].device.path);
+    prepared.connector_ids.remove(&old[1].device.path);
+    let stage = prepared
+        .stage(
+            &old,
+            |head| std::ptr::eq(head, old[1].as_ref()),
+            DisplayIdentity::default(),
+            |_, _| Ok((vec![p.replacement[0].clone()], HardwareSnapshot::default())),
+        )
+        .unwrap();
+    assert_eq!(p.log.borrow().len(), before);
+    let retired = stage.retire(&p.old, |epoch| epoch == 42).unwrap();
+    assert_eq!(retired.replacement.len(), 1);
+    assert!(Rc::ptr_eq(&retired.replacement[0], &p.replacement[0]));
+    assert_eq!(&p.log.borrow()[before..], &[(0, 0, true)]);
+}

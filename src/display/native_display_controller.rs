@@ -25,7 +25,10 @@ use super::{
     night_light::NightLight,
 };
 use crate::{
-    backend::drm::{drm_hotplug_monitor::DrmHotplugMonitor, native_reprobe::NativePreparedReprobe},
+    backend::drm::{
+        drm_hotplug_monitor::DrmHotplugMonitor,
+        native_reprobe::{NativePreparedReprobe, ReprobeRetirementFailure},
+    },
     core::{
         native_session_runtime::NativeBackendSession, native_wayland_globals::NativeWaylandGlobals,
     },
@@ -627,7 +630,7 @@ impl NativeDisplayController {
                 return None;
             }
         }
-        let mut prepared = match NativePreparedReprobe::prepare(&self.backend, &refresh) {
+        let prepared = match NativePreparedReprobe::prepare(&self.backend, &refresh) {
             Ok(prepared) => prepared,
             Err(error) => {
                 crate::core::logging::cf_drm().log(
@@ -643,16 +646,18 @@ impl NativeDisplayController {
                 return None;
             }
         };
-        let mut identity = self.identity.borrow().clone();
-        let (replacement, next_hardware) = match self.backend.bind_reprobe_heads(
-            std::mem::take(&mut prepared.heads),
-            &mut identity,
-            &hardware,
-            policy.experimental_hdr_enabled,
-            policy.color_transform,
-        ) {
-            Ok(result) => result,
-            Err(error) => {
+        let identity = self.identity.borrow().clone();
+        let staged = match prepared.stage(&old, removed_head, identity, |heads, identity| {
+            self.backend.bind_reprobe_heads(
+                heads,
+                identity,
+                &hardware,
+                policy.experimental_hdr_enabled,
+                policy.color_transform,
+            )
+        }) {
+            Ok(staged) => staged,
+            Err(_) => {
                 drop(policy);
                 if removed_any {
                     self.manager.clear_applied(hardware.topology_generation);
@@ -660,76 +665,41 @@ impl NativeDisplayController {
                 return None;
             }
         };
-        // Resolve all surviving routes before touching native old owners.
-        let retirements = match old
-            .iter()
-            .map(|head| {
-                if removed_head(head) {
-                    Ok(None)
-                } else {
-                    prepared.retirement_for(head).map(Some)
-                }
-            })
-            .collect::<io::Result<Vec<_>>>()
-        {
-            Ok(result) => result,
-            Err(_) => {
-                if removed_any {
-                    drop(policy);
-                    self.manager.clear_applied(hardware.topology_generation);
-                }
-                return None;
-            }
-        };
-        let current = || {
+        let current = |epoch| {
             !self.backend.runtime.is_stopped()
                 && self.backend.backend.session.is_active()
-                && self.backend.runtime.topology_epoch() == prepared.epoch
+                && self.backend.runtime.topology_epoch() == epoch
         };
-        if !current() {
-            if removed_any {
+        let retired = match staged.retire(&self.backend.runtime.outputs, current) {
+            Ok(retired) => retired,
+            Err(failure) => {
+                // An irreversible retirement may already have stopped a route
+                // even if later KMS work was rejected. Hold unproven owners and
+                // never advertise the stale physical layout as applied.
                 drop(policy);
-                self.manager.clear_applied(hardware.topology_generation);
-            }
-            return None;
-        }
-        for (head, retire) in old.iter().zip(retirements) {
-            let Some(retire) = retire else { continue };
-            if !current() {
-                drop(policy);
-                self.manager.clear_applied(hardware.topology_generation);
+                if removed_any || failure == ReprobeRetirementFailure::RetirementStarted {
+                    self.manager.clear_applied(hardware.topology_generation);
+                }
                 return None;
             }
-            let retirement = head
-                .output
-                .runtime
-                .retire_for_reprobe(retire.connector_exists, retire.keep_route);
-            if !matches!(retirement, Ok(true)) {
-                // A retirement may have stopped a route even when KMS
-                // rejected the request. Hold old buffer owners, but never
-                // leave the stale physical layout advertised as applied.
-                drop(policy);
-                self.manager.clear_applied(hardware.topology_generation);
-                return None;
-            }
-        }
-        if !current() || self.publisher.replace_outputs(replacement).is_err() {
+        };
+        if !current(retired.epoch) || self.publisher.replace_outputs(retired.replacement).is_err() {
             drop(policy);
             self.manager.clear_applied(hardware.topology_generation);
             return None;
         }
         self.backend
             .backend
-            .replace_secondary_devices(prepared.secondary_devices);
+            .replace_secondary_devices(retired.secondary_devices);
         self.backend.runtime.rebind_head_subscriptions();
-        self.identity.replace(identity);
-        reconcile_reprobed_policy(&mut policy, &next_hardware, &old_hdr);
+        self.identity.replace(retired.identity);
+        reconcile_reprobed_policy(&mut policy, &retired.hardware, &old_hdr);
         drop(policy);
         self._wake.reset_if_empty();
         if !old_hdr.is_empty() {
             self.refresh_color_later();
         }
-        Some(next_hardware)
+        Some(retired.hardware)
     }
     /// Register the already-built service on the host's authorized session
     /// bus, after native display initialization as in CompositorShell::initDisplay.
