@@ -77,6 +77,10 @@ pub struct OutputArea {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ManagerObserverId(u64);
+/// Identifies the exact installed layer-zone aggregate, including an equal
+/// reinstall. This is a local owner receipt, not an output/authority revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayerZoneInstallId(u64);
 struct ManagerObserverEntry {
     id: ManagerObserverId,
     observer: Weak<dyn WindowManagerObserver>,
@@ -160,6 +164,7 @@ pub struct WindowManager {
     previous_displays: RefCell<Vec<LogicalDisplay>>,
     window_outputs: RefCell<HashMap<u64, String>>,
     zones: RefCell<ExclusiveZones>,
+    layer_zone_install: Cell<Option<LayerZoneInstallId>>,
     placement: Placement,
     remembered: RefCell<HashMap<(String, String), RememberedPlacement>>,
     shell_metadata: RefCell<HashMap<SurfaceId, ShellWindowMetadata>>,
@@ -226,6 +231,7 @@ impl WindowManager {
             previous_displays: RefCell::default(),
             window_outputs: RefCell::default(),
             zones: RefCell::default(),
+            layer_zone_install: Cell::new(None),
             placement: Placement,
             remembered: RefCell::default(),
             shell_metadata: RefCell::default(),
@@ -779,17 +785,20 @@ impl WindowManager {
     }
     pub fn resting_work_area_for_output(&self, output: Rect) -> Rect {
         if let Some(logical) = self.logical_for_output(output) {
-            return self.zones.borrow().apply_output(
-                logical.work_area,
-                &logical.wayland_name,
-                logical.primary,
-                false,
-            );
+            return self.resting_work_area_for_logical(&logical);
         }
         if self.display_manager().is_some() || output != self.output.get() {
             return Rect::default();
         }
         self.zones.borrow().apply(output).intersected(output)
+    }
+    pub(crate) fn resting_work_area_for_logical(&self, logical: &LogicalDisplay) -> Rect {
+        self.zones.borrow().apply_output(
+            logical.work_area,
+            &logical.wayland_name,
+            logical.primary,
+            false,
+        )
     }
     pub fn overview_output_areas(&self) -> Vec<OutputArea> {
         let mut areas = self.output_areas();
@@ -950,7 +959,13 @@ impl WindowManager {
         t: &mut SurfaceHierarchy,
         zones: std::collections::BTreeMap<String, super::layer_shell::Margins>,
         overview: std::collections::BTreeMap<String, super::layer_shell::Margins>,
-    ) {
+    ) -> LayerZoneInstallId {
+        let install = LayerZoneInstallId(self.layer_zone_install.get().map_or(1, |current| {
+            current
+                .0
+                .checked_add(1)
+                .expect("layer zone install exhaustion")
+        }));
         let (ordinary_changed, overview_changed) = {
             let mut current = self.zones.borrow_mut();
             (
@@ -958,6 +973,9 @@ impl WindowManager {
                 current.set_overview_layer_zones(overview),
             )
         };
+        // Record before notifying anyone. Reentrant installs must not return
+        // the newer receipt as though it belonged to this outer aggregate.
+        self.layer_zone_install.set(Some(install));
         if ordinary_changed {
             self.apply_exclusive_zones(t);
             if self.display_manager().is_some() {
@@ -967,15 +985,14 @@ impl WindowManager {
         if ordinary_changed || overview_changed {
             self.notify(t, |o, t| o.on_exclusive_zones_changed(t));
         }
+        install
+    }
+    pub(crate) fn layer_zone_install_id(&self) -> Option<LayerZoneInstallId> {
+        self.layer_zone_install.get()
     }
     pub fn layer_base_work_area(&self, output: Rect) -> Rect {
         if let Some(logical) = self.logical_for_output(output) {
-            return self.zones.borrow().apply_legacy_output(
-                logical.work_area,
-                &logical.wayland_name,
-                logical.primary,
-                false,
-            );
+            return self.layer_base_work_area_for_logical(&logical);
         }
         if self.display_manager().is_none() && output == self.output.get() {
             return self
@@ -984,6 +1001,14 @@ impl WindowManager {
                 .apply_legacy_output(output, "", true, false);
         }
         Rect::default()
+    }
+    pub(crate) fn layer_base_work_area_for_logical(&self, logical: &LogicalDisplay) -> Rect {
+        self.zones.borrow().apply_legacy_output(
+            logical.work_area,
+            &logical.wayland_name,
+            logical.primary,
+            false,
+        )
     }
     pub fn clear_exclusive_zone(&self, t: &mut SurfaceHierarchy, token: u64) {
         if self.zones.borrow_mut().clear(token) {

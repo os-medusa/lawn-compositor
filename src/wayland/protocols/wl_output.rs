@@ -352,6 +352,28 @@ impl OutputRegistry {
             .find(|(_, output)| output.active.get() && output.metrics.borrow().name == name)
             .map(|(id, _)| *id)
     }
+    /// Read-side identity proof: an ambiguous active name is not a mapping.
+    pub(super) fn unique_active_output(&self, name: &str) -> Option<(OutputId, Output)> {
+        let registry = self.0.borrow();
+        let mut matching = registry
+            .outputs
+            .iter()
+            .filter(|(_, output)| output.active.get() && output.metrics.borrow().name == name);
+        let (id, output) = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        let metrics = output.metrics.borrow().clone();
+        Some((*id, metrics))
+    }
+    pub(super) fn active_output_count(&self) -> usize {
+        self.0
+            .borrow()
+            .outputs
+            .values()
+            .filter(|o| o.active.get())
+            .count()
+    }
     pub(super) fn on_removed(
         &self,
         f: impl Fn(OutputId) + 'static,

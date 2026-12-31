@@ -1,5 +1,8 @@
 //! Standard zwlr_layer_shell_v1 adapter. Keep resources on this Wayland
 //! connection; the existing WindowManager and SurfaceHierarchy own mapping.
+#[cfg(test)]
+#[path = "layer_geometry_tests.rs"]
+mod layer_geometry_tests;
 use super::{
     ProtocolState,
     wl_output::{OutputId, OutputRegistry},
@@ -9,8 +12,13 @@ use crate::wm::dock_layout_manager::{DockAutoHideBehavior, NativeDockPolicy};
 use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
-        sub_surface::{SurfaceHierarchy, SurfaceId},
+        output::OutputTransform,
+        sub_surface::{OutputViewsObserver, SurfaceHierarchy, SurfaceId},
         surface_observer::{InstallRoleState, ObserverId, ReceivedCommit, SurfaceObserver},
+    },
+    display::{
+        display_manager::DisplayManager,
+        display_types::{DisplayRotation, LogicalDisplay},
     },
     wayland::{
         privileged_client::{PrivilegeGate, ShellComponent},
@@ -23,7 +31,8 @@ use crate::{
         types::{FocusPolicy, ScreenEdge, WindowRole},
         window::Window,
         window_manager::{
-            ManagerObserverId, OutputArea, ShellWindowMetadata, WindowInit, WindowManager,
+            LayerZoneInstallId, ManagerObserverId, OutputArea, ShellWindowMetadata, WindowInit,
+            WindowManager,
         },
         window_manager_observer::WindowManagerObserver,
     },
@@ -72,6 +81,56 @@ pub const LAYER_SHELL_VERSION: u32 = 1;
 #[derive(Clone, Copy)]
 pub struct GlobalData(u64);
 
+/// The ordinary layer arrangement depends on logical placement, legacy
+/// reservations, and the actual output object it arranges against. Rotation,
+/// secondary mirror destinations and color are verified separately in the
+/// current projection, not used as fictitious layer-layout invalidations.
+#[derive(Clone, Debug, PartialEq)]
+struct LayerLayoutInput {
+    name: String,
+    output: OutputId,
+    bounds: Rect,
+    primary: bool,
+    base: Rect,
+}
+struct LayerLayoutBasis {
+    display: Weak<DisplayManager>,
+    inputs: Vec<LayerLayoutInput>,
+}
+impl LayerLayoutBasis {
+    fn same(&self, other: &Self) -> bool {
+        self.display.ptr_eq(&other.display) && self.inputs == other.inputs
+    }
+}
+struct LayerSettlement {
+    install: LayerZoneInstallId,
+    basis: LayerLayoutBasis,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SettledRestingOutput {
+    pub output: OutputId,
+    pub logical: LogicalDisplay,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SettledRestingGeometry {
+    pub instance: String,
+    pub seat: String,
+    pub topology_generation: u64,
+    pub applied_revision: u64,
+    pub outputs: Vec<SettledRestingOutput>,
+}
+
+/// Crate-local observation of the existing layer owner; obtain it outside
+/// the Wayland server state borrow before querying. No presentation receipt.
+#[derive(Clone)]
+pub(crate) struct LayerGeometryObservation(Weak<LayerRegistry>);
+impl LayerGeometryObservation {
+    pub(crate) fn current(&self) -> Option<SettledRestingGeometry> {
+        self.0.upgrade()?.settled_geometry()
+    }
+}
+
 pub(super) struct LayerRegistry {
     manager: Weak<WindowManager>,
     server: Weak<Server<ProtocolState>>,
@@ -84,6 +143,8 @@ pub(super) struct LayerRegistry {
     placement_gate: RefCell<Option<PrivilegeGate>>,
     dock_reflow: RefCell<lawn_toolkit::base::signal::Subscription>,
     dock_reflow_pending: Cell<bool>,
+    settlement: RefCell<Option<LayerSettlement>>,
+    geometry_views: RefCell<Option<Rc<OutputViewsObserver>>>,
 }
 
 struct ReflowGuard<'a>(&'a Cell<bool>);
@@ -110,6 +171,8 @@ impl LayerRegistry {
             placement_gate: RefCell::new(None),
             dock_reflow: RefCell::default(),
             dock_reflow_pending: Cell::new(false),
+            settlement: RefCell::default(),
+            geometry_views: RefCell::default(),
         });
         let erased: Rc<dyn WindowManagerObserver> = this.clone();
         this.observer.set(Some(manager.add_observer(&erased)));
@@ -149,6 +212,203 @@ impl LayerRegistry {
             );
         this
     }
+
+    fn observe_geometry_views(self: &Rc<Self>, dispatcher: &SurfaceDispatcher) {
+        // DisplayManager can publish while the tree is borrowed, before the
+        // actual view/registry source converges. Observe the existing output
+        // view transaction and reflow only when a coherent basis still needs
+        // an installation; not on every display revision or nested callback.
+        let weak = Rc::downgrade(self);
+        let source_dispatcher = dispatcher.clone();
+        let view_observer: Rc<OutputViewsObserver> = Rc::new(move |t| {
+            let Some(registry) = weak.upgrade() else {
+                return;
+            };
+            if registry.needs_geometry_reflow(t) {
+                registry.reflow_geometry_when_idle(&source_dispatcher);
+            }
+        });
+        let register = view_observer.clone();
+        self.geometry_views.replace(Some(view_observer));
+        // Registration may drain deferred source edits. The registry and
+        // global are installed and the server's mutable borrow is over.
+        dispatcher.mutate_when_idle(move |t| t.observe_output_views(&register));
+    }
+
+    /// Exact current view and active registry rows must agree before a
+    /// layer aggregate can be attributed to the current placement inputs.
+    /// This is the native observation; a retained global in an empty
+    /// recovery layout, or a headless layout without matching publication,
+    /// doesn't prove even an empty settled output set.
+    fn layer_basis_from_rows(
+        &self,
+        manager: &WindowManager,
+        t: &SurfaceHierarchy,
+        display: &Rc<DisplayManager>,
+        logicals: &[LogicalDisplay],
+    ) -> Option<LayerLayoutBasis> {
+        if !t.have_output_views()
+            || t.output_views().len() != logicals.len()
+            || self.outputs.active_output_count() != logicals.len()
+        {
+            return None;
+        }
+        let mut inputs = Vec::with_capacity(logicals.len());
+        for logical in logicals {
+            let mut views = t
+                .output_views()
+                .iter()
+                .filter(|v| v.id == logical.id.value());
+            let view = views.next()?;
+            if views.next().is_some()
+                || view.wayland_name != logical.wayland_name
+                || view.bounds != logical.bounds
+                || view.scale != logical.scale
+            {
+                return None;
+            }
+            let (output, metrics) = self.outputs.unique_active_output(&logical.wayland_name)?;
+            let transform = match logical.rotation {
+                DisplayRotation::Normal => OutputTransform::Normal,
+                DisplayRotation::Rotate90 => OutputTransform::Rotate90,
+                DisplayRotation::Rotate180 => OutputTransform::Rotate180,
+                DisplayRotation::Rotate270 => OutputTransform::Rotate270,
+                DisplayRotation::Unknown(_) => return None,
+            };
+            if metrics.display_id != logical.destinations.first()?.value()
+                || metrics.logical_bounds() != logical.bounds
+                || metrics.scale != logical.scale
+                || metrics.transform != transform
+            {
+                return None;
+            }
+            inputs.push(LayerLayoutInput {
+                name: logical.wayland_name.clone(),
+                output,
+                bounds: logical.bounds,
+                primary: logical.primary,
+                base: manager.layer_base_work_area_for_logical(logical),
+            });
+        }
+        inputs.sort_by(|a, b| a.name.cmp(&b.name));
+        Some(LayerLayoutBasis {
+            display: Rc::downgrade(display),
+            inputs,
+        })
+    }
+
+    fn geometry_basis(
+        &self,
+        manager: &WindowManager,
+        t: &SurfaceHierarchy,
+    ) -> Option<LayerLayoutBasis> {
+        let display = manager.display_manager()?;
+        display.read_applied_geometry(|_, _, _, _, logicals| {
+            self.layer_basis_from_rows(manager, t, &display, logicals)
+        })?
+    }
+
+    /// Build projection rows only for an observation, never on the layer's
+    /// ordinary reflow path. Base work_area remains untouched in DisplayManager.
+    fn geometry_snapshot(
+        &self,
+        manager: &WindowManager,
+        t: &SurfaceHierarchy,
+    ) -> Option<(LayerLayoutBasis, SettledRestingGeometry)> {
+        let display = manager.display_manager()?;
+        display.read_applied_geometry(
+            |instance, seat, topology_generation, applied_revision, logicals| {
+                let basis = self.layer_basis_from_rows(manager, t, &display, logicals)?;
+                let mut outputs = Vec::with_capacity(logicals.len());
+                for logical in logicals {
+                    let output = basis
+                        .inputs
+                        .iter()
+                        .find(|i| i.name == logical.wayland_name)?
+                        .output;
+                    let mut logical = logical.clone();
+                    logical.work_area = manager.resting_work_area_for_logical(&logical);
+                    outputs.push(SettledRestingOutput { output, logical });
+                }
+                outputs.sort_by(|a, b| a.logical.wayland_name.cmp(&b.logical.wayland_name));
+                Some((
+                    basis,
+                    SettledRestingGeometry {
+                        instance: instance.into(),
+                        seat: seat.into(),
+                        topology_generation,
+                        applied_revision,
+                        outputs,
+                    },
+                ))
+            },
+        )?
+    }
+
+    fn matches_settlement(&self, manager: &WindowManager, basis: &LayerLayoutBasis) -> bool {
+        self.settlement.borrow().as_ref().is_some_and(|settled| {
+            manager.layer_zone_install_id() == Some(settled.install) && settled.basis.same(basis)
+        })
+    }
+
+    fn needs_geometry_reflow(&self, t: &SurfaceHierarchy) -> bool {
+        if self.reflowing.get() || self.dock_reflow_pending.get() {
+            return false;
+        }
+        self.manager.upgrade().is_some_and(|manager| {
+            self.geometry_basis(&manager, t)
+                .is_some_and(|basis| !self.matches_settlement(&manager, &basis))
+        })
+    }
+
+    fn reflow_geometry_when_idle(self: &Rc<Self>, dispatcher: &SurfaceDispatcher) {
+        let weak = Rc::downgrade(self);
+        dispatcher.mutate_when_idle(move |t| {
+            if let Some(registry) = weak.upgrade()
+                && registry.needs_geometry_reflow(t)
+            {
+                registry.reflow(t);
+            }
+        });
+    }
+
+    fn settled_geometry(&self) -> Option<SettledRestingGeometry> {
+        let manager = self.manager.upgrade()?;
+        let dispatcher = manager.surface_dispatcher();
+        let idle = || {
+            !self.reflowing.get()
+                && !self.dock_reflow_pending.get()
+                && dispatcher.observation_idle()
+                && manager
+                    .display_manager()
+                    .is_some_and(|d| !d.is_publishing())
+        };
+        if !idle() {
+            return None;
+        }
+        let install = manager.layer_zone_install_id()?;
+        let (basis, snapshot) = dispatcher
+            .try_read(|t| self.geometry_snapshot(&manager, t))
+            .ok()??;
+        // try_read may drain deferred source work. Revalidate the exact
+        // aggregate receipt and current owner/basis after that boundary.
+        if !idle()
+            || manager.layer_zone_install_id() != Some(install)
+            || !self.matches_settlement(&manager, &basis)
+            || manager.display_manager().is_none_or(|d| {
+                !basis.display.ptr_eq(&Rc::downgrade(&d))
+                    || d.read_applied_geometry(|instance, seat, generation, revision, _| {
+                        instance == snapshot.instance
+                            && seat == snapshot.seat
+                            && generation == snapshot.topology_generation
+                            && revision == snapshot.applied_revision
+                    }) != Some(true)
+            })
+        {
+            return None;
+        }
+        Some(snapshot)
+    }
     fn entries(&self) -> Vec<Rc<LayerSurface>> {
         let mut entries = self.entries.borrow_mut();
         entries.retain(|w| w.strong_count() != 0);
@@ -166,6 +426,7 @@ impl LayerRegistry {
         let Some(manager) = self.manager.upgrade() else {
             return;
         };
+        let basis = self.geometry_basis(&manager, t);
         let outputs = manager.output_areas();
         // An unapplied display layout produces an empty output_areas snapshot.
         let primary = outputs
@@ -301,7 +562,7 @@ impl LayerRegistry {
                 }
             }
         }
-        manager.set_layer_zone_views(t, zones, overview_zones);
+        let install = manager.set_layer_zone_views(t, zones, overview_zones);
         for entry in &entries {
             if !entry.closed.get() {
                 entry.host.configure_ready_layer_popups(t);
@@ -334,6 +595,19 @@ impl LayerRegistry {
                 }
             }
         }
+        // The aggregate just installed is evidence only for its actual
+        // input basis. A nested equal install or a genuine pending dock
+        // reflow cannot be mistaken for this completed owner's receipt.
+        let settled = basis
+            .filter(|before| {
+                !self.dock_reflow_pending.get()
+                    && manager.layer_zone_install_id() == Some(install)
+                    && self
+                        .geometry_basis(&manager, t)
+                        .is_some_and(|after| before.same(&after))
+            })
+            .map(|basis| LayerSettlement { install, basis });
+        self.settlement.replace(settled);
     }
 }
 impl WindowManagerObserver for LayerRegistry {
@@ -844,6 +1118,14 @@ impl Drop for LayerSurface {
     }
 }
 impl ProtocolState {
+    pub(crate) fn layer_geometry_observation(&self) -> Option<LayerGeometryObservation> {
+        let mut registries = self.layer_shell_globals.values();
+        let registry = registries.next()?;
+        if registries.next().is_some() {
+            return None;
+        }
+        Some(LayerGeometryObservation(Rc::downgrade(registry)))
+    }
     /// Installed once before exposing the listening socket. This gate is
     /// consulted only for the normal layer-shell default-output decision,
     /// never to grant a client access to input, capture or another surface.
@@ -873,7 +1155,7 @@ pub fn create_layer_shell_global(
     server: &Rc<Server<ProtocolState>>,
     manager: &Rc<WindowManager>,
 ) -> io::Result<GlobalId> {
-    let data = server.with_state_mut(|state| {
+    let (data, registry) = server.with_state_mut(|state| {
         if !state.layer_shell_globals.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -885,15 +1167,24 @@ pub fn create_layer_shell_global(
             .checked_add(1)
             .expect("layer shell identity exhausted");
         let id = state.next_layer_shell_global;
-        state.layer_shell_globals.insert(
-            id,
-            LayerRegistry::new(server, manager, state.outputs.clone()),
-        );
-        Ok(GlobalData(id))
+        let registry = LayerRegistry::new(server, manager, state.outputs.clone());
+        state.layer_shell_globals.insert(id, registry.clone());
+        Ok((GlobalData(id), registry))
     })??;
-    Ok(server
+    let global = server
         .handle()
-        .create_global::<ProtocolState, shell::ZwlrLayerShellV1, _>(LAYER_SHELL_VERSION, data))
+        .create_global::<ProtocolState, shell::ZwlrLayerShellV1, _>(LAYER_SHELL_VERSION, data);
+    registry.observe_geometry_views(&manager.surface_dispatcher());
+    // A layer owner registered after the current outputs were published must
+    // positively install its empty aggregate. Normally publication supplies
+    // the first real reflow instead. Do not infer settlement from no clients.
+    if manager
+        .display_manager()
+        .is_some_and(|display| display.applied().is_some())
+    {
+        registry.reflow_geometry_when_idle(&manager.surface_dispatcher());
+    }
+    Ok(global)
 }
 impl GlobalDispatch<shell::ZwlrLayerShellV1, GlobalData> for ProtocolState {
     fn bind(

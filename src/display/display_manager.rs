@@ -103,6 +103,29 @@ impl DisplayManager {
     pub fn applied(&self) -> Option<AppliedConfiguration> {
         self.applied.borrow().clone()
     }
+    /// Read the current applied logical geometry without cloning physical
+    /// modes, capabilities or preferences into a placement observer.
+    pub(crate) fn read_applied_geometry<R>(
+        &self,
+        read: impl FnOnce(&str, &str, u64, u64, &[LogicalDisplay]) -> R,
+    ) -> Option<R> {
+        let hardware = self.hardware.borrow();
+        let hardware = hardware.as_ref()?;
+        let applied = self.applied.borrow();
+        let applied = applied.as_ref()?;
+        if hardware.compositor_instance_id != applied.compositor_instance_id
+            || hardware.topology_generation != applied.topology_generation
+        {
+            return None;
+        }
+        Some(read(
+            &hardware.compositor_instance_id,
+            &hardware.seat_id,
+            hardware.topology_generation,
+            applied.revision,
+            &applied.logical_displays,
+        ))
+    }
     pub fn set_publisher(&self, publisher: Option<Rc<dyn Fn()>>) {
         self.publisher.replace(publisher);
     }

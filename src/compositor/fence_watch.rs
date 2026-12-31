@@ -264,6 +264,11 @@ impl SurfaceDispatcher {
     pub fn can_mutate_now(&self) -> bool {
         self.0.tree.try_borrow_mut().is_ok()
     }
+    /// Read-only observers must not report the intermediate tree before
+    /// queued source-owner mutations have drained.
+    pub(crate) fn observation_idle(&self) -> bool {
+        self.can_mutate_now() && self.0.deferred.borrow().is_empty()
+    }
     /// Destruction cannot be lost just because shutdown occurs during a
     /// nested scene callback. Keep the cleanup on this same dispatcher and
     /// drain immediately once its outer operation releases the tree.
