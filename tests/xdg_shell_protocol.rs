@@ -224,9 +224,31 @@ enum Event {
     MenuClosed(u32),
     MenuActivated(u32, u32),
 }
+// Full task wire observations are kept separately from the legacy Event
+// projection, so existing v1/v2 event assertions retain their meaning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TaskObservation {
+    State {
+        id: u32,
+        flags: u32,
+        desk: u32,
+        output: String,
+    },
+    Application {
+        id: u32,
+        owner: u64,
+        badge: u32,
+        revision: u32,
+        has_menu: u32,
+        rows: Vec<u8>,
+    },
+    Done(u32),
+    Closed(u32),
+}
 #[derive(Default)]
 struct State {
     events: Vec<Event>,
+    task_observations: Vec<TaskObservation>,
     frames: Vec<u32>,
     output_name: Option<String>,
     output_mode: Option<(i32, i32, i32)>,
@@ -6966,13 +6988,40 @@ impl Dispatch<task::LawnToplevelTaskV1, ()> for State {
             task::Event::State {
                 flags: wayland_client::WEnum::Value(flags),
                 desk,
-                ..
-            } => s.events.push(Event::TaskState(id, flags.bits(), desk)),
+                output,
+            } => {
+                s.events.push(Event::TaskState(id, flags.bits(), desk));
+                s.task_observations.push(TaskObservation::State {
+                    id,
+                    flags: flags.bits(),
+                    desk,
+                    output,
+                });
+            }
+            task::Event::Application {
+                owner_hi,
+                owner_lo,
+                badge,
+                revision,
+                has_menu,
+                rows,
+            } => s.task_observations.push(TaskObservation::Application {
+                id,
+                owner: (u64::from(owner_hi) << 32) | u64::from(owner_lo),
+                badge,
+                revision,
+                has_menu,
+                rows,
+            }),
+            task::Event::Done => s.task_observations.push(TaskObservation::Done(id)),
             task::Event::Result {
                 cookie,
                 result: wayland_client::WEnum::Value(result),
             } => s.events.push(Event::TaskResult(cookie, result as u32)),
-            task::Event::Closed => s.events.push(Event::TaskClosed(id)),
+            task::Event::Closed => {
+                s.events.push(Event::TaskClosed(id));
+                s.task_observations.push(TaskObservation::Closed(id));
+            }
             _ => {}
         }
     }
@@ -7234,6 +7283,397 @@ fn native_dock_preview_retires_when_its_assigned_logical_output_goes_dark() {
     f.drain();
     app.join().unwrap();
     client.join().unwrap();
+    reg.shutdown();
+}
+
+#[test]
+fn native_dock_roster_v2_has_per_handle_batches_not_a_roster_revision() {
+    use lawn_compositor::{
+        compositor::{output::OutputView, output_scale::OutputScale},
+        session::{session_controller::SessionController, session_state::SessionState},
+        wayland::protocols::foreign_toplevel_list::create_foreign_toplevel_list_with_tasks,
+    };
+    use std::sync::{Arc, Mutex};
+    const APP: &str = "org.example.Roster";
+    const APP_RENAMED: &str = "org.example.Roster.Renamed";
+    const A: &str = "Roster A";
+    const B: &str = "Roster B";
+    const A_RENAMED: &str = "Roster A renamed";
+    const OUTPUT: &str = "roster-wire-output";
+
+    let f = Fixture::with_scene(true);
+    f.dispatcher
+        .mutate(|t| {
+            t.set_output_views(vec![OutputView {
+                id: "roster-logical-id".into(),
+                wayland_name: OUTPUT.into(),
+                bounds: Rect::new(0, 0, 1280, 800),
+                scale: OutputScale::from_numerator(120).unwrap(),
+            }]);
+        })
+        .unwrap();
+    // Two ordinary Wayland windows on one actual application connection.
+    // Their declared app IDs coincide, but their foreign handles do not.
+    let (app_tx, app_rx) = mpsc::channel();
+    let (app_go, app_wait) = mpsc::channel();
+    let app_peer = f.peer();
+    let app = thread::spawn(move || {
+        let mut c = Client::new(app_peer);
+        let b = c.map(200, 150);
+        b.t.set_title(B.into());
+        b.t.set_app_id(APP.into());
+        let a = c.map(300, 200);
+        a.t.set_title(A.into());
+        a.t.set_app_id(APP.into());
+        c.checkpoint(&app_tx, &app_wait);
+        // Metadata change through the actual protocol, not a task action.
+        a.t.set_title(A_RENAMED.into());
+        a.t.set_app_id(APP_RENAMED.into());
+        c.checkpoint(&app_tx, &app_wait);
+        b.t.destroy();
+        b.x.destroy();
+        b.surface.destroy();
+        c.checkpoint(&app_tx, &app_wait);
+        a.t.destroy();
+        a.x.destroy();
+        a.surface.destroy();
+        c.checkpoint(&app_tx, &app_wait);
+    });
+    f.recv(&app_rx);
+    let windows = f.manager.windows();
+    assert_eq!(windows.len(), 2);
+    let a = windows.iter().find(|w| w.title() == A).unwrap().clone();
+    let b = windows.iter().find(|w| w.title() == B).unwrap().clone();
+    assert_eq!(a.application_id(), APP);
+    assert_eq!(b.application_id(), APP);
+    assert_ne!(a.id(), b.id());
+    assert!(
+        !b.is_active(),
+        "choose the inactive window for the state control"
+    );
+    let desk_a = f.manager.desks().desk_of(&a).map_or(0, |d| d.id());
+    let desk_b = f.manager.desks().desk_of(&b).map_or(0, |d| d.id());
+
+    // Existing authorized observer fixture; no mapped Dock layer, input,
+    // task actions, or changes to authorization are involved.
+    let (s, peer) = UnixStream::pair().unwrap();
+    let native = f.server.insert_client(s).unwrap();
+    let granted = Arc::new(Mutex::new(native.id()));
+    let (_, reg) = create_foreign_toplevel_list_with_tasks(
+        &f.server,
+        &f.manager,
+        Arc::new(|_| false),
+        Some(Arc::new(move |c| *granted.lock().unwrap() == c.id())),
+    )
+    .unwrap();
+    let session = SessionController::new(None, None, SessionState::Active);
+    session.set_seat_active(true);
+    reg.observe_session(session.clone());
+
+    fn foreign_events(events: &[Event]) -> Vec<Event> {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::ForeignListed(_)
+                        | Event::ForeignIdentifier(_, _)
+                        | Event::ForeignTitle(_, _)
+                        | Event::ForeignApp(_, _)
+                        | Event::ForeignDone(_)
+                        | Event::ForeignClosed(_)
+                        | Event::ForeignFinished
+                )
+            })
+            .cloned()
+            .collect()
+    }
+    fn initial_foreign(
+        c: &Client,
+        title: &str,
+    ) -> (toplevel_handle::ExtForeignToplevelHandleV1, String) {
+        let id = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| match e {
+                Event::ForeignTitle(id, name) if name == title => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let handle = c
+            .state
+            .foreign_handles
+            .iter()
+            .find(|h| h.id().protocol_id() == id)
+            .unwrap()
+            .clone();
+        let events: Vec<_> = foreign_events(&c.state.events)
+            .into_iter()
+            .filter(|e| match e {
+                Event::ForeignListed(i)
+                | Event::ForeignIdentifier(i, _)
+                | Event::ForeignTitle(i, _)
+                | Event::ForeignApp(i, _)
+                | Event::ForeignDone(i)
+                | Event::ForeignClosed(i) => *i == id,
+                Event::ForeignFinished => false,
+                _ => unreachable!(),
+            })
+            .collect();
+        let [
+            Event::ForeignListed(_),
+            Event::ForeignIdentifier(_, identifier),
+            Event::ForeignTitle(_, seen_title),
+            Event::ForeignApp(_, app),
+            Event::ForeignDone(_),
+        ] = events.as_slice()
+        else {
+            panic!("initial per-handle batch: {events:?}");
+        };
+        assert!(!identifier.is_empty());
+        assert_eq!(seen_title, title);
+        assert_eq!(app, APP);
+        (handle, identifier.clone())
+    }
+    fn initial_task(events: &[TaskObservation], id: u32, desk: u32) -> (u64, u32) {
+        let [
+            TaskObservation::Application {
+                id: app_id,
+                owner,
+                badge,
+                revision,
+                has_menu,
+                rows,
+            },
+            TaskObservation::State {
+                id: state_id,
+                flags,
+                desk: seen_desk,
+                output,
+            },
+            TaskObservation::Done(done_id),
+        ] = events
+        else {
+            panic!("initial per-task events: {events:?}");
+        };
+        assert_eq!((*app_id, *state_id, *done_id), (id, id, id));
+        assert_ne!(*owner, 0);
+        assert_eq!((*badge, *revision, *has_menu), (0, 1, 0));
+        assert!(rows.is_empty());
+        assert_eq!(*seen_desk, desk);
+        assert_eq!(output, OUTPUT);
+        assert_eq!(*flags & 2, 0);
+        (*owner, *flags)
+    }
+    fn closures(events: &[Event]) -> Vec<Event> {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::TaskClosed(_) | Event::ForeignClosed(_) | Event::ForeignFinished
+                )
+            })
+            .cloned()
+            .collect()
+    }
+    fn retired_task(events: &[TaskObservation], id: u32) {
+        let (last, preceding) = events.split_last().expect("task closure");
+        // WM teardown may change the retiring window's active/desk state
+        // before it closes. Those are still per-task State/Done pairs;
+        // no observation of that task is valid after Closed.
+        assert_eq!(last, &TaskObservation::Closed(id));
+        assert_eq!(preceding.len() % 2, 0);
+        for pair in preceding.chunks_exact(2) {
+            assert!(
+                matches!(pair,
+                    [TaskObservation::State { id: state_id, .. }, TaskObservation::Done(done_id)]
+                    if *state_id == id && *done_id == id
+                ),
+                "pre-close state pair: {pair:?}"
+            );
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let observer = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let manager: task_manager::LawnToplevelTaskManagerV1 =
+            c.globals.bind(&c.q.handle(), 2..=2, ()).unwrap();
+        let list: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.sync();
+        assert!(c.state.events.contains(&Event::TaskAvailable(1)));
+        assert_eq!(c.state.foreign_handles.len(), 2);
+        assert!(c.state.task_observations.is_empty());
+        assert!(closures(&c.state.events).is_empty());
+        let (a, identifier_a) = initial_foreign(&c, A);
+        let (b, identifier_b) = initial_foreign(&c, B);
+        let (aid, bid) = (a.id().protocol_id(), b.id().protocol_id());
+        assert_ne!(aid, bid);
+        assert_ne!(identifier_a, identifier_b);
+
+        // A wl_display roundtrip is a delivery barrier. It does not turn
+        // two foreign Done events into a complete, atomic task roster.
+        let ta = manager.get_task(&a, &c.q.handle(), ());
+        let taid = ta.id().protocol_id();
+        c.sync();
+        let (owner_a, _) = initial_task(&c.state.task_observations, taid, desk_a);
+        assert_eq!(
+            c.state.foreign_handles.len(),
+            2,
+            "B is listed but still unextended"
+        );
+        assert!(closures(&c.state.events).is_empty());
+        let before_b = c.state.task_observations.len();
+        let tb = manager.get_task(&b, &c.q.handle(), ());
+        let tbid = tb.id().protocol_id();
+        assert_ne!(taid, tbid);
+        c.sync();
+        let (owner_b, b_flags) = initial_task(&c.state.task_observations[before_b..], tbid, desk_b);
+        assert_eq!(
+            owner_a, owner_b,
+            "same recipient, not a unique window or installed-app identity"
+        );
+        assert_eq!(b_flags & 1, 0);
+        assert!(closures(&c.state.events).is_empty());
+
+        let mut foreign = c.state.events.len();
+        let mut tasks = c.state.task_observations.len();
+        c.checkpoint(&tx, &permit); // app peer renames A
+        c.sync();
+        assert_eq!(
+            foreign_events(&c.state.events[foreign..]),
+            [
+                Event::ForeignTitle(aid, A_RENAMED.into()),
+                Event::ForeignDone(aid),
+                Event::ForeignApp(aid, APP_RENAMED.into()),
+                Event::ForeignDone(aid),
+            ]
+        );
+        assert_eq!(
+            c.state.task_observations.len(),
+            tasks,
+            "metadata rename did not emit a task-wide state/revision batch"
+        );
+        assert_eq!(c.state.foreign_handles.len(), 2);
+
+        foreign = c.state.events.len();
+        tasks = c.state.task_observations.len();
+        c.checkpoint(&tx, &permit); // actual WM minimizes inactive B
+        c.sync();
+        assert!(foreign_events(&c.state.events[foreign..]).is_empty());
+        let changed = &c.state.task_observations[tasks..];
+        assert!(!changed.is_empty());
+        assert_eq!(changed.len() % 2, 0);
+        let mut last_flags = b_flags;
+        for pair in changed.chunks_exact(2) {
+            let [
+                TaskObservation::State {
+                    id,
+                    flags,
+                    desk,
+                    output,
+                },
+                TaskObservation::Done(done),
+            ] = pair
+            else {
+                panic!("per-task state/done pair: {pair:?}");
+            };
+            assert_eq!((*id, *done, *desk), (tbid, tbid, desk_b));
+            assert_eq!(output, OUTPUT);
+            last_flags = *flags;
+        }
+        assert_ne!(last_flags & 2, 0, "B's minimized state must be visible");
+
+        foreign = c.state.events.len();
+        tasks = c.state.task_observations.len();
+        c.checkpoint(&tx, &permit); // app peer destroys B
+        c.sync();
+        assert_eq!(
+            closures(&c.state.events[foreign..]),
+            [Event::TaskClosed(tbid), Event::ForeignClosed(bid)]
+        );
+        assert_eq!(
+            foreign_events(&c.state.events[foreign..]),
+            [Event::ForeignClosed(bid)]
+        );
+        retired_task(&c.state.task_observations[tasks..], tbid);
+
+        foreign = c.state.events.len();
+        tasks = c.state.task_observations.len();
+        c.checkpoint(&tx, &permit); // app peer destroys A
+        c.sync();
+        assert_eq!(
+            closures(&c.state.events[foreign..]),
+            [Event::TaskClosed(taid), Event::ForeignClosed(aid)]
+        );
+        assert_eq!(
+            foreign_events(&c.state.events[foreign..]),
+            [Event::ForeignClosed(aid)]
+        );
+        retired_task(&c.state.task_observations[tasks..], taid);
+        assert!(
+            !c.state.events.contains(&Event::ForeignFinished),
+            "empty roster is not list termination"
+        );
+        assert_eq!(
+            c.state.foreign_handles.len(),
+            2,
+            "closed handles remain client objects until destroyed"
+        );
+        c.checkpoint(&tx, &permit);
+
+        // Positive control: Finished denotes stopping the list, not a
+        // revision/event announcing that every existing task was extended.
+        foreign = c.state.events.len();
+        tasks = c.state.task_observations.len();
+        list.stop();
+        c.sync();
+        assert_eq!(
+            foreign_events(&c.state.events[foreign..]),
+            [Event::ForeignFinished]
+        );
+        assert_eq!(c.state.task_observations.len(), tasks);
+        ta.destroy();
+        tb.destroy();
+        a.destroy();
+        b.destroy();
+        list.destroy();
+        manager.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    app_go.send(()).unwrap();
+    f.recv(&app_rx);
+    assert_eq!(a.title(), A_RENAMED);
+    assert_eq!(a.application_id(), APP_RENAMED);
+    assert_eq!(b.application_id(), APP);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher.mutate(|t| b.minimize(t)).unwrap();
+    assert_eq!(b.state_type(), WindowStateType::Minimized);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    app_go.send(()).unwrap();
+    f.recv(&app_rx);
+    assert_eq!(f.manager.windows().len(), 1);
+    assert_eq!(f.only().id(), a.id());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    app_go.send(()).unwrap();
+    f.recv(&app_rx);
+    assert!(f.manager.windows().is_empty());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    app_go.send(()).unwrap();
+    f.drain();
+    app.join().unwrap();
+    observer.join().unwrap();
     reg.shutdown();
 }
 
