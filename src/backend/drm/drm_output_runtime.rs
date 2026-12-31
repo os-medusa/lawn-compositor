@@ -804,6 +804,25 @@ impl Drop for Inner {
     }
 }
 
+/// Current driver facts used to construct an exact configuration plan. This
+/// is not a new route/scanout proof and does not include queued requests.
+pub(crate) struct OutputConfigurationFacts {
+    pub enabled: bool,
+    pub blanked: bool,
+    pub hdr_active: bool,
+    pub reference_white: i32,
+}
+impl OutputConfigurationFacts {
+    pub(crate) fn read(driver: &DrmOutputFrames) -> Self {
+        Self {
+            enabled: driver.enabled(),
+            blanked: driver.blanked(),
+            hdr_active: driver.hdr_active(),
+            reference_white: driver.requested_reference_white(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DrmOutputRuntime(Rc<Inner>);
 #[derive(Clone)]
@@ -1284,6 +1303,16 @@ impl DrmOutputRuntime {
             .try_borrow()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
         Ok(driver.configuration_reader(enabled, blanked))
+    }
+    /// An initial TEST_ONLY plan reads owned values without draining pending
+    /// work. Each such operation still belongs to its original service wake.
+    pub(crate) fn peek_configuration_facts(&self) -> io::Result<OutputConfigurationFacts> {
+        let driver = self
+            .0
+            .driver
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        Ok(OutputConfigurationFacts::read(&driver))
     }
     pub fn inspect<T>(&self, op: impl FnOnce(&DrmOutputFrames) -> T) -> io::Result<T> {
         let driver = self

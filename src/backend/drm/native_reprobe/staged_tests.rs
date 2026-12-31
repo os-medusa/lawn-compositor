@@ -24,6 +24,9 @@ use crate::{
     compositor::{fence_watch::SurfaceDispatcher, output::Output},
     core::main_loop::MainLoop,
     display::{
+        display_types::{DisplayErrorCode, DisplayId},
+        native_display_delegate::ConfigureMode,
+        native_exact_configuration::initial_native_output_states,
         native_initial_outputs::NativeOutputDevice,
         native_scene_output::SceneOutputBinding,
         output_frame_binding::{FrameTokens, OutputFrameBinding},
@@ -54,6 +57,7 @@ enum FileOp {
     AddFb,
     RemoveFb(u32),
     Test,
+    Disable,
 }
 
 struct Device {
@@ -93,6 +97,18 @@ impl DrmFramebufferDevice for Device {
     }
     fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<AtomicCommitReceipt> {
         let token = request.event_token();
+        let zero = |object, property| {
+            request
+                .properties()
+                .iter()
+                .any(|p| p.object_id == object && p.property_id == property && p.value == 0)
+        };
+        if request.flags() & drm_ffi::DRM_MODE_ATOMIC_TEST_ONLY == 0
+            && zero(CRTC, 21)
+            && zero(CONNECTOR, 22)
+        {
+            self.ops.borrow_mut().push(FileOp::Disable);
+        }
         let receipt = request
             .issue(|| (!self.reject.get()).then_some(()).ok_or(()))
             .ok();
@@ -109,8 +125,19 @@ impl Drop for Storage {
         self.0.set(self.0.get() + 1);
     }
 }
-struct Host(Rc<Cell<usize>>);
+type CaptureHook = Rc<Cell<Option<Box<dyn FnOnce()>>>>;
+struct Host(Rc<Cell<usize>>, CaptureHook);
 impl OutputDrawHost for Host {
+    fn capture_transition(
+        &mut self,
+        _: bool,
+        _: &mut dyn FnMut(&mut dyn crate::backend::drm::scene_output_host::NativeFrameRenderer),
+    ) -> Option<Box<dyn crate::render::texture::Texture>> {
+        if let Some(callback) = self.1.take() {
+            callback();
+        }
+        None
+    }
     fn render_attempt(
         &mut self,
         request: DrawRequest,
@@ -195,6 +222,13 @@ impl Card {
         }
     }
     fn head(&self, dropped: Rc<Cell<usize>>) -> NativeBoundHead {
+        self.head_with_capture_hook(dropped, Default::default())
+    }
+    fn head_with_capture_hook(
+        &self,
+        dropped: Rc<Cell<usize>>,
+        capture: CaptureHook,
+    ) -> NativeBoundHead {
         let name = format!("head{}", self.device.index);
         let scanout = config();
         let driver = DrmOutputFrames::new(
@@ -210,7 +244,11 @@ impl Card {
             true,
             || true,
         );
-        let runtime = DrmOutputRuntime::new(driver, Host(dropped), self.main.event_loop().clone());
+        let runtime = DrmOutputRuntime::new(
+            driver,
+            Host(dropped, capture),
+            self.main.event_loop().clone(),
+        );
         let scene = Scene::default();
         let binding = OutputFrameBinding::new(
             SurfaceDispatcher::with_surface_container(self.main.event_loop().clone(), scene.root()),
@@ -642,5 +680,164 @@ fn configuration_framebuffer_only_for_successfully_reserved_enabled_modes() {
         *card.device.ops.borrow(),
         [CreateBlob(Some(101)), DestroyBlob(101), CreateBlob(None)]
     );
+    assert!(card.device.log.borrow().is_empty());
+}
+
+/// Initial planning must not become the executor of an independently posted
+/// disable, even if a later head cannot supply its facts.
+fn initial_plan_with_pending_disable(mode: ConfigureMode, config_busy: bool) {
+    let log = Log::default();
+    let first = Card::new(0, log.clone());
+    let second = Card::new(1, log);
+    let hook = CaptureHook::default();
+    let heads = [
+        Rc::new(first.head_with_capture_hook(Default::default(), hook.clone())),
+        Rc::new(second.head(Default::default())),
+    ];
+    let runtime = &heads[0].output.runtime;
+    assert!(runtime.enable().unwrap());
+    first.flip(&heads[0], 1);
+    let disable = runtime.clone();
+    hook.set(Some(Box::new(move || disable.disable())));
+    // The host declined the texture AFTER requesting disable with a live
+    // driver borrow. capture_transition posts the real service wake at return.
+    assert_eq!(
+        runtime
+            .capture_transition(&mut |_| {})
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::Other
+    );
+    assert!(hook.take().is_none());
+    let disables = || {
+        first
+            .device
+            .ops
+            .borrow()
+            .iter()
+            .filter(|op| **op == FileOp::Disable)
+            .count()
+    };
+    assert_eq!(disables(), 0);
+    let plan = || {
+        let err = initial_native_output_states(&heads, mode)
+            .err()
+            .expect("busy second head");
+        assert_eq!(err.code, DisplayErrorCode::Busy);
+        assert_eq!(err.affected_displays, [DisplayId::new("head1")]);
+    };
+    if config_busy {
+        let _busy = heads[1].config.borrow_mut();
+        plan();
+    } else {
+        heads[1].output.runtime.update(|_| plan()).unwrap();
+    }
+    assert_eq!(
+        disables(),
+        usize::from(mode == ConfigureMode::Commit),
+        "disable before event dispatch"
+    );
+    first.main.event_loop().dispatch().unwrap();
+    assert_eq!(disables(), 1, "disable has an independent wake");
+    first.main.event_loop().dispatch().unwrap();
+    assert_eq!(disables(), 1, "must not execute a second disable");
+}
+
+#[test]
+fn initial_test_only_driver_busy_does_not_service_an_earlier_head() {
+    initial_plan_with_pending_disable(ConfigureMode::TestOnly, false);
+}
+
+#[test]
+fn initial_test_only_config_busy_does_not_panic_or_service_an_earlier_head() {
+    initial_plan_with_pending_disable(ConfigureMode::TestOnly, true);
+}
+
+#[test]
+fn initial_commit_driver_busy_preserves_earlier_live_service() {
+    initial_plan_with_pending_disable(ConfigureMode::Commit, false);
+}
+
+#[test]
+fn initial_idle_test_and_commit_plan_the_same_native_modeset() {
+    use crate::display::{
+        display_types::{
+            DisplayConfiguration, DisplayConfigurationBase, DisplayMode, DisplayRequest,
+            DisplaySnapshot,
+        },
+        native_exact_configuration::plan_exact_native_configuration,
+    };
+    let card = Card::new(0, Default::default());
+    let head = Rc::new(card.head(Default::default()));
+    let id = DisplayId::new(head.output.binding.model().display_id);
+    // Real head starts disabled. Request a valid, advertised timing so the
+    // successful plan is nonempty and the driver/color facts affect its contents.
+    let raw = drm_ffi::drm_mode_modeinfo {
+        hdisplay: 64,
+        vdisplay: 48,
+        htotal: 100,
+        vtotal: 50,
+        clock: 300,
+        ..Default::default()
+    };
+    let native = raw.into();
+    head.config.borrow_mut().modes.push(native);
+    let mode = DisplayMode {
+        pixel_size: SIZE,
+        refresh_millihz: 60_000,
+        pixel_clock_khz: raw.clock as i32,
+        horizontal_total: raw.htotal.into(),
+        vertical_total: raw.vtotal.into(),
+        ..Default::default()
+    };
+    let hardware = HardwareSnapshot {
+        compositor_instance_id: "fixture".into(),
+        seat_id: "seat0".into(),
+        topology_generation: 1,
+        displays: vec![DisplaySnapshot {
+            session_id: id.clone(),
+            persistent_key: "fixture".into(),
+            port_key: "DP-1".into(),
+            connector_name: "DP-1".into(),
+            device_path: head.device.path.clone(),
+            physical_size_mm: SIZE,
+            modes: vec![mode.clone()],
+            ..Default::default()
+        }],
+    };
+    let request = DisplayConfiguration {
+        base: DisplayConfigurationBase {
+            compositor_instance_id: hardware.compositor_instance_id.clone(),
+            topology_generation: 1,
+            applied_revision: 0,
+        },
+        primary: id.clone(),
+        displays: vec![DisplayRequest {
+            display: id.clone(),
+            mode,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for mode in [ConfigureMode::TestOnly, ConfigureMode::Commit] {
+        let states = initial_native_output_states(std::slice::from_ref(&head), mode).unwrap();
+        let plan = plan_exact_native_configuration(
+            &hardware,
+            None,
+            &request,
+            &states,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(plan.layout_changed && plan.deferred_hdr.is_empty());
+        let [change] = &plan.changes[..] else {
+            panic!("expected one native modeset");
+        };
+        assert_eq!(change.display, id);
+        assert_eq!(change.mode, native);
+        assert!(change.enabled && !change.blanked && !change.hdr);
+        assert_eq!(change.reference_white, 203);
+    }
     assert!(card.device.log.borrow().is_empty());
 }
