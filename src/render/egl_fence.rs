@@ -103,8 +103,10 @@ impl EglFence {
         if fence.is_empty() {
             return FenceWait::NoFence;
         }
-        if fence.status() == FenceStatus::Failed {
-            return FenceWait::Cpu(false);
+        match fence.status() {
+            FenceStatus::Signaled => return FenceWait::Cpu(true),
+            FenceStatus::Failed => return FenceWait::Cpu(false),
+            FenceStatus::Pending => {}
         }
         if let Some(functions) = self
             .functions
@@ -251,18 +253,31 @@ mod tests {
     #[test]
     fn native_import_duplicate_ownership_and_failed_create_cpu_fallback() {
         let fences = recording();
-        let fence = signal();
+        use std::io::Write;
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let fence = SyncFence::new(reader.into());
         assert_eq!(fences.wait(&fence, true, 0), FenceWait::Server);
         assert_eq!(IMPORTS.get(), 1);
         assert_eq!(WAITS.get(), 1);
         assert_eq!(DESTROYED.get(), 1);
         assert_ne!(DUP_FD.get(), fence.get());
-        assert!(fence.is_signaled());
+        assert_eq!(fence.status(), FenceStatus::Pending);
         FAIL.set(true);
-        assert_eq!(fences.wait(&fence, true, 0), FenceWait::Cpu(true));
+        assert_eq!(fences.wait(&fence, true, 0), FenceWait::Cpu(false));
         assert_eq!(IMPORTS.get(), 2);
         assert_eq!(WAITS.get(), 1);
         assert_eq!(DESTROYED.get(), 1);
+        writer.write_all(&[1]).unwrap();
+        assert!(fence.is_signaled());
+    }
+    #[test]
+    fn completed_acquire_needs_no_egl_sync_on_repeated_paints() {
+        let fences = recording();
+        let fence = signal();
+        for _ in 0..2 {
+            assert_ne!(fences.wait(&fence, true, 0), FenceWait::Cpu(false));
+        }
+        assert_eq!((IMPORTS.get(), WAITS.get(), DESTROYED.get()), (0, 0, 0));
         assert!(fence.is_signaled());
     }
     #[test]
