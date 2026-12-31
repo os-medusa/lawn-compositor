@@ -359,7 +359,7 @@ impl Scene {
             && !state.suppress_window_outlines
             && !state.color_managed())
         .then_some(&*renderer);
-        let mutations = Node::mutations();
+        let mutations = Node::control_mutation_epoch();
         let ((damage, body_coverage), samples, scope, kept) = {
             let mut trackers = self.damage_trackers.borrow_mut();
             let tracker = trackers.entry(context.output_id.clone()).or_default();
@@ -401,7 +401,7 @@ impl Scene {
         // Use the backend's actual repair bounds, not planned damage: EGL
         // may need age/debt repair, and Vulkan currently repaints everything.
         // Sparse scissor gaps inside this bounding clip remain conservative.
-        if Node::mutations() == mutations {
+        if Node::control_mutation_epoch() == mutations {
             let clip = pass.renderer().state().paint_clip;
             pass.set_culled_bodies(
                 body_coverage
@@ -423,7 +423,7 @@ impl Scene {
         self.paint_tree(pass.renderer());
         // No incomplete image may escape if a source callback unexpectedly
         // mutates the scene after a lower paint has already been skipped.
-        if pass.used_body_culling() && Node::mutations() != mutations {
+        if pass.used_body_culling() && Node::control_mutation_epoch() != mutations {
             pass.renderer().fail_frame();
         }
         self.finish_tree(pass.renderer(), evidence);

@@ -18,7 +18,7 @@ use lawn_toolkit::base::{
     region::Region,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     fmt,
     ops::Deref,
@@ -28,6 +28,15 @@ use std::{
 
 static NEXT_DAMAGE_ID: AtomicU64 = AtomicU64::new(0);
 static MUTATIONS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static CONTROL_MUTATION_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+fn record_mutation() {
+    let ticket = MUTATIONS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    CONTROL_MUTATION_EPOCH.set(ticket);
+}
 
 #[cfg(test)]
 thread_local! {
@@ -198,8 +207,17 @@ impl Node {
                 .wrapping_add(1),
         )
     }
+    /// Process-wide count of notified node mutations across control owners.
     pub fn mutations() -> u64 {
         MUTATIONS.load(Ordering::Relaxed)
+    }
+
+    /// Equality witness for notified node mutations on this control thread.
+    /// All its Rc-owned trees share the witness, so even a different local
+    /// root invalidates it. Other threads cannot access these nodes.
+    /// This is not an epoch for unnotified state or global renderer settings.
+    pub(crate) fn control_mutation_epoch() -> u64 {
+        CONTROL_MUTATION_EPOCH.get()
     }
 }
 
@@ -543,7 +561,7 @@ impl NodeView {
             let mut state = self.inner.borrow_mut();
             state.revision = state.revision.wrapping_add(1);
         }
-        MUTATIONS.fetch_add(1, Ordering::Relaxed);
+        record_mutation();
         self.dispatch_changed(false);
     }
     pub fn request_frame(&self) {
@@ -562,7 +580,7 @@ impl NodeView {
                 state.damage_history.pop_front();
             }
         }
-        MUTATIONS.fetch_add(1, Ordering::Relaxed);
+        record_mutation();
         self.dispatch_changed(false);
     }
     pub fn revision(&self) -> u64 {
@@ -886,7 +904,7 @@ impl NodeView {
     pub fn set_promoted_to_overlay(&self, promoted: bool) {
         let mut state = self.inner.borrow_mut();
         if state.promoted_to_overlay != promoted {
-            MUTATIONS.fetch_add(1, Ordering::Relaxed);
+            record_mutation();
             state.promoted_to_overlay = promoted;
         }
     }
@@ -953,5 +971,45 @@ impl Iterator for Ancestors {
         let current = self.next.take()?;
         self.next = current.with(NodeView::parent).flatten();
         Some(current)
+    }
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+
+    #[test]
+    fn notified_changes_advance_the_owner_ticket_before_callbacks() {
+        let n = Node::default();
+        let observed = Rc::new(Cell::new(None));
+        let record = observed.clone();
+        n.set_change_callback(Some(Rc::new(move || {
+            record.set(Some(Node::control_mutation_epoch()));
+        })));
+        let mut previous = Node::control_mutation_epoch();
+        let damage = Region::from(Rect::new(0, 0, 2, 2));
+        n.notify_changed();
+        let changed = Node::control_mutation_epoch();
+        assert_ne!(changed, previous);
+        assert_eq!(observed.take(), Some(changed));
+
+        n.notify_damage(&damage);
+        previous = Node::control_mutation_epoch();
+        assert_ne!(previous, changed);
+        assert_eq!(observed.take(), Some(previous));
+
+        // Different root, same owner. A plane toggle has no change callback
+        // but must invalidate old scene proofs on this owner too.
+        let other = Node::default();
+        other.set_promoted_to_overlay(true);
+        let promoted = Node::control_mutation_epoch();
+        assert_ne!(promoted, previous);
+        n.notify_damage(&Region::default());
+        other.set_promoted_to_overlay(true);
+        n.request_frame();
+        assert_eq!(Node::control_mutation_epoch(), promoted);
+        assert_eq!(observed.take(), Some(promoted));
+        other.set_promoted_to_overlay(false);
+        assert_ne!(Node::control_mutation_epoch(), promoted);
     }
 }

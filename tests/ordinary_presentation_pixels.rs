@@ -20,11 +20,7 @@ use lawn_compositor::{
     },
 };
 use lawn_toolkit::base::geometry::{Rect, Size};
-use std::{cell::RefCell, rc::Rc, sync::Mutex};
-
-// Scene mutation epochs are process-wide. Independently owned test scenes
-// must not deliberately invalidate each other between recording and filtering.
-static SCENE: Mutex<()> = Mutex::new(());
+use std::{cell::RefCell, rc::Rc};
 
 const PIXELS: Size = Size::new(320, 120);
 const WHITE: Color = Color {
@@ -141,7 +137,6 @@ fn paint(rect: Rect, with_lower: bool, front_sampled: bool) -> (Vec<u8>, bool) {
 
 #[test]
 fn unambiguous_snapped_column_contributes_to_the_output() {
-    let _scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
     // Nominal fill ends at x=90; the snapped 8-texel surface ends at 91.
     // The center x=90.5 is strictly inside the latter and outside the former.
     let rect = Rect::new(-136, 24, 6, 24);
@@ -167,7 +162,6 @@ fn unambiguous_snapped_column_contributes_to_the_output() {
 
 #[test]
 fn identical_snapped_opaque_surface_hides_every_lower_sample() {
-    let _scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
     for width in [6, 8] {
         let rect = Rect::new(-136, 24, width, 24);
         let (pixels, retained) = paint(rect, true, true);
@@ -182,7 +176,6 @@ fn identical_snapped_opaque_surface_hides_every_lower_sample() {
 
 #[test]
 fn aligned_fill_hides_the_lower_surface() {
-    let _scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
     let rect = Rect::new(-138, 24, 8, 24);
     let (pixels, retained) = paint(rect, true, false);
     let (without, _) = paint(rect, false, false);
@@ -200,7 +193,6 @@ fn fresh_submission(r: &mut EglRenderer) {
 }
 #[test]
 fn disjoint_opaque_union_does_not_close_a_hole() {
-    let _scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut r, scene) = begin(viewport());
     let receipt = Rc::new(PresentationContent::default());
     let rect = Rect::new(-138, 24, 16, 24);
@@ -236,7 +228,6 @@ fn disjoint_opaque_union_does_not_close_a_hole() {
 
 #[test]
 fn hidden_occurrence_does_not_remove_a_visible_shared_receipt_or_incoming_plane() {
-    let _scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut r, scene) = begin(viewport());
     let shared = Rc::new(PresentationContent::default());
     let exposed = Rect::new(-136, 24, 6, 24);
@@ -287,7 +278,6 @@ fn hidden_occurrence_does_not_remove_a_visible_shared_receipt_or_incoming_plane(
 
 #[test]
 fn repair_scissor_does_not_redefine_displayed_feedback() {
-    let _scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut r, scene) = begin(viewport());
     let receipt = Rc::new(PresentationContent::default());
     let rect = Rect::new(-136, 24, 6, 24);

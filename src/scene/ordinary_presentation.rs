@@ -44,7 +44,7 @@ impl Evidence {
             .then(|| Self {
                 bodies,
                 incoming: incoming.clone(),
-                mutations: Node::mutations(),
+                mutations: Node::control_mutation_epoch(),
             })
     }
 
@@ -57,7 +57,7 @@ impl Evidence {
         // Node geometry alone is not an identity epoch. For example a texture
         // can be replaced by a different source size, or a surface receipt
         // rebound to a new Rc, without invalidating logical paint bounds.
-        if self.mutations != Node::mutations()
+        if self.mutations != Node::control_mutation_epoch()
             || renderer
                 .ordinary_output_quads()
                 .and_then(|q| snapshot(root, viewport, q))
@@ -253,10 +253,12 @@ mod tests {
         scene.root().add_child(front).unwrap();
         let facts = Evidence::before(scene.root(), &r, viewport).unwrap();
         let revision = client.with(|n| n.revision());
+        let owner_epoch = Node::control_mutation_epoch();
         s.set_presentation_content(Some(second.clone()));
+        assert_eq!(Node::control_mutation_epoch(), owner_epoch);
         assert_eq!(client.with(|n| n.revision()), revision);
-        // Check the identity witness directly as well; other independent
-        // test scenes may advance the conservative process-wide epoch.
+        // Rebinding is not a notified mutation. The Rc identity witness is
+        // required even with identical geometry and revision.
         assert!(
             snapshot(scene.root(), viewport, r.ordinary_output_quads().unwrap()).unwrap()
                 != facts.bodies
@@ -274,20 +276,34 @@ mod tests {
                 .unwrap()
                 .contains(Some(&first))
         );
+        let changed_back = Evidence::before(scene.root(), &r, viewport).unwrap();
+        client
+            .with(|n| {
+                n.set_geometry(Rect::new(18, 8, 8, 8));
+                n.set_geometry(rect);
+            })
+            .unwrap();
+        assert!(
+            snapshot(scene.root(), viewport, r.ordinary_output_quads().unwrap()).unwrap()
+                == changed_back.bodies
+        );
+        assert!(!changed_back.finish(scene.root(), &mut r, viewport));
         let unaffected = Evidence::before(scene.root(), &r, viewport).unwrap();
         // A truly separate scene on a different owner thread advances the
         // shared epoch but cannot touch this output's Rc or mapped geometry.
+        let global_epoch = Node::mutations();
         std::thread::spawn(|| {
             let separate = Node::default();
             separate.set_geometry(Rect::new(1, 1, 2, 2));
         })
         .join()
         .unwrap();
+        assert_ne!(Node::mutations(), global_epoch);
         assert!(
             snapshot(scene.root(), viewport, r.ordinary_output_quads().unwrap()).unwrap()
                 == unaffected.bodies
         );
-        assert!(!unaffected.finish(scene.root(), &mut r, viewport));
+        assert!(unaffected.finish(scene.root(), &mut r, viewport));
         r.cancel_frame();
     }
 }
