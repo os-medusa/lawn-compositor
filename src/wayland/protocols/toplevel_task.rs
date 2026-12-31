@@ -210,6 +210,23 @@ impl TaskRuntime {
             self.send_entry(owner, &e);
         }
     }
+    /// Desk and pinned state are inherited from the transient root. Changing
+    /// a parent may change both for a whole subtree without changing its
+    /// visibility or issuing a separate desk-assignment notification.
+    pub(super) fn send_transient_subtree(&self, owner: &ForeignToplevelList, root: &Window) {
+        if !self.enabled() {
+            return;
+        }
+        self.send_window(owner, root);
+        let mut seen = HashSet::from([root.id()]);
+        let mut pending = root.transient_children();
+        while let Some(w) = pending.pop() {
+            if seen.insert(w.id()) {
+                self.send_window(owner, &w);
+                pending.extend(w.transient_children());
+            }
+        }
+    }
     pub(super) fn send_entry(&self, owner: &ForeignToplevelList, e: &Rc<Entry>) {
         if !e.dock_listed.get() {
             return;

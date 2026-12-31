@@ -7678,6 +7678,255 @@ fn native_dock_roster_v2_has_per_handle_batches_not_a_roster_revision() {
 }
 
 #[test]
+fn native_dock_v2_transient_reparent_between_inactive_desks_reports_new_desk() {
+    use lawn_compositor::{
+        session::{session_controller::SessionController, session_state::SessionState},
+        wayland::protocols::foreign_toplevel_list::create_foreign_toplevel_list_with_tasks,
+        wm::desks::DesksCreationRemovalSource,
+    };
+    use std::sync::{Arc, Mutex};
+    const P1: &str = "inactive parent one";
+    const P2: &str = "inactive parent two";
+    const P3: &str = "inactive same-desk parent";
+    const C: &str = "inactive transient child";
+    const G: &str = "inactive transient descendant";
+    let f = Fixture::with_scene(true);
+    let (app_tx, app_rx) = mpsc::channel();
+    let (app_go, app_wait) = mpsc::channel();
+    let app_peer = f.peer();
+    let app = thread::spawn(move || {
+        let mut c = Client::new(app_peer);
+        let p1 = c.map(300, 200);
+        p1.t.set_title(P1.into());
+        let p2 = c.map(300, 200);
+        p2.t.set_title(P2.into());
+        let p3 = c.map(300, 200);
+        p3.t.set_title(P3.into());
+        let child = c.top();
+        child.t.set_title(C.into());
+        child.t.set_parent(Some(&p1.t));
+        child.surface.commit();
+        c.sync();
+        c.ack_attach(&child.surface, &child.x, 150, 100);
+        let grandchild = c.top();
+        grandchild.t.set_title(G.into());
+        grandchild.t.set_parent(Some(&child.t));
+        grandchild.surface.commit();
+        c.sync();
+        c.ack_attach(&grandchild.surface, &grandchild.x, 100, 80);
+        c.checkpoint(&app_tx, &app_wait);
+        // XDG parent change is the only mutation in the measured interval.
+        // Both parents and their ordinary child remain mapped and hidden.
+        child.t.set_parent(Some(&p2.t));
+        c.checkpoint(&app_tx, &app_wait);
+        // A second real reparent within the same desk must not publish
+        // redundant task state for either descendant.
+        child.t.set_parent(Some(&p3.t));
+        c.checkpoint(&app_tx, &app_wait);
+    });
+    f.recv(&app_rx);
+    let windows = f.manager.windows();
+    assert_eq!(windows.len(), 5);
+    let window = |title| windows.iter().find(|w| w.title() == title).unwrap().clone();
+    let (p1, p2, p3, child, grandchild) =
+        (window(P1), window(P2), window(P3), window(C), window(G));
+    assert_eq!(grandchild.transient_parent().unwrap().id(), child.id());
+    assert_eq!(child.transient_parent().unwrap().id(), p1.id());
+    let desks = f.manager.desks();
+    let d1 = desks
+        .new_desk(DesksCreationRemovalSource::Api, "inactive one")
+        .unwrap();
+    let d2 = desks
+        .new_desk(DesksCreationRemovalSource::Api, "inactive two")
+        .unwrap();
+    let d3 = desks
+        .new_desk(DesksCreationRemovalSource::Api, "inactive control")
+        .unwrap();
+    f.dispatcher
+        .mutate(|t| {
+            assert!(desks.move_window_from_active_desk_to(t, &p1, &d1));
+            assert!(desks.move_window_from_active_desk_to(t, &p2, &d2));
+            assert!(desks.move_window_from_active_desk_to(t, &p3, &d2));
+            assert!(!grandchild.skip_taskbar(t));
+            assert!(!child.skip_taskbar(t));
+        })
+        .unwrap();
+    assert!(p1.is_desk_hidden() && p2.is_desk_hidden() && p3.is_desk_hidden());
+    let assert_subtree_desk = |desk| {
+        assert_eq!(grandchild.transient_parent().unwrap().id(), child.id());
+        for w in [&child, &grandchild] {
+            assert!(w.is_desk_hidden() && !w.is_active());
+            assert_eq!(desks.desk_of(w).unwrap().id(), desk);
+        }
+    };
+    assert_subtree_desk(d1.id());
+    let (first_desk, second_desk, control_desk) = (d1.id(), d2.id(), d3.id());
+    assert_ne!(first_desk, second_desk);
+
+    // Existing fixture grants the observer the same v2 read access as the
+    // ordinary Dock tests. No input, task action or grant changes.
+    let (s, peer) = UnixStream::pair().unwrap();
+    let native = f.server.insert_client(s).unwrap();
+    let granted = Arc::new(Mutex::new(native.id()));
+    let (_, reg) = create_foreign_toplevel_list_with_tasks(
+        &f.server,
+        &f.manager,
+        Arc::new(|_| false),
+        Some(Arc::new(move |c| *granted.lock().unwrap() == c.id())),
+    )
+    .unwrap();
+    let session = SessionController::new(None, None, SessionState::Active);
+    session.set_seat_active(true);
+    reg.observe_session(session.clone());
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (outcome, results) = mpsc::channel();
+    let observer = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let manager: task_manager::LawnToplevelTaskManagerV1 =
+            c.globals.bind(&c.q.handle(), 2..=2, ()).unwrap();
+        let list: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.sync();
+        assert!(c.state.events.contains(&Event::TaskAvailable(1)));
+        assert_eq!(c.state.foreign_handles.len(), 5);
+        let handle_by_title = |title| {
+            c.state
+                .events
+                .iter()
+                .find_map(|event| match event {
+                    Event::ForeignTitle(id, seen_title) if seen_title == title => Some(*id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let subtree_handles = [handle_by_title(C), handle_by_title(G)];
+        assert_ne!(subtree_handles[0], subtree_handles[1]);
+        let handles = c.state.foreign_handles.clone();
+        let mut subtree_tasks = Vec::new();
+        let tasks: Vec<_> = handles
+            .iter()
+            .map(|handle| {
+                let task = manager.get_task(handle, &c.q.handle(), ());
+                if subtree_handles.contains(&handle.id().protocol_id()) {
+                    subtree_tasks.push(task.id().protocol_id());
+                }
+                task
+            })
+            .collect();
+        assert_eq!(subtree_tasks.len(), 2);
+        c.sync();
+        let initial_states: Vec<_> = subtree_tasks
+            .iter()
+            .map(|task_id| {
+                let (flags, output) = c
+                    .state
+                    .task_observations
+                    .iter()
+                    .find_map(|event| match event {
+                        TaskObservation::State {
+                            id,
+                            flags,
+                            desk,
+                            output,
+                        } if id == task_id => {
+                            assert_eq!(*desk, first_desk);
+                            Some((*flags, output.clone()))
+                        }
+                        _ => None,
+                    })
+                    .expect("initial transient task state");
+                assert_eq!(flags & 1, 0);
+                assert_ne!(flags & 8, 0);
+                (*task_id, flags, output)
+            })
+            .collect();
+        let state_pairs = |events: &[TaskObservation], desk: u32| {
+            initial_states.iter().all(|(task_id, flags, output)| {
+                events.windows(2).any(|pair| matches!(pair,
+                    [TaskObservation::State { id, flags: seen_flags, desk: seen_desk, output: seen_output }, TaskObservation::Done(done)]
+                    if id == task_id && done == task_id && *seen_desk == desk && seen_flags == flags && seen_output == output
+                ))
+            })
+        };
+        let mut start = c.state.task_observations.len();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let reparent = c.state.task_observations[start..].to_vec();
+        start = c.state.task_observations.len();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let same_desk = c.state.task_observations[start..].to_vec();
+        start = c.state.task_observations.len();
+        c.checkpoint(&tx, &permit);
+        // Positive control: moving the current parent root to a third
+        // inactive desk already refreshes the transient family's task state.
+        c.sync();
+        assert!(
+            state_pairs(&c.state.task_observations[start..], control_desk),
+            "ordinary desk relocation must publish the transient subtree's new desk: {:?}",
+            &c.state.task_observations[start..]
+        );
+        assert_eq!(c.state.foreign_handles.len(), 5);
+        assert!(!c.state.events.iter().any(|e| matches!(
+            e,
+            Event::TaskClosed(_) | Event::ForeignClosed(_) | Event::ForeignFinished
+        )));
+        let notified = state_pairs(&reparent, second_desk);
+        let redundant = same_desk.iter().any(|event| match event {
+            TaskObservation::State { id, .. } | TaskObservation::Done(id) => {
+                subtree_tasks.contains(id)
+            }
+            _ => false,
+        });
+        for task in tasks {
+            task.destroy();
+        }
+        for handle in handles {
+            handle.destroy();
+        }
+        list.destroy();
+        manager.destroy();
+        c.sync();
+        outcome
+            .send((notified, reparent, redundant, same_desk))
+            .unwrap();
+    });
+    f.recv(&rx);
+    app_go.send(()).unwrap();
+    f.recv(&app_rx);
+    assert_eq!(child.transient_parent().unwrap().id(), p2.id());
+    assert_subtree_desk(second_desk);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    app_go.send(()).unwrap();
+    f.recv(&app_rx);
+    assert_eq!(child.transient_parent().unwrap().id(), p3.id());
+    assert_subtree_desk(second_desk);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| desks.send_to_desk_at_index(t, &p3, desks.desk_index(&d3)))
+        .unwrap();
+    assert_subtree_desk(control_desk);
+    go.send(()).unwrap();
+    let (notified, observed, redundant, same_desk) = f.recv(&results);
+    app_go.send(()).unwrap();
+    f.drain();
+    app.join().unwrap();
+    observer.join().unwrap();
+    reg.shutdown();
+    assert!(
+        notified,
+        "wire observer missed a current desk change for the live hidden transient subtree: {first_desk} -> {second_desk}, events={observed:?}"
+    );
+    assert!(
+        !redundant,
+        "same-desk reparent must not repeat task state: {same_desk:?}"
+    );
+}
+
+#[test]
 fn native_dock_tasks_use_existing_handles_and_retire_on_sleep_or_protection() {
     use lawn_compositor::{
         compositor::output::Output,

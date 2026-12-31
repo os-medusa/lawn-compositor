@@ -577,10 +577,11 @@ impl WindowObserver for ForeignToplevelList {
     fn on_window_transient_parent_changed(
         &self,
         t: &mut SurfaceHierarchy,
-        _: &Window,
+        w: &Window,
         _: Option<&Window>,
     ) {
         self.reconcile_all_dock(t);
+        self.tasks.send_transient_subtree(self, w);
     }
     fn on_window_activation_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: bool) {
         self.refresh_shadow_geometry(t, w);
