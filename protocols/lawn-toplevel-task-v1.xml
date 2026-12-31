@@ -6,7 +6,7 @@
     SPDX-License-Identifier: BSD-3-Clause
   </copyright>
   <description summary="restricted desktop task state and actions"/>
-  <interface name="lawn_toplevel_task_manager_v1" version="2">
+  <interface name="lawn_toplevel_task_manager_v1" version="3">
     <description summary="session-owned dock task interface">
       This optional interface is restricted to the compositor-supervised
       Dock's own connection. It neither grants access to screen capture nor
@@ -62,8 +62,80 @@
       <arg name="edge_reach" type="uint"/>
       <arg name="hold_open" type="uint"/>
     </request>
+    <enum name="roster_status" since="3">
+      <entry name="complete" value="0" summary="complete observation, including a possible empty list"/>
+      <entry name="incomplete" value="1" summary="current inventory or its task extensions are not fully observable"/>
+      <entry name="retired" value="2" summary="list not active for this manager or tasks unavailable"/>
+    </enum>
+    <request name="snapshot_roster" since="3">
+      <description summary="observe one existing list and its current task extensions">
+        A one-shot read-only request after receiving the foreign inventory
+        and extending its current eligible handles. No handles or tasks are
+        created by this request. The list must be live, active and belong to
+        this manager's compositor owner on this connection.
+
+        A complete response consists of begin, exactly count rows and done,
+        in that order, for this cookie. It observes the same current eligible
+        set and its current per-handle state at one compositor read boundary.
+        Each row names the handle announced by this exact list and one live
+        current task extending it. A missing, ambiguous or not-current task,
+        incomplete inventory or unrepresentable wire row yields incomplete,
+        never a partial complete response. An inactive, foreign-owner or
+        unavailable list yields retired. Both failures send only done with
+        revision zero, no begin or rows. An empty complete list has count zero
+        and a nonzero revision.
+
+        The nonzero revision (hi then lo, unsigned 64-bit) increases for
+        successful observations within this manager's compositor owner.
+        It is an observation receipt, not a global change counter, action
+        serial, installed-app proof or authority. A client must refresh using
+        its ordinary list, handle and per-task notifications and discard a
+        prior observation when relevant state or membership changes. A live
+        extension and a complete observation confer no new action permission.
+        This request does not subscribe to a roster stream.
+      </description>
+      <arg name="list" type="object" interface="ext_foreign_toplevel_list_v1"/>
+      <arg name="cookie" type="uint"/>
+    </request>
+    <event name="roster_begin" since="3">
+      <arg name="cookie" type="uint"/>
+      <arg name="revision_hi" type="uint"/>
+      <arg name="revision_lo" type="uint"/>
+      <arg name="count" type="uint"/>
+    </event>
+    <event name="roster_row" since="3">
+      <description summary="one current row from the requested list">
+        Identifier, title and app_id have the existing foreign-handle
+        semantics. Flags, desk and output have the existing task-state
+        semantics. Installed_app_id is empty when verified installed
+        association is unknown; do not infer it from the declared app ID or
+        title. No field grants permission to act. A row must fit in 4096
+        encoded bytes including its message header and padded strings; no
+        field is truncated. This deliberate row bound accommodates clients
+        with a fixed 4 KiB receive buffer; it is not Wayland's general message
+        limit. The compositor checks all rows before begin.
+      </description>
+      <arg name="cookie" type="uint"/>
+      <arg name="toplevel" type="object" interface="ext_foreign_toplevel_handle_v1"/>
+      <arg name="task" type="object" interface="lawn_toplevel_task_v1"/>
+      <arg name="identifier" type="string"/>
+      <arg name="title" type="string"/>
+      <arg name="app_id" type="string"/>
+      <arg name="flags" type="uint" enum="lawn_toplevel_task_v1.state"/>
+      <arg name="desk" type="uint"/>
+      <arg name="output" type="string"/>
+      <arg name="installed_app_id" type="string"/>
+    </event>
+    <event name="roster_done" since="3">
+      <arg name="cookie" type="uint"/>
+      <arg name="revision_hi" type="uint"/>
+      <arg name="revision_lo" type="uint"/>
+      <arg name="status" type="uint" enum="roster_status"/>
+    </event>
   </interface>
-  <interface name="lawn_toplevel_task_v1" version="2">
+  <!-- get_task's child inherits the manager version. No task requests
+       or events change in version 3. -->
+  <interface name="lawn_toplevel_task_v1" version="3">
     <description summary="state and restricted actions for one existing toplevel">
       Every action must present the serial of a recent, unused actual input
       press delivered to the Dock's own mapped layer surface. Compositor

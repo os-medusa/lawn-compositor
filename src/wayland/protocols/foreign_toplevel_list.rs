@@ -45,6 +45,13 @@ struct ClientBinding {
     resource: WlWeak<list::ExtForeignToplevelListV1>,
     stopped: Cell<bool>,
 }
+// The issued handle keeps the exact list identity that announced it. This
+// does not change handle lifetime or the canonical owner lookup used by
+// existing task actions/capture/preview; it is roster observation lineage.
+struct AnnouncedHandle {
+    resource: WlWeak<handle::ExtForeignToplevelHandleV1>,
+    list_id: ObjectId,
+}
 struct Entry {
     window: Weak<Window>,
     identifier: String,
@@ -54,7 +61,7 @@ struct Entry {
     listed: Cell<bool>,
     dock_listed: Cell<bool>,
     observer: Cell<Option<WindowObserverId>>,
-    handles: RefCell<Vec<WlWeak<handle::ExtForeignToplevelHandleV1>>>,
+    handles: RefCell<Vec<AnnouncedHandle>>,
 }
 pub struct ForeignToplevelList {
     this: Weak<Self>,
@@ -132,8 +139,8 @@ impl ForeignToplevelList {
         }
         let entries: Vec<_> = self.entries.borrow().values().cloned().collect();
         for entry in entries {
-            entry.handles.borrow_mut().retain(|weak| {
-                if let Ok(resource) = weak.upgrade() {
+            entry.handles.borrow_mut().retain(|issued| {
+                if let Ok(resource) = issued.resource.upgrade() {
                     if resource.client().is_some_and(|client| revoked(&client)) {
                         self.handles.borrow_mut().remove(&resource.id());
                         self.previews.close_handle(&resource.id());
@@ -258,8 +265,8 @@ impl ForeignToplevelList {
                 }
             }
         } else {
-            e.handles.borrow_mut().retain(|weak| {
-                let Ok(r) = weak.upgrade() else {
+            e.handles.borrow_mut().retain(|issued| {
+                let Ok(r) = issued.resource.upgrade() else {
                     return false;
                 };
                 if r.client().is_some_and(|c| self.tasks.granted(&c)) {
@@ -286,8 +293,8 @@ impl ForeignToplevelList {
             s.active.set(false);
             s.changed.emit(());
         }
-        for r in entry.handles.borrow_mut().drain(..) {
-            if let Ok(r) = r.upgrade() {
+        for issued in entry.handles.borrow_mut().drain(..) {
+            if let Ok(r) = issued.resource.upgrade() {
                 self.handles.borrow_mut().remove(&r.id());
                 self.previews.close_handle(&r.id());
                 self.tasks.close_handle(&r.id());
@@ -325,7 +332,10 @@ impl ForeignToplevelList {
         else {
             return;
         };
-        e.handles.borrow_mut().push(r.downgrade());
+        e.handles.borrow_mut().push(AnnouncedHandle {
+            resource: r.downgrade(),
+            list_id: list.id(),
+        });
         self.handles.borrow_mut().insert(r.id(), Rc::downgrade(e));
         list.toplevel(&r);
         r.identifier(e.identifier.clone());
@@ -463,7 +473,7 @@ impl ForeignToplevelList {
             .handles
             .borrow()
             .iter()
-            .filter_map(|h| h.upgrade().ok())
+            .filter_map(|issued| issued.resource.upgrade().ok())
             .collect();
         for r in handles {
             if !r
@@ -489,7 +499,9 @@ impl ForeignToplevelList {
             .remove(&r.id())
             .and_then(|e| e.upgrade());
         if let Some(e) = e {
-            e.handles.borrow_mut().retain(|h| h.id() != r.id());
+            e.handles
+                .borrow_mut()
+                .retain(|issued| issued.resource.id() != r.id());
         }
     }
 }

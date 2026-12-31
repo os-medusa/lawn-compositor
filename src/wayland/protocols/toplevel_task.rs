@@ -7,6 +7,13 @@ use wayland_server::protocol::wl_surface;
 #[path = "toplevel_task_application.rs"]
 mod application;
 
+#[path = "toplevel_task_roster.rs"]
+mod roster;
+
+#[cfg(test)]
+#[path = "toplevel_task_roster_wire_tests.rs"]
+mod roster_wire_tests;
+
 pub mod task_protocol {
     #![allow(
         dead_code,
@@ -82,6 +89,48 @@ struct Snapshot {
     desk: u32,
     output: String,
 }
+// Use the same retained WM metadata for ordinary task notifications and
+// snapshot freshness checks. This does not authorize an action.
+fn current_snapshot(owner: &ForeignToplevelList, e: &Entry) -> Option<Snapshot> {
+    if !e.dock_listed.get() {
+        return None;
+    }
+    let w = e.window.upgrade()?;
+    if protected_family(&w) {
+        return None;
+    }
+    let wm = owner.manager.upgrade()?;
+    let mut flags = 0;
+    if w.is_active() {
+        flags |= 1;
+    }
+    if w.state_type() == WindowStateType::Minimized {
+        flags |= 2;
+    }
+    if w.is_hidden() {
+        flags |= 4;
+    }
+    if w.is_desk_hidden() {
+        flags |= 8;
+    }
+    if wm.desks().is_visible_on_all_desks(&w) {
+        flags |= 16;
+    }
+    if w.state_type() == WindowStateType::Maximized {
+        flags |= 32;
+    }
+    if w.state_type() == WindowStateType::Fullscreen {
+        flags |= 64;
+    }
+    if w.can_gracefully_close() {
+        flags |= 128;
+    }
+    Some(Snapshot {
+        flags,
+        desk: wm.desks().desk_of(&w).map_or(0, |d| d.id()),
+        output: e.source.output_name.borrow().clone(),
+    })
+}
 struct TaskBinding {
     identity_since: Cell<Instant>,
     application: application::ApplicationBinding,
@@ -96,6 +145,9 @@ pub(super) struct TaskRuntime {
     managers: RefCell<HashMap<ObjectId, ManagerBinding>>,
     tasks: RefCell<HashMap<ObjectId, Rc<TaskBinding>>>,
     epoch: Cell<Instant>,
+    // Monotonic successful observation receipts, scoped to this owner.
+    // This counter is not task identity or action authority.
+    roster_revision: Cell<u64>,
 }
 impl TaskRuntime {
     pub(super) fn new(grant: Option<Authorize>) -> Self {
@@ -105,6 +157,7 @@ impl TaskRuntime {
             managers: Default::default(),
             tasks: Default::default(),
             epoch: Cell::new(Instant::now()),
+            roster_revision: Cell::new(0),
         }
     }
     pub(super) fn has_handle(&self, id: &ObjectId) -> bool {
@@ -128,7 +181,7 @@ impl TaskRuntime {
                 server
                     .handle()
                     .create_global::<ProtocolState, manager::LawnToplevelTaskManagerV1, _>(
-                        2,
+                        3,
                         GlobalData {
                             id: owner.id,
                             authorize,
@@ -228,47 +281,8 @@ impl TaskRuntime {
         }
     }
     pub(super) fn send_entry(&self, owner: &ForeignToplevelList, e: &Rc<Entry>) {
-        if !e.dock_listed.get() {
+        let Some(snapshot) = current_snapshot(owner, e) else {
             return;
-        }
-        let Some(w) = e.window.upgrade() else {
-            return;
-        };
-        if protected_family(&w) {
-            return;
-        }
-        let Some(wm) = owner.manager.upgrade() else {
-            return;
-        };
-        let mut flags = 0;
-        if w.is_active() {
-            flags |= 1;
-        }
-        if w.state_type() == WindowStateType::Minimized {
-            flags |= 2;
-        }
-        if w.is_hidden() {
-            flags |= 4;
-        }
-        if w.is_desk_hidden() {
-            flags |= 8;
-        }
-        if wm.desks().is_visible_on_all_desks(&w) {
-            flags |= 16;
-        }
-        if w.state_type() == WindowStateType::Maximized {
-            flags |= 32;
-        }
-        if w.state_type() == WindowStateType::Fullscreen {
-            flags |= 64;
-        }
-        if w.can_gracefully_close() {
-            flags |= 128;
-        }
-        let snapshot = Snapshot {
-            flags,
-            desk: wm.desks().desk_of(&w).map_or(0, |d| d.id()),
-            output: e.source.output_name.borrow().clone(),
         };
         let bindings: Vec<_> = self
             .tasks
@@ -289,7 +303,7 @@ impl TaskRuntime {
             }
             *b.last.borrow_mut() = Some(snapshot.clone());
             r.state(
-                task::State::from_bits_truncate(flags),
+                task::State::from_bits_truncate(snapshot.flags),
                 snapshot.desk,
                 snapshot.output.clone(),
             );
@@ -350,6 +364,10 @@ impl Dispatch<manager::LawnToplevelTaskManagerV1, u64> for ProtocolState {
         _: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
+        if let manager::Request::SnapshotRoster { list, cookie } = &request {
+            roster::observe(s, client, resource, id, list, *cookie);
+            return;
+        }
         if let manager::Request::SetEdgePolicy {
             surface,
             mode,

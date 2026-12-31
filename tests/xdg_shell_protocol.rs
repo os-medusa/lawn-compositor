@@ -50,7 +50,7 @@ use std::{
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
-    backend::WaylandError,
+    backend::{ObjectId, WaylandError},
     globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
@@ -245,10 +245,42 @@ enum TaskObservation {
     Done(u32),
     Closed(u32),
 }
+// Preserve exact client object identities (not reusable numeric wire IDs)
+// for one-shot response/extension lineage. Keep these separate from v1/v2's
+// existing legacy event projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RosterRow {
+    cookie: u32,
+    toplevel: ObjectId,
+    task: ObjectId,
+    identifier: String,
+    title: String,
+    app_id: String,
+    flags: u32,
+    desk: u32,
+    output: String,
+    installed_app_id: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RosterObservation {
+    Begin {
+        cookie: u32,
+        revision: u64,
+        count: u32,
+    },
+    Row(RosterRow),
+    Done {
+        cookie: u32,
+        revision: u64,
+        status: task_manager::RosterStatus,
+    },
+}
 #[derive(Default)]
 struct State {
     events: Vec<Event>,
     task_observations: Vec<TaskObservation>,
+    roster_observations: Vec<RosterObservation>,
+    foreign_list_announcements: Vec<(ObjectId, ObjectId)>,
     frames: Vec<u32>,
     output_name: Option<String>,
     output_mode: Option<(i32, i32, i32)>,
@@ -4945,7 +4977,7 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
 impl Dispatch<toplevel_list::ExtForeignToplevelListV1, ()> for State {
     fn event(
         s: &mut Self,
-        _: &toplevel_list::ExtForeignToplevelListV1,
+        list: &toplevel_list::ExtForeignToplevelListV1,
         e: toplevel_list::Event,
         _: &(),
         _: &Connection,
@@ -4955,6 +4987,8 @@ impl Dispatch<toplevel_list::ExtForeignToplevelListV1, ()> for State {
             toplevel_list::Event::Toplevel { toplevel } => {
                 s.events
                     .push(Event::ForeignListed(toplevel.id().protocol_id()));
+                s.foreign_list_announcements
+                    .push((list.id(), toplevel.id()));
                 s.foreign_handles.push(toplevel);
             }
             toplevel_list::Event::Finished => s.events.push(Event::ForeignFinished),
@@ -6970,8 +7004,57 @@ impl Dispatch<task_manager::LawnToplevelTaskManagerV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let task_manager::Event::Available { available } = e;
-        s.events.push(Event::TaskAvailable(available));
+        match e {
+            task_manager::Event::Available { available } => {
+                s.events.push(Event::TaskAvailable(available))
+            }
+            task_manager::Event::RosterBegin {
+                cookie,
+                revision_hi,
+                revision_lo,
+                count,
+            } => s.roster_observations.push(RosterObservation::Begin {
+                cookie,
+                revision: (u64::from(revision_hi) << 32) | u64::from(revision_lo),
+                count,
+            }),
+            task_manager::Event::RosterRow {
+                cookie,
+                toplevel,
+                task,
+                identifier,
+                title,
+                app_id,
+                flags: wayland_client::WEnum::Value(flags),
+                desk,
+                output,
+                installed_app_id,
+            } => s
+                .roster_observations
+                .push(RosterObservation::Row(RosterRow {
+                    cookie,
+                    toplevel: toplevel.id(),
+                    task: task.id(),
+                    identifier,
+                    title,
+                    app_id,
+                    flags: flags.bits(),
+                    desk,
+                    output,
+                    installed_app_id,
+                })),
+            task_manager::Event::RosterDone {
+                cookie,
+                revision_hi,
+                revision_lo,
+                status: wayland_client::WEnum::Value(status),
+            } => s.roster_observations.push(RosterObservation::Done {
+                cookie,
+                revision: (u64::from(revision_hi) << 32) | u64::from(revision_lo),
+                status,
+            }),
+            _ => panic!("unrecognized roster wire event: {e:?}"),
+        }
     }
 }
 impl Dispatch<task::LawnToplevelTaskV1, ()> for State {
@@ -7517,6 +7600,8 @@ fn native_dock_roster_v2_has_per_handle_batches_not_a_roster_revision() {
         // A wl_display roundtrip is a delivery barrier. It does not turn
         // two foreign Done events into a complete, atomic task roster.
         let ta = manager.get_task(&a, &c.q.handle(), ());
+        assert_eq!(manager.version(), 2);
+        assert_eq!(ta.version(), 2);
         let taid = ta.id().protocol_id();
         c.sync();
         let (owner_a, _) = initial_task(&c.state.task_observations, taid, desk_a);
@@ -7643,6 +7728,7 @@ fn native_dock_roster_v2_has_per_handle_batches_not_a_roster_revision() {
         list.destroy();
         manager.destroy();
         c.sync();
+        assert!(c.state.roster_observations.is_empty());
         tx.send(()).unwrap();
     });
     f.recv(&rx);
@@ -7676,6 +7762,9 @@ fn native_dock_roster_v2_has_per_handle_batches_not_a_roster_revision() {
     observer.join().unwrap();
     reg.shutdown();
 }
+
+#[path = "fixtures/xdg_roster_v3.rs"]
+mod roster_v3;
 
 #[test]
 fn native_dock_v2_transient_reparent_between_inactive_desks_reports_new_desk() {
@@ -8044,6 +8133,8 @@ fn native_dock_tasks_use_existing_handles_and_retire_on_sleep_or_protection() {
         assert_eq!(c.state.foreign_handles.len(), 1);
         let handle = c.state.foreign_handles[0].clone();
         let task = manager.get_task(&handle, &c.q.handle(), ());
+        assert_eq!(manager.version(), 1);
+        assert_eq!(task.version(), 1);
         let tid = task.id().protocol_id();
         task.close(123456, 1);
         c.sync();
@@ -8155,6 +8246,7 @@ fn native_dock_tasks_use_existing_handles_and_retire_on_sleep_or_protection() {
         list.destroy();
         manager.destroy();
         c.sync();
+        assert!(c.state.roster_observations.is_empty());
         tx.send(0).unwrap();
     });
     let handle_id = f.recv(&rx);
