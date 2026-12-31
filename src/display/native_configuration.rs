@@ -19,6 +19,7 @@ use crate::{
         modeset_buffer::{
             HdrModesetColor, ModesetBufferOptions, copy_sdr_scanout, fill_modeset_buffer,
         },
+        page_flip_events::PageFlipAdmission,
         scene_output_host::{GbmCompositedTarget, PreparedCompositedTarget},
     },
     core::native_session_runtime::NativeBackendSession,
@@ -58,6 +59,35 @@ fn failed(status: DrmCommitStatus, detail: impl Into<String>) -> GroupedConfigur
         failed_device: None,
         batches: Vec::new(),
     }
+}
+
+/// Snapshot the exact per-file admission handles without servicing outputs.
+/// Re-check the entire participant set, not just the next head in the group.
+fn required_readers(
+    heads: &[Rc<NativeBoundHead>],
+    changes: &[NativeModeChange],
+) -> Result<Vec<PageFlipAdmission>, GroupedConfigurationResult> {
+    use DrmCommitStatus::{InvalidRequest, Invalidated};
+    let mut readers = Vec::new();
+    for change in changes {
+        let head = heads
+            .iter()
+            .find(|head| head.output.binding.model().display_id == change.display.value())
+            .ok_or_else(|| failed(InvalidRequest, "unknown native configuration output"))?;
+        readers.extend(
+            head.output
+                .runtime
+                .configuration_reader(change.enabled, change.blanked)
+                .map_err(|_| failed(Invalidated, "native output busy"))?,
+        );
+    }
+    if readers.iter().any(|reader| !reader.available()) {
+        return Err(failed(
+            Invalidated,
+            "ordinary configuration has no page-flip reader",
+        ));
+    }
+    Ok(readers)
 }
 
 impl NativeBackendSession {
@@ -239,6 +269,9 @@ impl NativeBackendSession {
         if !options.test_only && !changes.is_empty() {
             // Withdraw pending/posted pixel requests before real KMS target
             // changes, not only when the resulting layout is published.
+            if let Err(error) = required_readers(&self.runtime.outputs.heads(), changes) {
+                return error;
+            }
             self.runtime.invalidate_capture_outputs();
         }
         let result = configure_output_targets(
@@ -277,6 +310,10 @@ pub fn configure_output_targets(
         return failed(Invalidated, "native topology or session changed");
     }
     let available_heads = outputs.heads();
+    let readers = match required_readers(&available_heads, changes) {
+        Ok(readers) => readers,
+        Err(error) => return error,
+    };
     let mut heads = Vec::with_capacity(changes.len());
     let mut routes = Vec::with_capacity(changes.len());
     for change in changes {
@@ -318,6 +355,12 @@ pub fn configure_output_targets(
     for ((head, change), (route, park)) in heads.iter().zip(changes).zip(routes.iter().zip(parks)) {
         if !valid() {
             return failed(Invalidated, "native topology or session changed");
+        }
+        if readers.iter().any(|reader| !reader.available()) {
+            return failed(
+                Invalidated,
+                "ordinary configuration has no page-flip reader",
+            );
         }
         match prepare(head, change, route.route, park, options) {
             Ok(item) => prepared.push(item),

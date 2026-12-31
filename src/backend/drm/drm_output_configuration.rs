@@ -3,6 +3,7 @@
 //! Source DrmOutput::configure preflight and grouped native atomic batches.
 //! Target preparation/ownership adoption are separate, so these phases never
 //! publish an attempted mode or release a buffer on a failed TEST_ONLY.
+use super::page_flip_events::PageFlipAdmission;
 use super::{
     drm_commit_coordinator::{DrmCommitCoordinator, DrmCommitStatus},
     drm_device_api::{AtomicCommitRequest, AtomicRequest},
@@ -130,6 +131,7 @@ pub struct PreparedOutputRequest {
     pub previous: AtomicRequest,
     pub inherited: bool,
     pub park_on_compensation: bool,
+    pub(super) required_reader: Option<PageFlipAdmission>,
 }
 struct DeviceBatch {
     device: DrmFramebufferImporter,
@@ -173,7 +175,9 @@ pub fn execute_configuration(
 ) -> GroupedConfigurationResult {
     use DrmCommitStatus::*;
     let mut batches: Vec<DeviceBatch> = Vec::new();
+    let mut required_readers = Vec::new();
     for request in requests {
+        required_readers.extend(request.required_reader);
         let index = batches
             .iter()
             .position(|batch| batch.device.device_id() == request.device.device_id());
@@ -221,13 +225,16 @@ pub fn execute_configuration(
     if batches.is_empty() {
         return collect(InvalidRequest, String::new(), None);
     }
-    if !valid() {
+    // Forward admission is a group-wide promise of a drawable next frame.
+    // It is NOT authority to adopt a receipt or to restore a prior route.
+    let forward = || valid() && required_readers.iter().all(PageFlipAdmission::available);
+    if !forward() {
         return collect(Invalidated, String::new(), None);
     }
     let flags = drm_ffi::DRM_MODE_ATOMIC_ALLOW_MODESET;
     if test_only {
         for batch in &batches {
-            let mut check = || valid();
+            let mut check = &forward;
             let status = DrmCommitCoordinator::new(Some(batch.device.clone())).execute(
                 &batch.candidate,
                 true,
@@ -247,7 +254,7 @@ pub fn execute_configuration(
         .map(|batch| DrmDeviceTransaction {
             device_key: batch.key.clone(),
             test: Some(Box::new(|| {
-                let mut check = || valid();
+                let mut check = &forward;
                 let result = DrmCommitCoordinator::new(Some(batch.device.clone())).execute(
                     &batch.candidate,
                     true,
@@ -259,7 +266,7 @@ pub fn execute_configuration(
                 result == Success
             }) as Box<dyn FnMut() -> bool>),
             commit: Some(Box::new(|| {
-                if !valid() {
+                if !forward() {
                     outcome.set(Invalidated);
                     return false;
                 }

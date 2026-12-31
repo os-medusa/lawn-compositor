@@ -1271,6 +1271,20 @@ impl DrmOutputRuntime {
         self.0.service();
         Ok(())
     }
+    /// Do not call service() from this preflight: a known-unavailable
+    /// ordinary configuration must not cancel capture or service other work.
+    pub(crate) fn configuration_reader(
+        &self,
+        enabled: bool,
+        blanked: bool,
+    ) -> io::Result<Option<super::page_flip_events::PageFlipAdmission>> {
+        let driver = self
+            .0
+            .driver
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        Ok(driver.configuration_reader(enabled, blanked))
+    }
     pub fn inspect<T>(&self, op: impl FnOnce(&DrmOutputFrames) -> T) -> io::Result<T> {
         let driver = self
             .0

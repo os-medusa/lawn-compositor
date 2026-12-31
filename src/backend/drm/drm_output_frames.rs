@@ -12,7 +12,7 @@ use super::{
     drm_output_configuration::{ConfigurationRoute, PreparedOutputRequest},
     drm_properties::make_hdr10_metadata,
     frame_plan::{FrameDemand, FramePlan, PresentRoute},
-    page_flip_events::{DrmPageFlipSource, PageFlipEvent},
+    page_flip_events::{DrmPageFlipSource, PageFlipAdmission, PageFlipEvent},
     presentation_tracker::{PresentationCommitState, PresentationTimestamp},
     primary_damage::QualifiedPrimaryDamage,
     scanout_controller::{PlaneContent, ScanoutController},
@@ -1107,6 +1107,16 @@ impl DrmOutputFrames {
                     || !self.frames.retained_secure_configuration()),
         }
     }
+    /// A normal lit target is a placeholder for an event-bearing scene frame.
+    /// Dark and protected configurations have their own completion contracts.
+    pub(super) fn configuration_reader(
+        &self,
+        enabled: bool,
+        blanked: bool,
+    ) -> Option<PageFlipAdmission> {
+        (enabled && !blanked && !self.secure_scanout)
+            .then(|| PageFlipAdmission::for_source(&self.source))
+    }
     pub fn begin_configuration(&mut self) -> bool {
         if self.configuring
             || self.retiring
@@ -1193,12 +1203,12 @@ impl DrmOutputFrames {
         prepared: &PreparedDriverConfiguration,
         park_on_compensation: bool,
     ) -> PreparedOutputRequest {
-        self.configuration_requests(
+        self.build_configuration_requests(
             device_key,
             prepared.primary(),
             prepared.mode_blob_id(),
             prepared.hdr_blob_id(),
-            prepared.enabled(),
+            (prepared.enabled(), prepared.reservation.blanked),
             park_on_compensation,
         )
     }
@@ -1305,6 +1315,24 @@ impl DrmOutputFrames {
         enabled: bool,
         park_on_compensation: bool,
     ) -> PreparedOutputRequest {
+        self.build_configuration_requests(
+            device_key,
+            primary,
+            mode_blob,
+            hdr_blob,
+            (enabled, false),
+            park_on_compensation,
+        )
+    }
+    fn build_configuration_requests(
+        &self,
+        device_key: String,
+        primary: Option<&PlaneContent>,
+        mode_blob: u32,
+        hdr_blob: u32,
+        (enabled, blanked): (bool, bool),
+        park_on_compensation: bool,
+    ) -> PreparedOutputRequest {
         let (device, _, _, plane_id) = self.controller.configuration_identity();
         let color_transition =
             hdr_blob != 0 || self.hdr_metadata.is_some() || self.clear_inherited_hdr;
@@ -1346,6 +1374,7 @@ impl DrmOutputFrames {
             previous,
             inherited: self.clear_inherited_hdr,
             park_on_compensation,
+            required_reader: self.configuration_reader(enabled, blanked),
         }
     }
     /// Source native output owns the hardware cursor and informs the atomic

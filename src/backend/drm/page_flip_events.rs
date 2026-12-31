@@ -213,6 +213,17 @@ impl Drop for Inner {
 /// Sole event source for one DRM file. The existing Toolkit epoll loop is
 /// reused; no calloop or second reader of that file is installed.
 pub struct DrmPageFlipSource(Rc<Inner>);
+/// Read-only admission for one exact reader; not permission to detach the
+/// file, retire its completions or change the issuing session generation.
+pub(crate) struct PageFlipAdmission(Rc<DrmPageFlipSource>);
+impl PageFlipAdmission {
+    pub(super) fn for_source(source: &Rc<DrmPageFlipSource>) -> Self {
+        Self(source.clone())
+    }
+    pub(crate) fn available(&self) -> bool {
+        self.0.accepts_event_commits()
+    }
+}
 impl DrmPageFlipSource {
     pub fn new(event_loop: Rc<EventLoop>, fd: Rc<dyn AsFd>) -> io::Result<Self> {
         Self::with_crtc_reporting(event_loop, fd, CrtcReporting::Required)
