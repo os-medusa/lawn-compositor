@@ -325,6 +325,59 @@ impl DisplayPreferences {
             ("monitors", merged),
             ("topologies", topologies),
         ]);
+        self.write_preferences(root, error)
+    }
+    /// A confirmed color preview edits exactly one monitor's color. It is
+    /// not an instruction to persist the currently lit topology (which may
+    /// be temporarily degraded), or to replace mode/scale entries elsewhere.
+    pub(super) fn save_color(
+        &self,
+        hardware: &HardwareSnapshot,
+        id: &DisplayId,
+        color: OutputColorSettings,
+        error: Option<&mut DisplayError>,
+    ) -> bool {
+        let Some(display) = snapshot_for_id(hardware, id)
+            .filter(|d| snapshot_for_key(hardware, &d.persistent_key).is_some())
+        else {
+            fail(error, "The monitor identity is unavailable or ambiguous");
+            return false;
+        };
+        if !color.is_valid() {
+            fail(error, "Invalid monitor color");
+            return false;
+        }
+        let previous = match read_bounded(&self.path).and_then(|text| Value::parse(&text)) {
+            Some(root)
+                if matches!(root, Value::Object(_))
+                    && int_value(&root["version"], 0) == SCHEMA_VERSION =>
+            {
+                root
+            }
+            None if !self.path.exists() => blank(),
+            _ => {
+                fail(error, "Display preferences cannot be read safely");
+                return false;
+            }
+        };
+        let mut monitors = object_member(&previous, "monitors");
+        let mut entry = object_member(&monitors, &display.persistent_key);
+        entry.insert(
+            "color".into(),
+            object([
+                ("hdr", Value::Bool(color.hdr)),
+                ("referenceWhite", number(color.reference_white)),
+            ]),
+        );
+        monitors.insert(display.persistent_key.clone(), entry);
+        let root = object([
+            ("version", number(SCHEMA_VERSION)),
+            ("monitors", monitors),
+            ("topologies", object_member(&previous, "topologies")),
+        ]);
+        self.write_preferences(root, error)
+    }
+    fn write_preferences(&self, root: Value, error: Option<&mut DisplayError>) -> bool {
         if std::path::absolute(&self.path)
             .and_then(|path| fs::create_dir_all(path.parent().unwrap_or(Path::new("."))))
             .is_err()
@@ -363,6 +416,11 @@ impl DisplayPreferences {
         if profile.size() == 0 {
             let mut old_topology = vec![];
             let mut aliases = BTreeMap::new();
+            let mut defaults = BTreeMap::new();
+            // Snapshot both migration sources before changing any canonical
+            // entries. Session monitor records, when present, supersede old
+            // device-path records; otherwise those path defaults still apply.
+            let original = monitors.clone();
             for display in &hardware.displays {
                 let old_port = format!(
                     "{}/{}",
@@ -379,10 +437,10 @@ impl DisplayPreferences {
                 }
                 aliases.insert(old_key.clone(), display.persistent_key.clone());
                 old_topology.push(old_key.clone());
-                if monitors.contains(&old_key) {
-                    monitors.insert(
+                if original.contains(&old_key) {
+                    defaults.insert(
                         display.persistent_key.clone(),
-                        monitors[old_key.as_str()].clone(),
+                        object_member(&original, &old_key),
                     );
                 }
             }
@@ -394,14 +452,23 @@ impl DisplayPreferences {
                     let old_key = format!("session:{}", display.connector_name);
                     aliases.insert(old_key.clone(), display.persistent_key.clone());
                     old_topology.push(format!("{old_key}@port:{}", display.connector_name));
-                    if monitors.contains(&old_key) {
-                        monitors.insert(
+                    if original.contains(&old_key) {
+                        defaults.insert(
                             display.persistent_key.clone(),
-                            monitors[old_key.as_str()].clone(),
+                            object_member(&original, &old_key),
                         );
                     }
                 }
                 profile = object_member(topologies, &joined(old_topology));
+            }
+            // An already saved canonical monitor field is newer than its
+            // legacy alias (particularly a color-only confirmation). Missing
+            // fields inherit the migration source, never the reverse.
+            for (canonical, mut merged) in defaults {
+                for (key, value) in object_member(&original, &canonical).to_object() {
+                    merged.insert(key.clone(), value.clone());
+                }
+                monitors.insert(canonical, merged);
             }
             profile = translate(&profile, &aliases);
         }
@@ -481,5 +548,69 @@ impl DisplayPreferences {
             }
         }
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod color_delta_migration_tests {
+    use super::*;
+    use lawn_toolkit::base::uuid::Uuid;
+    #[test]
+    fn color_only_save_preserves_legacy_port_and_session_profile_metadata() {
+        let root = std::env::temp_dir().join(format!("lawn-color-delta-{}", Uuid::generate()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("display.json");
+        let prefs = DisplayPreferences::new(path.clone());
+        let mode = DisplayMode {
+            pixel_size: Size::new(1920, 1080),
+            refresh_millihz: 60_000,
+            pixel_clock_khz: 148500,
+            horizontal_total: 2200,
+            vertical_total: 1125,
+            name: "mode".into(),
+            ..Default::default()
+        };
+        let id = DisplayId::new("output-a");
+        let hw = HardwareSnapshot {
+            compositor_instance_id: "instance".into(),
+            seat_id: "seat0".into(),
+            topology_generation: 1,
+            displays: vec![DisplaySnapshot {
+                session_id: id.clone(),
+                persistent_key: "port:stable-card/DP-1".into(),
+                port_key: "stable-card/DP-1".into(),
+                connector_name: "eDP-1".into(),
+                device_path: "/dev/dri/card0".into(),
+                native_mode: Some(mode.clone()),
+                modes: vec![mode],
+                physical_size_mm: Size::new(600, 340),
+                ..Default::default()
+            }],
+        };
+        for (monitor, alias, profile) in [
+            (
+                "port:/dev/dri/card0/DP-1",
+                "port:/dev/dri/card0/DP-1",
+                "port:/dev/dri/card0/DP-1",
+            ),
+            ("session:eDP-1", "session:eDP-1", "session:eDP-1@port:eDP-1"),
+            (
+                "port:/dev/dri/card0/DP-1",
+                "session:eDP-1",
+                "session:eDP-1@port:eDP-1",
+            ),
+        ] {
+            fs::write(&path,format!(r#"{{"version":2,"monitors":{{"{monitor}":{{"scale120":210,"rotation":2,"color":{{"hdr":false,"referenceWhite":220}}}}}},"topologies":{{"{profile}":{{"enabled":["{alias}"],"primary":"{alias}"}}}}}}"#)).unwrap();
+            let mut expected = prefs.restore(&hw, 1, None).unwrap();
+            assert_eq!(expected.displays[0].scale.numerator(), 210);
+            let color = OutputColorSettings {
+                hdr: false,
+                reference_white: 270,
+            };
+            assert!(prefs.save_color(&hw, &id, color, None));
+            expected.displays[0].color = Some(color);
+            assert_eq!(prefs.restore(&hw, 1, None).unwrap(), expected);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

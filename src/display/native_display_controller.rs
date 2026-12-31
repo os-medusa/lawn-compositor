@@ -533,7 +533,7 @@ impl NativeDisplayController {
             None,
             &DisplayPreferences::new(self.preferences_path.clone()),
         );
-        Ok(Some(self.controller.apply(&request, "topology", -1)))
+        Ok(Some(self.controller.restore_startup(&request)))
     }
     fn startup_frame(self: &Rc<Self>) {
         let restore = {

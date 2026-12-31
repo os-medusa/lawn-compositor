@@ -73,6 +73,7 @@ struct Fixture {
     manager: Rc<DisplayManager>,
     native: Rc<CallbackNativeDisplayDelegate>,
     configured: Rc<RefCell<Vec<(u64, ConfigureMode)>>>,
+    degrade: Rc<Cell<bool>>,
     controller: Rc<DisplayConfigurationController>,
 }
 impl Fixture {
@@ -106,6 +107,9 @@ impl Fixture {
         ));
         let configured = Rc::new(RefCell::new(Vec::new()));
         let calls = configured.clone();
+        let degrade = Rc::new(Cell::new(false));
+        let do_degrade = degrade.clone();
+        let snapshot = hardware.clone();
         let native = CallbackNativeDisplayDelegate::new(
             main.event_loop(),
             hardware.clone(),
@@ -114,6 +118,22 @@ impl Fixture {
                 calls
                     .borrow_mut()
                     .push((request.base.topology_generation, mode));
+                if do_degrade.get()
+                    && mode == ConfigureMode::TestOnly
+                    && request.allow_mode_fallback
+                {
+                    let mut h = snapshot.clone();
+                    h.topology_generation = request.base.topology_generation;
+                    return lawn_compositor::display::native_fallback_configuration::configure_with_fallback(
+                        &h, request.base.applied_revision, request, mode,
+                        |candidate, _| {
+                            if candidate.displays.iter().filter(|d|d.enabled).count() > 1 {
+                                ConfigurationResult {error: DisplayError {code:DisplayErrorCode::TestFailed, message:"fixture failed two enabled outputs".into(), ..Default::default()}, ..Default::default()}
+                            } else { ConfigurationResult { succeeded:true,..Default::default() } }
+                        },
+                        || true, || false,
+                    );
+                }
                 ConfigurationResult {
                     succeeded: true,
                     ..Default::default()
@@ -137,6 +157,7 @@ impl Fixture {
             manager,
             native,
             configured,
+            degrade,
             controller,
         }
     }
@@ -590,4 +611,405 @@ fn preference_changed_by_hardware_publication_is_sampled_on_the_next_run() {
     f.wait(|| ready.borrow().len() == 2);
     assert_eq!(f.manager.primary_display().unwrap().id, id("b"));
     assert_eq!(*ready.borrow(), [true, true]);
+}
+
+fn changing_topology(f: &Fixture, variant: Rc<Cell<u32>>) -> Rc<DisplayTopologyCoordinator> {
+    f.coordinator(Rc::new({
+        let hardware = f.hardware.clone();
+        let manager = f.manager.clone();
+        move || {
+            let mut h = hardware.clone();
+            h.topology_generation = manager.hardware().unwrap().topology_generation + 1;
+            match variant.get() {
+                1 => {
+                    h.displays.retain(|d| d.session_id == id("a"));
+                }
+                2 => {
+                    h.displays[1].persistent_key = "unrelated-b".into();
+                }
+                3 => {
+                    let b = &mut h.displays[1];
+                    let mut mode = b.modes[0].clone();
+                    mode.refresh_millihz = 50_000;
+                    mode.pixel_clock_khz = 123_750;
+                    b.modes = vec![mode.clone()];
+                    b.native_mode = Some(mode.clone());
+                    b.current_mode = Some(mode);
+                }
+                4 => {
+                    h.displays = vec![physical("unrelated")];
+                }
+                _ => {}
+            }
+            Some(h)
+        }
+    }))
+}
+fn establish_temporary_rescue(
+    f: &Fixture,
+    c: &Rc<DisplayTopologyCoordinator>,
+    ready: &Rc<RefCell<Vec<bool>>>,
+) {
+    // A real normalized user layout, not the default topology. Nothing is saved.
+    let mut applied = f.manager.applied().unwrap();
+    applied.revision += 1;
+    applied.placements[0].edge = LayoutEdge::Left;
+    applied.logical_displays[1].bounds = Rect::new(-1920, 0, 1920, 1080);
+    applied.logical_displays[1].work_area = applied.logical_displays[1].bounds;
+    assert!(f.manager.install_applied(applied, None));
+    f.degrade.set(true);
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 1);
+    assert_eq!(*ready.borrow(), [true]);
+    assert_eq!(f.manager.applied().unwrap().logical_displays.len(), 1);
+    assert!(
+        !f.path().exists(),
+        "automatic rescue must not persist layout"
+    );
+    f.degrade.set(false);
+}
+fn restored_two(f: &Fixture) {
+    let applied = f.manager.applied().unwrap();
+    assert_eq!(applied.logical_displays.len(), 2);
+    assert_eq!(applied.placements[0].edge, LayoutEdge::Left);
+    assert_eq!(applied.placements[0].display, id("b"));
+}
+#[test]
+fn recovery_intent_restores_original_enabled_destinations_and_placement() {
+    let f = Fixture::new();
+    let c = changing_topology(&f, Rc::new(Cell::new(0)));
+    let (ready, _sub) = record(&c);
+    establish_temporary_rescue(&f, &c, &ready);
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 2);
+    restored_two(&f);
+    assert!(!f.path().exists());
+}
+#[test]
+fn recovery_intent_survives_temporarily_absent_destination_and_fresh_identity() {
+    let f = Fixture::new();
+    let variant = Rc::new(Cell::new(0));
+    let c = changing_topology(&f, variant.clone());
+    let (ready, _sub) = record(&c);
+    establish_temporary_rescue(&f, &c, &ready);
+    variant.set(1);
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 2);
+    assert_eq!(f.manager.applied().unwrap().logical_displays.len(), 1);
+    variant.set(0);
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 3);
+    restored_two(&f);
+}
+#[test]
+fn recovery_intent_reverted_preview_does_not_replace_desired_layout() {
+    let f = Fixture::new();
+    let c = changing_topology(&f, Rc::new(Cell::new(0)));
+    let (ready, _sub) = record(&c);
+    establish_temporary_rescue(&f, &c, &ready);
+    let request = f.controller.current_request().unwrap();
+    f.controller.apply(&request, "owner", 5000);
+    f.wait(|| !f.controller.busy());
+    let token = f.controller.preview_token();
+    assert!(!token.is_empty());
+    f.controller.revert(&token, "owner");
+    f.wait(|| !f.controller.busy());
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 2);
+    restored_two(&f);
+}
+#[test]
+fn recovery_intent_explicit_confirm_takes_precedence() {
+    let f = Fixture::new();
+    let c = changing_topology(&f, Rc::new(Cell::new(0)));
+    let (ready, _sub) = record(&c);
+    establish_temporary_rescue(&f, &c, &ready);
+    let request = f.controller.current_request().unwrap();
+    f.controller.apply(&request, "owner", 5000);
+    f.wait(|| !f.controller.busy());
+    assert!(!f.controller.preview_token().is_empty());
+    f.controller.confirm(&f.controller.preview_token(), "owner");
+    assert!(f.path().exists());
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 2);
+    assert_eq!(f.manager.applied().unwrap().logical_displays.len(), 1);
+    // Confirmed A-only must also clear dormant intent, not only rely on saved precedence.
+    fs::remove_file(f.path()).unwrap();
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 3);
+    assert_eq!(f.manager.applied().unwrap().logical_displays.len(), 1);
+}
+
+fn confirm_color(f: &Fixture, id: DisplayId, white: i32) {
+    let current = f.controller.current_request().unwrap();
+    let color = OutputColorSettings {
+        hdr: false,
+        reference_white: white,
+    };
+    f.controller
+        .preview_color(&current.base, "owner", id, color)
+        .unwrap();
+    f.wait(|| !f.controller.busy());
+    let token = f.controller.preview_token();
+    assert!(!token.is_empty());
+    f.controller.confirm(&token, "owner");
+    assert!(f.controller.preview_token().is_empty());
+}
+#[test]
+fn recovery_intent_color_only_confirmation_saves_no_false_layout() {
+    for absent in [false, true] {
+        let f = Fixture::new();
+        let variant = Rc::new(Cell::new(0));
+        let c = changing_topology(&f, variant.clone());
+        let (ready, _sub) = record(&c);
+        establish_temporary_rescue(&f, &c, &ready);
+        if absent {
+            variant.set(1);
+            c.invalidate();
+            f.wait(|| ready.borrow().len() == 2);
+        }
+        confirm_color(&f, id("a"), 250);
+        let hw = f.manager.hardware().unwrap();
+        let revision = f.manager.applied().unwrap().revision;
+        let prefs = DisplayPreferences::new(f.path());
+        assert!(
+            prefs.restore(&hw, revision, None).is_none(),
+            "color is not layout confirmation"
+        );
+        let mut request = f.controller.current_request().unwrap();
+        request.displays.iter_mut().for_each(|d| d.color = None);
+        prefs.restore_known_colors(&hw, &mut request);
+        assert_eq!(request.displays[0].color.unwrap().reference_white, 250);
+        let expected = ready.borrow().len() + 1;
+        variant.set(0);
+        c.invalidate();
+        f.wait(|| ready.borrow().len() == expected);
+        restored_two(&f);
+        assert_eq!(
+            f.manager
+                .applied()
+                .unwrap()
+                .physical_displays
+                .iter()
+                .find(|d| d.session_id == id("a"))
+                .unwrap()
+                .color
+                .reference_white,
+            250
+        );
+    }
+}
+#[test]
+fn recovery_intent_color_only_confirmation_preserves_saved_full_layout() {
+    let f = Fixture::new();
+    let c = changing_topology(&f, Rc::new(Cell::new(0)));
+    let (ready, _sub) = record(&c);
+    establish_temporary_rescue(&f, &c, &ready);
+    // Valid external saved profile supersedes retained intent; color changes
+    // must not rewrite its geometry while only A is actually lit.
+    let mut saved = f.controller.current_request().unwrap();
+    saved.displays.iter_mut().for_each(|d| d.enabled = true);
+    saved.placements = vec![DisplayPlacement {
+        display: id("b"),
+        parent: id("a"),
+        edge: LayoutEdge::Top,
+        offset: 0,
+    }];
+    let prefs = DisplayPreferences::new(f.path());
+    let hw = f.manager.hardware().unwrap();
+    assert!(prefs.save(&hw, &saved, None));
+    let rev = f.manager.applied().unwrap().revision;
+    let before = prefs.restore(&hw, rev, None).unwrap();
+    confirm_color(&f, id("a"), 270);
+    let after = prefs.restore(&hw, rev, None).unwrap();
+    let mut expected = before.clone();
+    expected
+        .displays
+        .iter_mut()
+        .find(|d| d.display == id("a"))
+        .unwrap()
+        .color = Some(OutputColorSettings {
+        hdr: false,
+        reference_white: 270,
+    });
+    assert_eq!(after, expected);
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 2);
+    let applied = f.manager.applied().unwrap();
+    assert_eq!(applied.placements[0].edge, LayoutEdge::Top);
+    fs::remove_file(f.path()).unwrap();
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 3);
+    assert_eq!(
+        f.manager.applied().unwrap().placements[0].edge,
+        LayoutEdge::Top
+    );
+}
+#[test]
+fn recovery_intent_failed_save_and_revert_keep_original() {
+    let f = Fixture::new();
+    let c = changing_topology(&f, Rc::new(Cell::new(0)));
+    let (ready, _sub) = record(&c);
+    establish_temporary_rescue(&f, &c, &ready);
+    fs::create_dir(f.path()).unwrap();
+    f.controller
+        .apply(&f.controller.current_request().unwrap(), "owner", 5000);
+    f.wait(|| !f.controller.busy());
+    let token = f.controller.preview_token();
+    assert!(!token.is_empty());
+    f.controller.confirm(&token, "owner");
+    assert_eq!(f.controller.preview_token(), token);
+    f.controller.revert(&token, "owner");
+    f.wait(|| !f.controller.busy());
+    fs::remove_dir(f.path()).unwrap();
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 2);
+    restored_two(&f);
+}
+#[test]
+fn recovery_intent_wrong_identity_or_unavailable_mode_does_not_consume_it() {
+    for wrong in [2, 3] {
+        let f = Fixture::new();
+        let variant = Rc::new(Cell::new(0));
+        let c = changing_topology(&f, variant.clone());
+        let (ready, _sub) = record(&c);
+        establish_temporary_rescue(&f, &c, &ready);
+        variant.set(wrong);
+        c.invalidate();
+        f.wait(|| ready.borrow().len() == 2);
+        assert_eq!(
+            f.manager.applied().unwrap().logical_displays.len(),
+            1,
+            "must not apply saved intent against a different identity or unavailable timing"
+        );
+        variant.set(0);
+        c.invalidate();
+        f.wait(|| ready.borrow().len() == 3);
+        restored_two(&f);
+    }
+}
+#[test]
+fn recovery_intent_is_owned_before_reentrant_recovery_publication() {
+    let f = Fixture::new();
+    let c = changing_topology(&f, Rc::new(Cell::new(0)));
+    let (ready, _sub) = record(&c);
+    let recorded = Rc::new(Cell::new(false));
+    let _sub = f.manager.displays_changed.connect({
+        let c = c.clone();
+        let f_manager = f.manager.clone();
+        let degrade = f.degrade.clone();
+        let recorded = recorded.clone();
+        move |(generation, _)| {
+            if generation == 2
+                && f_manager
+                    .applied()
+                    .is_some_and(|a| a.logical_displays.len() == 1)
+            {
+                recorded.set(true);
+                degrade.set(false);
+                c.invalidate();
+            }
+        }
+    });
+    let mut actual = f.manager.applied().unwrap();
+    actual.revision += 1;
+    actual.placements[0].edge = LayoutEdge::Left;
+    actual.logical_displays[1].bounds = Rect::new(-1920, 0, 1920, 1080);
+    actual.logical_displays[1].work_area = actual.logical_displays[1].bounds;
+    assert!(f.manager.install_applied(actual, None));
+    f.degrade.set(true);
+    c.invalidate();
+    f.wait(|| !ready.borrow().is_empty());
+    assert!(recorded.get());
+    assert_eq!(*ready.borrow(), [true]);
+    restored_two(&f);
+    assert!(!f.path().exists());
+}
+
+#[test]
+fn recovery_intent_full_layout_choice_in_connected_subset_supersedes_dormant_layout() {
+    for immediate in [false, true] {
+        let f = Fixture::new();
+        let variant = Rc::new(Cell::new(0));
+        let c = changing_topology(&f, variant.clone());
+        let (ready, _sub) = record(&c);
+        establish_temporary_rescue(&f, &c, &ready);
+        variant.set(1);
+        c.invalidate();
+        f.wait(|| ready.borrow().len() == 2);
+        let mut request = f.controller.current_request().unwrap();
+        request.displays[0].scale =
+            lawn_compositor::compositor::output_scale::OutputScale::from_numerator(150).unwrap();
+        f.controller
+            .apply(&request, "owner", if immediate { 0 } else { 5000 });
+        f.wait(|| !f.controller.busy());
+        if !immediate {
+            let token = f.controller.preview_token();
+            assert!(!token.is_empty());
+            f.controller.confirm(&token, "owner");
+        }
+        assert!(f.path().exists() && f.controller.preview_token().is_empty());
+        variant.set(0);
+        c.invalidate();
+        f.wait(|| ready.borrow().len() == 3);
+        let applied = f.manager.applied().unwrap();
+        assert_eq!(applied.logical_displays.len(), 2);
+        assert_eq!(
+            applied
+                .logical_displays
+                .iter()
+                .find(|l| l.id == id("a"))
+                .unwrap()
+                .scale
+                .numerator(),
+            150
+        );
+    }
+}
+#[test]
+fn recovery_intent_full_layout_choice_on_unrelated_identity_does_not_clear() {
+    let f = Fixture::new();
+    let variant = Rc::new(Cell::new(0));
+    let c = changing_topology(&f, variant.clone());
+    let (ready, _sub) = record(&c);
+    establish_temporary_rescue(&f, &c, &ready);
+    variant.set(4);
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 2);
+    f.controller
+        .apply(&f.controller.current_request().unwrap(), "owner", 0);
+    f.wait(|| !f.controller.busy());
+    assert!(f.path().exists());
+    variant.set(0);
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 3);
+    restored_two(&f);
+}
+#[test]
+fn recovery_intent_full_restoration_reentrant_publication_does_not_erase_intent() {
+    let f = Fixture::new();
+    let c = changing_topology(&f, Rc::new(Cell::new(0)));
+    let (ready, _sub) = record(&c);
+    establish_temporary_rescue(&f, &c, &ready);
+    let saw = Rc::new(Cell::new(false));
+    let _sub = f.manager.displays_changed.connect({
+        let c = c.clone();
+        let manager = f.manager.clone();
+        let saw = saw.clone();
+        move |(g, _)| {
+            if g == 3
+                && manager
+                    .applied()
+                    .is_some_and(|a| a.logical_displays.len() == 2)
+            {
+                saw.set(true);
+                c.invalidate();
+            }
+        }
+    });
+    c.invalidate();
+    f.wait(|| ready.borrow().len() == 2);
+    assert!(saw.get());
+    assert_eq!(f.manager.applied().unwrap().topology_generation, 4);
+    restored_two(&f);
 }

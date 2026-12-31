@@ -471,28 +471,30 @@ impl DisplayConfigService {
                 "Specify an output and reference white of 80–400 cd/m²",
             ));
         }
-        let Some(mut request) = self.controller.current_request().filter(|request| {
-            request.base.compositor_instance_id == instance
-                && request.base.topology_generation == generation
-                && request.base.applied_revision == revision
-        }) else {
-            return Err(ServiceError::new(
-                STALE,
-                "Display configuration changed; refresh before applying",
-            ));
-        };
-        let Some(entry) = request
-            .displays
-            .iter_mut()
-            .find(|entry| entry.display.value() == value)
-        else {
-            return Err(ServiceError::new(INVALID_ARGS, "No such physical output"));
-        };
-        entry.color = Some(OutputColorSettings {
-            hdr,
-            reference_white: white,
-        });
-        Ok(self.controller.apply(&request, &owner, 15000))
+        self.controller
+            .preview_color(
+                &DisplayConfigurationBase {
+                    compositor_instance_id: instance,
+                    topology_generation: generation,
+                    applied_revision: revision,
+                },
+                &owner,
+                DisplayId::new(value),
+                OutputColorSettings {
+                    hdr,
+                    reference_white: white,
+                },
+            )
+            .map_err(|err| {
+                ServiceError::new(
+                    if err.code == DisplayErrorCode::StaleConfiguration {
+                        STALE
+                    } else {
+                        INVALID_ARGS
+                    },
+                    &err.message,
+                )
+            })
     }
     fn set_hdr_enabled(&self, value: String, enabled: bool) -> Result<(bool, wire::HdrState)> {
         if value.is_empty() {
@@ -502,23 +504,23 @@ impl DisplayConfigService {
             ));
         }
         let id = DisplayId::new(value);
-        if self.manager.hardware().is_none_or(|hardware| {
-            !hardware
-                .displays
-                .iter()
-                .any(|output| output.session_id == id)
-        }) {
+        let Some(hardware) = self
+            .manager
+            .hardware()
+            .filter(|h| h.displays.iter().any(|output| output.session_id == id))
+        else {
             return Err(ServiceError::new(
                 INVALID_ARGS,
                 "The physical display ID is not present",
             ));
-        }
+        };
         if !self.controller.can_change_output_color_mode() {
             let mut state = self.read_hdr(&id);
             state.detail =
                 "A display configuration, preview, or topology change is in progress".into();
             return Ok((false, wire::hdr_to_wire(&id, &state)));
         }
+        let revision = self.manager.applied().map_or(0, |a| a.revision);
         let write = self.write_hdr.borrow().clone();
         let result = write.map_or_else(
             || HdrRequestResult {
@@ -528,7 +530,8 @@ impl DisplayConfigService {
             |write| write(&id, enabled),
         );
         if result.accepted {
-            self.manager.record_hdr_preference(&id, enabled);
+            self.controller
+                .record_hdr_preference(&hardware, revision, &id, enabled);
         }
         Ok((result.accepted, wire::hdr_to_wire(&id, &result.state)))
     }

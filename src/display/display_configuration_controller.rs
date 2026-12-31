@@ -11,6 +11,7 @@ use super::{
     display_preferences::DisplayPreferences,
     display_types::*,
     native_display_delegate::{NativeDisplayDelegate, PowerState},
+    recovery_intent::{RecoveryIntent, RecoverySource},
 };
 use lawn_toolkit::base::{
     event_loop::EventLoop,
@@ -54,11 +55,19 @@ fn inherit_color(request: &mut DisplayConfiguration, applied: &AppliedConfigurat
         }
     }
 }
+// This is local operation intent, not a flag accepted from IPC.
+#[derive(Clone)]
+enum RequestKind {
+    Layout,
+    Color(DisplayId, OutputColorSettings),
+    Automatic(RecoverySource),
+}
 #[derive(Clone)]
 struct Preview {
     token: String,
     owner: String,
     requested: DisplayConfiguration,
+    kind: RequestKind,
     rollback_request: DisplayConfiguration,
     rollback_applied: AppliedConfiguration,
     deadline_ms: i64,
@@ -72,6 +81,7 @@ pub struct DisplayConfigurationController {
     preview_timer: Rc<Timer>,
     _hardware_invalidated: Subscription,
     preview: RefCell<Option<Preview>>,
+    recovery_intent: RefCell<Option<RecoveryIntent>>,
     operation_active: Cell<bool>,
     topology_pending: Cell<bool>,
     hardware_epoch: Cell<u64>,
@@ -114,6 +124,7 @@ impl DisplayConfigurationController {
                 preview_timer: timer,
                 _hardware_invalidated: invalidated,
                 preview: RefCell::default(),
+                recovery_intent: RefCell::default(),
                 operation_active: Cell::new(false),
                 topology_pending: Cell::new(false),
                 hardware_epoch: Cell::new(0),
@@ -128,6 +139,61 @@ impl DisplayConfigurationController {
             .as_ref()
             .map(|preview| preview.rollback_applied.clone())
             .or_else(|| self.manager.applied())
+    }
+    pub(super) fn desired_recovery(
+        &self,
+        hardware: &HardwareSnapshot,
+        revision: u64,
+    ) -> Option<DisplayConfiguration> {
+        self.recovery_intent
+            .borrow()
+            .as_ref()?
+            .request(hardware, revision)
+    }
+    fn clear_recovery(&self, hardware: &HardwareSnapshot) {
+        let matching = self
+            .recovery_intent
+            .borrow()
+            .as_ref()
+            .is_some_and(|i| i.matches(hardware));
+        if matching {
+            self.recovery_intent.take();
+        }
+    }
+    fn supersede_recovery(&self, hardware: &HardwareSnapshot) {
+        let matching = self
+            .recovery_intent
+            .borrow()
+            .as_ref()
+            .is_some_and(|intent| intent.overlaps(hardware));
+        if matching {
+            self.recovery_intent.take();
+        }
+    }
+    /// Legacy HDR writes remain non-persistent. Update retained color only for
+    /// the actual monitor in the same live snapshot, before publication.
+    pub(crate) fn record_hdr_preference(
+        &self,
+        expected: &HardwareSnapshot,
+        revision: u64,
+        id: &DisplayId,
+        enabled: bool,
+    ) {
+        if self.manager.hardware().as_ref() != Some(expected)
+            || self
+                .manager
+                .applied()
+                .is_none_or(|a| a.revision != revision)
+        {
+            return;
+        }
+        if let Some(intent) = self.recovery_intent.borrow_mut().as_mut() {
+            intent.update_color(expected, id, |mut color| {
+                color.hdr = enabled;
+                color
+            });
+        }
+        self.manager.record_hdr_preference(id, enabled);
     }
     pub fn set_topology_pending(&self, pending: bool) {
         self.topology_pending.set(pending);
@@ -208,18 +274,83 @@ impl DisplayConfigurationController {
         token
     }
     pub fn apply(&self, request: &DisplayConfiguration, owner: &str, timeout_ms: i32) -> String {
-        self.apply_with_token(request, owner, timeout_ms, next_token("apply"))
+        if timeout_ms < 0 {
+            let token = next_token("apply");
+            self.reject(
+                &token,
+                DisplayErrorCode::InvalidLayout,
+                "An explicit layout timeout cannot be negative",
+            );
+            return token;
+        }
+        self.apply_with_token(
+            request,
+            owner,
+            timeout_ms,
+            next_token("apply"),
+            RequestKind::Layout,
+        )
+    }
+    pub fn preview_color(
+        &self,
+        base: &DisplayConfigurationBase,
+        owner: &str,
+        id: DisplayId,
+        color: OutputColorSettings,
+    ) -> Result<String, DisplayError> {
+        let Some(mut request) = self.current_request().filter(|r| r.base == *base) else {
+            return Err(failure(
+                DisplayErrorCode::StaleConfiguration,
+                "Display configuration changed; refresh before applying",
+            )
+            .error);
+        };
+        let Some(entry) = request.displays.iter_mut().find(|d| d.display == id) else {
+            return Err(failure(DisplayErrorCode::UnknownOutput, "No such physical output").error);
+        };
+        if !color.is_valid() {
+            return Err(failure(
+                DisplayErrorCode::UnsupportedProperty,
+                "Specify reference white of 80–400 cd/m²",
+            )
+            .error);
+        }
+        entry.color = Some(color);
+        // Only the color delta is persisted if this factual preview is confirmed.
+        Ok(self.apply_with_token(
+            &request,
+            owner,
+            15_000,
+            next_token("apply"),
+            RequestKind::Color(id, color),
+        ))
+    }
+    pub(super) fn restore_startup(&self, request: &DisplayConfiguration) -> String {
+        self.apply_with_token(
+            request,
+            "topology",
+            -1,
+            next_token("apply"),
+            RequestKind::Automatic(RecoverySource::Startup),
+        )
     }
     // Reconciliation must own the operation before even a synchronous rejection
     // can publish its receipt and a subscriber can dispatch the event loop.
     pub(super) fn apply_topology(
         &self,
         request: &DisplayConfiguration,
+        source: RecoverySource,
         register: impl FnOnce(&str),
     ) {
         let token = next_token("apply");
         register(&token);
-        self.apply_with_token(request, "topology", -1, token);
+        self.apply_with_token(
+            request,
+            "topology",
+            -1,
+            token,
+            RequestKind::Automatic(source),
+        );
     }
     fn apply_with_token(
         &self,
@@ -227,11 +358,13 @@ impl DisplayConfigurationController {
         owner: &str,
         timeout_ms: i32,
         token: String,
+        kind: RequestKind,
     ) -> String {
+        let automatic = matches!(kind, RequestKind::Automatic(_));
         if self.busy()
             || self.preview.borrow().is_some()
             || self.manager.is_publishing()
-            || (self.topology_pending.get() && owner != "topology")
+            || (self.topology_pending.get() && !automatic)
         {
             self.reject(
                 &token,
@@ -250,7 +383,7 @@ impl DisplayConfigurationController {
         };
         let mut exact = request.clone();
         inherit_color(&mut exact, &previous);
-        exact.allow_mode_fallback = owner == "topology" && timeout_ms < 0;
+        exact.allow_mode_fallback = automatic;
         let validated = validate_extended(&hardware, previous.revision, &exact);
         if !validated.succeeded {
             self.finish(token.clone(), with_error(validated.error));
@@ -298,7 +431,33 @@ impl DisplayConfigurationController {
                 if applied.revision <= previous.revision {
                     applied.revision = previous.revision.wrapping_add(1);
                 }
-                if timeout_ms < 0 {
+                if let RequestKind::Automatic(source) = kind {
+                    // Own the original desired layout before any manager
+                    // subscriber can invalidate topology during publication.
+                    if result.degraded
+                        && RecoveryIntent::reduced(&validated.normalized, &selected.normalized)
+                    {
+                        let retain_existing = source == RecoverySource::Previous
+                            && this
+                                .recovery_intent
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|i| i.matches(&hardware_copy));
+                        if !retain_existing
+                            && let Some(intent) =
+                                RecoveryIntent::new(&hardware_copy, &validated.normalized)
+                        {
+                            this.recovery_intent.replace(Some(intent));
+                        }
+                    }
+                    // A current full publication settles the intent. If a
+                    // subscriber invalidates during publication, the older
+                    // coordinator generation may still have A-only previous;
+                    // keep the full intent for that replacement generation.
+                    let settles =
+                        !RecoveryIntent::reduced(&validated.normalized, &selected.normalized)
+                            && (source == RecoverySource::Saved
+                                || (source == RecoverySource::Retained && !result.degraded));
                     let mut error = DisplayError::default();
                     if !this
                         .manager
@@ -314,6 +473,8 @@ impl DisplayConfigurationController {
                                 "Hardware changed during recovery publication",
                             )
                             .error;
+                        } else if settles {
+                            this.clear_recovery(&hardware_copy);
                         }
                         this.finish(operation, result);
                     }
@@ -326,6 +487,7 @@ impl DisplayConfigurationController {
                     token: next_token("preview"),
                     owner,
                     requested: validated.normalized.clone(),
+                    kind,
                     rollback_request: Self::make_request(&hardware_copy, &previous),
                     rollback_applied: previous,
                     deadline_ms: now.saturating_add(i64::from(timeout_ms.max(1))),
@@ -353,11 +515,10 @@ impl DisplayConfigurationController {
                     return;
                 }
                 if timeout_ms == 0 {
-                    if !this.preferences.save(
-                        &hardware_copy,
-                        &validated.normalized,
-                        Some(&mut error),
-                    ) {
+                    let saved = this.preview.borrow().as_ref().is_some_and(|preview| {
+                        this.persist_preview(&hardware_copy, preview, &mut error)
+                    });
+                    if !saved {
                         this.operation_active.set(false);
                         this.start_revert(error.code, error.message, operation);
                         return;
@@ -377,6 +538,38 @@ impl DisplayConfigurationController {
             }),
         );
         token
+    }
+    fn persist_preview(
+        &self,
+        hardware: &HardwareSnapshot,
+        preview: &Preview,
+        error: &mut DisplayError,
+    ) -> bool {
+        match &preview.kind {
+            RequestKind::Layout => {
+                if !self
+                    .preferences
+                    .save(hardware, &preview.requested, Some(error))
+                {
+                    return false;
+                }
+                self.supersede_recovery(hardware);
+                true
+            }
+            RequestKind::Color(id, color) => {
+                if !self
+                    .preferences
+                    .save_color(hardware, id, *color, Some(error))
+                {
+                    return false;
+                }
+                if let Some(intent) = self.recovery_intent.borrow_mut().as_mut() {
+                    intent.update_color(hardware, id, |_| *color);
+                }
+                true
+            }
+            RequestKind::Automatic(_) => unreachable!("automatic recovery has no user preview"),
+        }
     }
     pub fn confirm(&self, token: &str, owner: &str) -> String {
         let operation = next_token("confirm");
@@ -398,11 +591,11 @@ impl DisplayConfigurationController {
             return operation;
         }
         let mut error = DisplayError::default();
-        if self.manager.hardware().is_none_or(|hardware| {
-            !self
-                .preferences
-                .save(&hardware, &preview.requested, Some(&mut error))
-        }) {
+        if self
+            .manager
+            .hardware()
+            .is_none_or(|hardware| !self.persist_preview(&hardware, &preview, &mut error))
+        {
             self.finish(operation.clone(), with_error(error));
             return operation;
         }
@@ -690,5 +883,128 @@ impl DisplayConfigurationController {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod recovery_intent_tests {
+    use super::*;
+    use crate::{
+        core::main_loop::MainLoop,
+        display::callback_native_display_delegate::CallbackNativeDisplayDelegate,
+    };
+    use lawn_toolkit::base::geometry::Size;
+    #[test]
+    fn legacy_hdr_updates_matching_intent_before_publication_and_never_uses_stale_receipt() {
+        let main = MainLoop::new().unwrap();
+        let mode = DisplayMode {
+            pixel_size: Size::new(1920, 1080),
+            refresh_millihz: 60_000,
+            pixel_clock_khz: 148500,
+            horizontal_total: 2200,
+            vertical_total: 1125,
+            name: "mode".into(),
+            ..Default::default()
+        };
+        let a = DisplayId::new("a");
+        let hw = HardwareSnapshot {
+            compositor_instance_id: "instance".into(),
+            seat_id: "seat0".into(),
+            topology_generation: 1,
+            displays: vec![DisplaySnapshot {
+                session_id: a.clone(),
+                persistent_key: "display-a".into(),
+                port_key: "port-a".into(),
+                connector_name: "DP-1".into(),
+                device_path: "card0".into(),
+                physical_size_mm: Size::new(600, 340),
+                modes: vec![mode.clone()],
+                ..Default::default()
+            }],
+        };
+        let manager = Rc::new(DisplayManager::default());
+        assert!(manager.install_hardware(hw.clone(), None));
+        assert!(manager.install_applied(
+            AppliedConfiguration {
+                compositor_instance_id: hw.compositor_instance_id.clone(),
+                topology_generation: 1,
+                revision: 1,
+                physical_displays: hw.displays.clone(),
+                ..Default::default()
+            },
+            None
+        ));
+        let native =
+            CallbackNativeDisplayDelegate::new(main.event_loop(), hw.clone(), None, None, None);
+        let controller = DisplayConfigurationController::new(
+            main.event_loop(),
+            manager.clone(),
+            native,
+            DisplayPreferences::new("/dev/null".into()),
+        );
+        let desired = DisplayConfiguration {
+            base: DisplayConfigurationBase {
+                compositor_instance_id: hw.compositor_instance_id.clone(),
+                topology_generation: 1,
+                applied_revision: 1,
+            },
+            primary: a.clone(),
+            displays: vec![DisplayRequest {
+                display: a.clone(),
+                mode,
+                color: Some(OutputColorSettings {
+                    hdr: false,
+                    reference_white: 250,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        controller
+            .recovery_intent
+            .replace(RecoveryIntent::new(&hw, &desired));
+        let applied_color = || manager.applied().unwrap().physical_displays[0].color;
+        let desired_color = || {
+            controller
+                .recovery_intent
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .request(&hw, 1)
+                .unwrap()
+                .displays[0]
+                .color
+                .unwrap()
+        };
+        controller.record_hdr_preference(&hw, 0, &a, true);
+        let mut wrong = hw.clone();
+        wrong.displays[0].persistent_key = "different-monitor".into();
+        controller.record_hdr_preference(&wrong, 1, &a, true);
+        assert!(!desired_color().hdr && !applied_color().hdr);
+        let notified = Rc::new(Cell::new(false));
+        let _sub = manager.displays_changed.connect({
+            let controller = controller.clone();
+            let hw = hw.clone();
+            let notified = notified.clone();
+            move |_| {
+                assert!(
+                    controller.desired_recovery(&hw, 2).unwrap().displays[0]
+                        .color
+                        .unwrap()
+                        .hdr
+                );
+                notified.set(true);
+            }
+        });
+        controller.record_hdr_preference(&hw, 1, &a, true);
+        assert!(notified.get());
+        assert_eq!(
+            desired_color(),
+            OutputColorSettings {
+                hdr: true,
+                reference_white: 250
+            }
+        );
+        assert!(applied_color().hdr);
     }
 }

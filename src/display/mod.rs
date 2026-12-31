@@ -29,4 +29,5 @@ pub mod native_wake_retry;
 pub mod night_light;
 pub mod output_frame_binding;
 pub mod recommended_scale;
+mod recovery_intent;
 pub mod vrr_output_selection;

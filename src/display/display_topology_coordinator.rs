@@ -3,7 +3,7 @@ use super::{
     display_configuration_controller::DisplayConfigurationController,
     display_configuration_validator::validate_extended, display_manager::DisplayManager,
     display_preferences::DisplayPreferences, display_types::*,
-    recommended_scale::recommended_scale,
+    recommended_scale::recommended_scale, recovery_intent::RecoverySource,
 };
 use lawn_toolkit::base::{
     event_loop::EventLoop,
@@ -167,12 +167,17 @@ impl DisplayTopologyCoordinator {
         // Also wake pending work after an unrelated external operation.
         self.arm_pending(Duration::ZERO);
     }
-    fn candidate(&self, hardware: &HardwareSnapshot, revision: u64) -> DisplayConfiguration {
-        source_topology_candidate(
+    fn candidate(
+        &self,
+        hardware: &HardwareSnapshot,
+        revision: u64,
+    ) -> (DisplayConfiguration, RecoverySource) {
+        topology_candidate(
             hardware,
             revision,
             self.previous.borrow().as_ref(),
             &self.preferences,
+            self.controller.desired_recovery(hardware, revision),
         )
     }
     fn run(&self) {
@@ -208,7 +213,7 @@ impl DisplayTopologyCoordinator {
         // them, just as on ordinary startup. Invalidation discards this plan.
         let revision = self.revision.get().wrapping_add(1);
         self.revision.set(revision);
-        let request = self.candidate(&hardware, revision);
+        let (request, source) = self.candidate(&hardware, revision);
         let installed = self.manager.install_hardware(hardware.clone(), None);
         if self.superseded(generation) {
             return;
@@ -245,7 +250,7 @@ impl DisplayTopologyCoordinator {
             self.finish_current(generation, true);
             return;
         }
-        self.controller.apply_topology(&request, |token| {
+        self.controller.apply_topology(&request, source, |token| {
             self.consumed.set(generation);
             self.owner.replace(Run::Applying {
                 generation,
@@ -263,10 +268,22 @@ pub fn source_topology_candidate(
     previous: Option<&AppliedConfiguration>,
     preferences: &DisplayPreferences,
 ) -> DisplayConfiguration {
+    topology_candidate(hardware, revision, previous, preferences, None).0
+}
+fn topology_candidate(
+    hardware: &HardwareSnapshot,
+    revision: u64,
+    previous: Option<&AppliedConfiguration>,
+    preferences: &DisplayPreferences,
+    desired: Option<DisplayConfiguration>,
+) -> (DisplayConfiguration, RecoverySource) {
     if let Some(saved) = preferences.restore(hardware, revision, None)
         && validate_extended(hardware, revision, &saved).succeeded
     {
-        return saved;
+        return (saved, RecoverySource::Saved);
+    }
+    if let Some(desired) = desired {
+        return (desired, RecoverySource::Retained);
     }
     let mut result = DisplayConfiguration {
         base: DisplayConfigurationBase {
@@ -364,7 +381,7 @@ pub fn source_topology_candidate(
         }
     }
     if validate_extended(hardware, revision, &result).succeeded {
-        return result;
+        return (result, RecoverySource::Previous);
     }
     result.placements.clear();
     let mut parent = result.primary.clone();
@@ -383,5 +400,5 @@ pub fn source_topology_candidate(
         });
         parent = request.display.clone();
     }
-    result
+    (result, RecoverySource::Previous)
 }
