@@ -10,7 +10,11 @@ use super::{
 };
 use crate::{
     core::native_session_runtime::NativeBackendSession,
-    display::native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
+    display::{
+        display_identity::DisplayIdentity,
+        display_types::HardwareSnapshot,
+        native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
+    },
 };
 use smithay::{backend::allocator::Fourcc, reexports::drm::control::Device as _};
 use std::{
@@ -86,7 +90,110 @@ pub struct NativePreparedReprobe {
     pub device_formats: BTreeMap<String, u32>,
     pub secondary_devices: Vec<Rc<NativeBackendDevice>>,
 }
+/// Bound replacements and the exact old owners they would retire. Holding or
+/// dropping this value does not execute a surviving route's retirement.
+pub(crate) struct StagedNativeReprobe {
+    epoch: u64,
+    old: Vec<Rc<NativeBoundHead>>,
+    surviving: Vec<(Rc<NativeBoundHead>, Retirement)>,
+    replacement: Vec<Rc<NativeBoundHead>>,
+    hardware: HardwareSnapshot,
+    identity: DisplayIdentity,
+    secondary_devices: Vec<Rc<NativeBackendDevice>>,
+}
+
+/// The caller still owns publication. Every surviving retirement in this
+/// exact staged set succeeded; this is not a new modeset or flip receipt.
+pub(crate) struct RetiredNativeReprobe {
+    pub(crate) epoch: u64,
+    pub(crate) replacement: Vec<Rc<NativeBoundHead>>,
+    pub(crate) hardware: HardwareSnapshot,
+    pub(crate) identity: DisplayIdentity,
+    pub(crate) secondary_devices: Vec<Rc<NativeBackendDevice>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReprobeRetirementFailure {
+    /// Neither a surviving owner nor its old scanout was touched.
+    BeforeRetirement,
+    /// The irreversible phase started. Earlier physical retirements stay true;
+    /// rejected or untouched owners retain their existing storage claims.
+    RetirementStarted,
+}
+
+impl StagedNativeReprobe {
+    /// Consume once, against the exact output owner set and captured epoch.
+    /// A matching path or CRTC number does not identify a rebound owner.
+    pub(crate) fn retire(
+        self,
+        outputs: &NativeInitialOutputs,
+        current: impl Fn(u64) -> bool,
+    ) -> Result<RetiredNativeReprobe, ReprobeRetirementFailure> {
+        let exact_current = || {
+            if !current(self.epoch) {
+                return false;
+            }
+            let actual = outputs.heads();
+            actual.len() == self.old.len()
+                && actual.iter().zip(&self.old).all(|(a, b)| Rc::ptr_eq(a, b))
+        };
+        if !exact_current() {
+            return Err(ReprobeRetirementFailure::BeforeRetirement);
+        }
+        for (head, retirement) in &self.surviving {
+            if !exact_current()
+                || !matches!(
+                    head.output
+                        .runtime
+                        .retire_for_reprobe(retirement.connector_exists, retirement.keep_route,),
+                    Ok(true)
+                )
+            {
+                return Err(ReprobeRetirementFailure::RetirementStarted);
+            }
+        }
+        if !exact_current() {
+            return Err(ReprobeRetirementFailure::RetirementStarted);
+        }
+        Ok(RetiredNativeReprobe {
+            epoch: self.epoch,
+            replacement: self.replacement,
+            hardware: self.hardware,
+            identity: self.identity,
+            secondary_devices: self.secondary_devices,
+        })
+    }
+}
+
 impl NativePreparedReprobe {
+    /// Keep binding/retirement planning ahead of the irreversible phase.
+    /// Physically removed devices have already been handled by their owner.
+    pub(crate) fn stage(
+        mut self,
+        old: &[Rc<NativeBoundHead>],
+        removed: impl Fn(&NativeBoundHead) -> bool,
+        mut identity: DisplayIdentity,
+        bind: impl FnOnce(
+            Vec<PreparedBackendHead>,
+            &mut DisplayIdentity,
+        ) -> io::Result<(Vec<Rc<NativeBoundHead>>, HardwareSnapshot)>,
+    ) -> io::Result<StagedNativeReprobe> {
+        let (replacement, hardware) = bind(std::mem::take(&mut self.heads), &mut identity)?;
+        let surviving = old
+            .iter()
+            .filter(|head| !removed(head))
+            .map(|head| Ok((head.clone(), self.retirement_for(head)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(StagedNativeReprobe {
+            epoch: self.epoch,
+            old: old.to_vec(),
+            surviving,
+            replacement,
+            hardware,
+            identity,
+            secondary_devices: self.secondary_devices,
+        })
+    }
     fn append_device(
         &mut self,
         session: &NativeBackendSession,
@@ -293,3 +400,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod staged_tests;

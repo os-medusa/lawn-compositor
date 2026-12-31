@@ -426,7 +426,7 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
             && capture_idle
         {
             if let Some(planner) = &self.callbacks.scanout_planner {
-                let scene_epoch = Node::mutations();
+                let scene_epoch = Node::control_mutation_epoch();
                 let candidate = planner(model.pixel_size, 0, color);
                 // Without a primary candidate this attempt already requires
                 // the renderer. Avoid constructing a validator fallback for
@@ -451,7 +451,7 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                     }
                     // Validation and the cursor hook must refer to the same
                     // applied scene. Never credit a newer scene to old planes.
-                    if Node::mutations() == scene_epoch {
+                    if Node::control_mutation_epoch() == scene_epoch {
                         binding.submit_direct_frame(&self.scene, req.frame).ok()?;
                         *prepared = true;
                         self.early_scanout_prepared = Some(req.frame);
@@ -546,10 +546,10 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
             if req.allow_promotion && !color.hdr_active && !blended && !req.modeset && capture_idle
             {
                 if let Some(planner) = &self.callbacks.scanout_planner {
-                    let epoch = Node::mutations();
+                    let epoch = Node::control_mutation_epoch();
                     let plan = planner(model.pixel_size, controller.max_overlays(), color);
                     planes = controller.validate(&plan, &req.previous_composited, req.mode_blob);
-                    if Node::mutations() != epoch {
+                    if Node::control_mutation_epoch() != epoch {
                         planes.clear();
                     }
                 }
@@ -613,7 +613,7 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                     !req.secure_scanout && !auth_ui_required && capture_idle,
                     &self.scene,
                 );
-                let damage_scene_epoch = Node::mutations();
+                let damage_scene_epoch = Node::control_mutation_epoch();
                 binding.render_scene(&self.scene, &mut *renderer);
                 if auth_ui_required && !renderer.state().auth_ui_painted {
                     // A complete credential panel must actually have
@@ -656,7 +656,7 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                     && !color.experimental_hdr_enabled
                     && model.color_description == Default::default()
                     && tint.is_identity()
-                    && Node::mutations() == damage_scene_epoch
+                    && Node::control_mutation_epoch() == damage_scene_epoch
                     && let Some(damage) = damage
                 {
                     let context = renderer.state().output_context();

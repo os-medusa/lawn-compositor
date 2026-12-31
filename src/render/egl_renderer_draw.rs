@@ -15,7 +15,7 @@ use super::{
     gl_render_pass::BlendMode,
     gl_texture::GlTexture,
     output_render_context::OutputRenderContext,
-    renderer::{Color, MappedRect, RenderState, Renderer},
+    renderer::{Color, MappedRect, OrdinaryOutputQuads, OrdinaryRaster, RenderState, Renderer},
     rounded_shape::{RoundedShape, continuous_corners, corner_extent},
     texture::Texture,
 };
@@ -657,6 +657,81 @@ impl EglRenderer {
     }
 }
 
+impl EglRenderer {
+    fn ordinary_raster(&self, quad: [f32; 8]) -> Option<OrdinaryRaster> {
+        // The pass rejects clipped vertices, non-source-over/offscreen paints
+        // and multisampling. Read the very same f32 clip vertices that feed
+        // the passthrough vertex shaders, not idealized logical endpoints.
+        if !quad.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        // Clipping trivially rejects triangles wholly beyond the same clip
+        // plane; an unrelated monitor's quads need not disable this head.
+        if [0, 1].into_iter().any(|i| {
+            let coordinates = || (0..4).map(|k| quad[2 * k + i]);
+            coordinates().all(|x| x < -1.) || coordinates().all(|x| x > 1.)
+        }) {
+            return Some(OrdinaryRaster {
+                possible: Rect::default(),
+                interior: Rect::default(),
+            });
+        }
+        if !quad.iter().all(|v| (-1.0..=1.0).contains(v)) {
+            return None;
+        }
+        let size = self.pass.viewport();
+        let axis = |start: f64, end: f64, dim: i32| {
+            let n = f64::from(dim);
+            // ES 2/3 guarantees at least four subpixel bits. Leave one full
+            // subpixel on either side of each endpoint, plus the highp
+            // vertex conversion error (minimum relative precision 2^-16).
+            // No assumption about which triangle owns an exact center tie.
+            let margin = 1.0 / 16.0 + n / 65536.0;
+            let clamp = |v: f64| v.clamp(0., n) as i32;
+            let lo = (0.5 * start + 0.5) * n - 0.5;
+            let hi = (0.5 * end + 0.5) * n - 0.5;
+            (
+                clamp((lo - margin).ceil()),
+                clamp((hi + margin).floor() + 1.),
+                clamp((lo + margin).floor() + 1.),
+                clamp((hi - margin).ceil()),
+            )
+        };
+        let (l, r, il, ir) = axis(f64::from(quad[0]), f64::from(quad[2]), size.width);
+        let (t, b, it, ib) = axis(-f64::from(quad[1]), -f64::from(quad[5]), size.height);
+        Some(OrdinaryRaster {
+            possible: Rect::from_edges(l, t, r.max(l), b.max(t)),
+            interior: Rect::from_edges(il, it, ir.max(il), ib.max(it)),
+        })
+    }
+}
+
+impl OrdinaryOutputQuads for EglRenderer {
+    fn fill_coverage(&self, target: Rect) -> Option<OrdinaryRaster> {
+        self.ordinary_raster(self.quad_rect(RectF::from(target)))
+    }
+    fn mapped_opaque_coverage(
+        &self,
+        target: Rect,
+        texture: &dyn Texture,
+        mapping: &AffineTransform,
+    ) -> Option<OrdinaryRaster> {
+        let texture = texture.downcast_ref::<GlTexture>()?;
+        if !Rc::ptr_eq(texture.context(), &self.context)
+            || texture.target() != glow::TEXTURE_2D
+            || texture.properties().working_color.get().is_some()
+            || (texture.format().has_alpha() && !texture.metadata().content_opaque.get())
+        {
+            return None;
+        }
+        let (target, texel) = self.align_texture_draw(texture, RectF::from(target), mapping);
+        let (vertices, uvs) =
+            self.texture_quad(texture, target, &texel, &AffineTransform::default());
+        uvs.iter().all(|x| x.is_finite()).then_some(())?;
+        self.ordinary_raster(vertices)
+    }
+}
+
 impl Renderer for EglRenderer {
     fn state(&self) -> &RenderState {
         &self.state
@@ -666,6 +741,39 @@ impl Renderer for EglRenderer {
     }
     fn viewport_size(&self) -> Size {
         self.pass.viewport()
+    }
+    fn ordinary_output_quads(&self) -> Option<&dyn OrdinaryOutputQuads> {
+        let s = &self.state;
+        let out = s.output_context();
+        let vp = self.pass.viewport();
+        if !self.current_draw()
+            || !self.pass.is_output_pass()
+            || s.capturing
+            || out.transform != 0
+            || out.scale.fract() == 0.
+            || !(out.scale.is_finite() && out.scale > 0.)
+            || s.raster_scale() != out.scale
+            || vp != out.native_target_size
+            || vp.is_empty()
+            || vp.width.max(vp.height) > 8192
+            || (!out.native_content_rect.is_empty() && out.native_content_rect != Rect::from(vp))
+            || self.pass.offset() != PointF::from(out.logical_viewport.top_left())
+            || self.pass.blend_mode() != BlendMode::SourceOver
+            || s.color_managed()
+            || s.opacity_scale != 1.
+            || s.overwrite_opaque
+            || s.window_corners.is_some()
+            || !s.rounded_clips().is_empty()
+            || self.outline_width != 0.
+            || s.reveal_hidden_surfaces
+            || s.suppress_background_blur
+            || s.suppress_window_outlines
+        {
+            return None;
+        }
+        // Queried once per projection, not once per body. This property is
+        // attachment-specific and is not guaranteed by EGL config minima.
+        (unsafe { self.context.gl()?.get_parameter_i32(glow::SAMPLE_BUFFERS) } == 0).then_some(self)
     }
     fn output_backdrop_source(&self) -> Option<Rect> {
         let context = self.state.output_context();

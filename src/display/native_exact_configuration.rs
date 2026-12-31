@@ -10,16 +10,22 @@ use super::{
     native_configuration::{NativeConfigurationOptions, NativeModeChange},
     native_display_delegate::{ConfigureMode, PowerState},
     native_hdr_runtime::HdrNote,
-    native_initial_outputs::NativeInitialOutputs,
+    native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
 };
 use crate::{
-    backend::drm::drm_commit_coordinator::{DrmCommitStatus, drm_commit_message},
+    backend::drm::{
+        drm_commit_coordinator::{DrmCommitStatus, drm_commit_message},
+        drm_output_runtime::OutputConfigurationFacts,
+    },
     core::native_session_runtime::NativeBackendSession,
     render::color_transform::ColorTransform,
 };
 use lawn_toolkit::base::geometry::Size;
 use smithay::reexports::drm::control::Mode;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 #[derive(Clone)]
 pub struct NativeOutputState {
@@ -37,33 +43,37 @@ pub struct NativeOutputState {
     pub supports_hdr: bool,
     pub peak_luminance: f32,
 }
+/// Live policy consumers retain their existing inspect-and-service behavior.
 pub fn native_output_states(
     outputs: &NativeInitialOutputs,
 ) -> Result<Vec<NativeOutputState>, DisplayError> {
-    outputs
-        .heads()
-        .into_iter()
+    initial_native_output_states(&outputs.heads(), ConfigureMode::Commit)
+}
+
+/// Only the initial TEST_ONLY facts read is passive. Route inspection and
+/// the grouped atomic test later in the transaction are separate steps.
+pub(crate) fn initial_native_output_states(
+    heads: &[Rc<NativeBoundHead>],
+    mode: ConfigureMode,
+) -> Result<Vec<NativeOutputState>, DisplayError> {
+    heads
+        .iter()
         .map(|head| {
             let id = DisplayId::new(head.output.binding.model().display_id);
-            let config = head.config.borrow();
-            let (enabled, blanked, hdr_active, reference_white) = head
-                .output
-                .runtime
-                .inspect(|driver| {
-                    (
-                        driver.enabled(),
-                        driver.blanked(),
-                        driver.hdr_active(),
-                        driver.requested_reference_white(),
-                    )
-                })
-                .map_err(|_| {
-                    error(
-                        DisplayErrorCode::Busy,
-                        "Native output is busy",
-                        vec![id.clone()],
-                    )
-                })?;
+            let busy = || {
+                error(
+                    DisplayErrorCode::Busy,
+                    "Native output is busy",
+                    vec![id.clone()],
+                )
+            };
+            let config = head.config.try_borrow().map_err(|_| busy())?;
+            let runtime = &head.output.runtime;
+            let facts = match mode {
+                ConfigureMode::TestOnly => runtime.peek_configuration_facts(),
+                ConfigureMode::Commit => runtime.inspect(OutputConfigurationFacts::read),
+            }
+            .map_err(|_| busy())?;
             Ok(NativeOutputState {
                 id,
                 device_path: head.device.path.clone(),
@@ -72,10 +82,10 @@ pub fn native_output_states(
                 crtc: config.scanout.crtc_id,
                 mode: config.mode,
                 modes: config.modes.clone(),
-                enabled,
-                blanked,
-                hdr_active,
-                reference_white,
+                enabled: facts.enabled,
+                blanked: facts.blanked,
+                hdr_active: facts.hdr_active,
+                reference_white: facts.reference_white,
                 supports_hdr: head.output.native_hdr.as_ref().is_some_and(|h| h.supported),
                 peak_luminance: head
                     .output
@@ -294,7 +304,7 @@ impl NativeColorPowerPolicy {
             ));
         };
         let applied = manager.applied();
-        let states = match native_output_states(&backend.runtime.outputs) {
+        let states = match initial_native_output_states(&backend.runtime.outputs.heads(), mode) {
             Ok(states) => states,
             Err(error) => return failure(error),
         };

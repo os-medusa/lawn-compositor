@@ -142,7 +142,7 @@ impl Cached {
         scale: f64,
         transform: u32,
     ) -> bool {
-        self.mutations == Node::mutations()
+        self.mutations == Node::control_mutation_epoch()
             && self.root == root.damage_id()
             && self.viewport == viewport
             && self.scale == scale
@@ -526,7 +526,7 @@ impl DamageTracker {
         let frame = self.collect(root, viewport, scale, transform, None, None);
         let damaged = !frame.damage.is_empty();
         *self.cached.borrow_mut() = Some(Cached {
-            mutations: Node::mutations(),
+            mutations: Node::control_mutation_epoch(),
             root: root.damage_id(),
             viewport,
             scale,

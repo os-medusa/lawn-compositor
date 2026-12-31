@@ -10687,61 +10687,15 @@ fn source_grouped_configuration_adopts_confirmed_dark_without_stale_cursor_ioctl
     }
 }
 
+#[path = "drm_framebuffer/grouped_reader_admission.rs"]
+mod grouped_reader_admission;
+
 #[test]
 fn source_grouped_configuration_adopts_all_output_owners_before_frame_discard_notifications() {
-    use lawn_compositor::{
-        backend::drm::{
-            composited_buffer::CompositedBuffer, scene_output_host::CompositedTarget,
-            submitted_frame::CompositedFrameStorage,
-        },
-        render::egl_renderer::EglRenderer,
+    use grouped_reader_admission::{Host, Storage, Target};
+    use lawn_compositor::backend::drm::{
+        composited_buffer::CompositedBuffer, scene_output_host::CompositedTarget,
     };
-    type Log = Rc<RefCell<Vec<&'static str>>>;
-    struct Storage(Log, &'static str);
-    impl CompositedFrameStorage for Storage {}
-    impl Drop for Storage {
-        fn drop(&mut self) {
-            self.0.borrow_mut().push(self.1);
-        }
-    }
-    struct Target(Log, &'static str);
-    impl CompositedTarget for Target {
-        fn begin(&mut self, _: &mut EglRenderer) -> bool {
-            false
-        }
-        fn finish(&mut self, _: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
-            (false, None)
-        }
-    }
-    impl Drop for Target {
-        fn drop(&mut self) {
-            self.0.borrow_mut().push(self.1);
-        }
-    }
-    struct Host {
-        inner: DrawHost,
-        target: Box<dyn CompositedTarget>,
-        log: Log,
-    }
-    impl OutputDrawHost for Host {
-        fn render_attempt(
-            &mut self,
-            req: DrawRequest,
-            prepared: &mut bool,
-            controller: &mut ScanoutController,
-        ) -> Option<PreparedFrame> {
-            let mut result = self.inner.render_attempt(req, prepared, controller)?;
-            result.composited = Some(Box::new(Storage(self.log.clone(), "drop old buffer")));
-            Some(result)
-        }
-        fn can_replace_composited_target(&self) -> bool {
-            true
-        }
-        fn replace_composited_target(&mut self, target: Box<dyn CompositedTarget>) {
-            self.log.borrow_mut().push("replace target");
-            self.target = target;
-        }
-    }
     let logs = [
         Rc::new(RefCell::new(Vec::new())),
         Rc::new(RefCell::new(Vec::new())),

@@ -14,7 +14,7 @@ mod effect_barriers;
 use effect_barriers::{EffectPlan, SurfacePaintOrder};
 
 use super::{
-    node::{Content, NodeRef, NodeView},
+    node::{Content, NodeRef, NodeView, OutputClip},
     surface_node::SurfaceNode,
 };
 use crate::{
@@ -86,19 +86,33 @@ fn flatten_impl<const PROJECT: bool>(
     items: &mut Vec<SceneItem>,
     source: &mut ContentSource<'_>,
 ) {
+    flatten_node::<PROJECT>(node, output, false, items, source);
+}
+
+fn flatten_node<const PROJECT: bool>(
+    node: &NodeView,
+    output: Rect,
+    inherited_shader_mask: bool,
+    items: &mut Vec<SceneItem>,
+    source: &mut ContentSource<'_>,
+) {
     #[cfg(test)]
     FLATTEN_VISITS.set(FLATTEN_VISITS.get() + 1);
-    let output = node.clipped_area(output);
-    // The logical intersection is a WRITE bound, not the CPU traversal's
-    // read eligibility. Nested shader clips may touch, and GLES may capture
-    // even when all final fragments are masked. Only the renderer's explicit
-    // per-node viewport rejection proves that this subtree cannot read.
-    if match source {
-        ContentSource::Sampled => output.is_empty(),
-        ContentSource::Committed(plan) => plan.skips_output(node),
-    } {
-        return;
-    }
+    let (output, shader_masked) = match source {
+        ContentSource::Sampled => {
+            // Existing logical feedback walk; this is not plane evidence.
+            let clipped = node.clipped_area(output);
+            if clipped.is_empty() {
+                return;
+            }
+            (clipped, false)
+        }
+        ContentSource::Committed(_) => match node.clip_for_output(|| output) {
+            OutputClip::Rejected => return,
+            OutputClip::Shader(_) => (output, true),
+            OutputClip::Unclipped => (output, inherited_shader_mask),
+        },
+    };
     if !node.is_visible() && !node.paints_when_hidden() {
         return;
     }
@@ -108,7 +122,13 @@ fn flatten_impl<const PROJECT: bool>(
         return;
     }
     let paint_bounds = node.absolute_paint_bounds();
-    let bounds = paint_bounds.intersected(output);
+    // For planes, keep the full quad through device rounding: clipping the
+    // logical start first would change its independently snapped extent.
+    let bounds = match source {
+        ContentSource::Committed(_) => paint_bounds,
+        ContentSource::Sampled => paint_bounds.intersected(output),
+    };
+    let reaches_output = bounds.intersects(output);
     if node.paints_subtree() {
         if let ContentSource::Committed(plan) = source {
             // A wrapper's own paint bounds do not bound its descendants.
@@ -118,7 +138,7 @@ fn flatten_impl<const PROJECT: bool>(
                 plan.unknown(items.len());
             }
         }
-        if !bounds.is_empty() {
+        if reaches_output {
             items.push(SceneItem {
                 bounds,
                 opaque: false,
@@ -132,7 +152,7 @@ fn flatten_impl<const PROJECT: bool>(
     let children = node.children();
     let split = node.children_below_parent().min(children.len());
     for child in children.iter().take(split) {
-        child.with(|node| flatten_impl::<PROJECT>(node, output, items, source));
+        child.with(|node| flatten_node::<PROJECT>(node, output, shader_masked, items, source));
     }
     let surface = node.behavior::<SurfaceNode>();
     let content = match (&*source, &surface) {
@@ -140,11 +160,15 @@ fn flatten_impl<const PROJECT: bool>(
         _ => node.content(),
     };
     let subsurface_before = items.len();
-    if content != Content::None && !bounds.is_empty() {
+    if content != Content::None && reaches_output {
         items.push(SceneItem {
             bounds,
             opaque: content == Content::Opaque,
-            surface: (bounds == node.absolute_geometry()
+            // A KMS plane cannot apply an active scene mask, including one
+            // whose logical bounds exactly equal the surface geometry.
+            surface: (!shader_masked
+                && output.contains_rect(bounds)
+                && bounds == node.absolute_geometry()
                 && surface
                     .as_ref()
                     .is_some_and(|s| s.scanout_buffer().is_some()))
@@ -154,7 +178,7 @@ fn flatten_impl<const PROJECT: bool>(
     }
     let content_glass_before = items.len();
     for child in children.iter().skip(split) {
-        child.with(|node| flatten_impl::<PROJECT>(node, output, items, source));
+        child.with(|node| flatten_node::<PROJECT>(node, output, shader_masked, items, source));
     }
     if let ContentSource::Committed(plan) = source {
         if let Some(surface) = surface {
@@ -261,18 +285,22 @@ fn overlay_display_rect(bounds: Rect, output_pixels: Size, scale: f64) -> Option
 
 // Composited content reaches pixels touched by the logical extent, or those
 // covered by the native rounded origin and independently rounded extent.
-fn device_pixels_around(bounds: Rect, scale: f64) -> Rect {
+fn device_pixels_around(bounds: Rect, viewport: Rect, pixels: Size, scale: f64) -> Rect {
     const EPSILON: f64 = 0.01;
-    let far_edge = |start: i32, extent: i32| {
-        (((f64::from(start) + f64::from(extent)) * scale - EPSILON).ceil() as i32)
-            .max(((f64::from(start) * scale).round() + (f64::from(extent) * scale).round()) as i32)
+    let span = |start: i32, extent: i32, origin: i32, limit: i32| {
+        // A valid logical rectangle can span more than i32::MAX device
+        // pixels. Bound the projected endpoints *before* constructing a
+        // Rect, or its saturated width can exclude the entire visible quad.
+        let local = f64::from(start) - f64::from(origin);
+        let near = (local * scale + EPSILON).floor();
+        let far = (((local + f64::from(extent)) * scale - EPSILON).ceil())
+            .max((local * scale).round() + (f64::from(extent) * scale).round());
+        let bounded = |v: f64| v.clamp(0., f64::from(limit)) as i32;
+        (bounded(near), bounded(far))
     };
-    Rect::from_edges(
-        (f64::from(bounds.left()) * scale + EPSILON).floor() as i32,
-        (f64::from(bounds.top()) * scale + EPSILON).floor() as i32,
-        far_edge(bounds.left(), bounds.width()),
-        far_edge(bounds.top(), bounds.height()),
-    )
+    let (left, right) = span(bounds.left(), bounds.width(), viewport.x(), pixels.width);
+    let (top, bottom) = span(bounds.top(), bounds.height(), viewport.y(), pixels.height);
+    Rect::from_edges(left, top, right, bottom)
 }
 
 fn make_candidate(item: &SceneItem, display_rect: Rect, z_order: i32) -> Option<OverlayCandidate> {
@@ -343,6 +371,16 @@ pub fn propose_overlays_in_viewport(
     max_overlays: usize,
     scale: f64,
 ) -> OverlayPlan {
+    propose_in_viewport::<true>(root, output, output_pixels, max_overlays, scale)
+}
+
+fn propose_in_viewport<const PROJECT: bool>(
+    root: &NodeView,
+    output: Rect,
+    output_pixels: Size,
+    max_overlays: usize,
+    scale: f64,
+) -> OverlayPlan {
     let mut plan = OverlayPlan::default();
     if output.is_empty()
         || output_pixels.is_empty()
@@ -359,11 +397,9 @@ pub fn propose_overlays_in_viewport(
     }
     // Candidate and coverage geometry are still global while flattening.
     // KMS plane rectangles must be relative to this particular CRTC.
-    let local =
-        |rect: Rect| rect.translated(output.x().saturating_neg(), output.y().saturating_neg());
     let mut items = Vec::new();
     let mut reads = EffectPlan::new(output, output_pixels, scale);
-    flatten(
+    flatten_impl::<PROJECT>(
         root,
         output,
         &mut items,
@@ -394,16 +430,23 @@ pub fn propose_overlays_in_viewport(
         if item.surface.is_none() || !item.opaque {
             continue;
         }
-        let Some(display) = overlay_display_rect(local(item.bounds), output_pixels, scale) else {
+        // Only fully contained, unmasked surfaces are plane candidates.
+        // Their nonnegative local origin is representable even at i32::MIN.
+        let local = Rect::new(
+            item.bounds.x() - output.x(),
+            item.bounds.y() - output.y(),
+            item.bounds.width(),
+            item.bounds.height(),
+        );
+        let Some(display) = overlay_display_rect(local, output_pixels, scale) else {
             continue;
         };
         if !item_is_unscaled(item, display.size()) {
             continue;
         }
-        let occluded = items[i + 1..]
-            .iter()
-            .any(|above| device_pixels_around(local(above.bounds), scale).intersects(display))
-            || reads.blocks(i, display);
+        let occluded = items[i + 1..].iter().any(|above| {
+            device_pixels_around(above.bounds, output, output_pixels, scale).intersects(display)
+        }) || reads.blocks(i, display);
         if !occluded {
             promoted.push((item, display));
         }
@@ -415,6 +458,9 @@ pub fn propose_overlays_in_viewport(
     }
     plan
 }
+
+#[cfg(test)]
+mod ordinary_body_tests;
 
 #[cfg(test)]
 mod backdrop_read_tests {

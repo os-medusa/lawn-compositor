@@ -549,8 +549,30 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum AfterCertificate {
+        NoMutation,
+        IndependentOwner,
+        SameOwner,
+    }
+
     #[test]
     fn software_egl_scene_drives_recording_kms_hints_and_same_frame_full_retry() {
+        recording_kms(None);
+        recording_kms(Some(AfterCertificate::NoMutation));
+    }
+
+    #[test]
+    fn independent_scene_mutation_preserves_the_kms_damage_hint() {
+        recording_kms(Some(AfterCertificate::IndependentOwner));
+    }
+
+    #[test]
+    fn local_scene_mutation_forgets_only_the_current_hint_not_next_damage() {
+        recording_kms(Some(AfterCertificate::SameOwner));
+    }
+
+    fn recording_kms(change: Option<AfterCertificate>) {
         use crate::{
             backend::drm::{
                 composited_buffer::CompositedBuffer,
@@ -578,7 +600,9 @@ mod tests {
 
         struct RecordingStorage;
         impl CompositedFrameStorage for RecordingStorage {}
+        type FinishHook = Rc<Cell<Option<Box<dyn FnOnce()>>>>;
         struct Target {
+            after_certificate: FinishHook,
             pbuffer: Rc<RefCell<EglRenderTarget>>,
             recording_certificate: bool,
             fb: u32,
@@ -598,6 +622,13 @@ mod tests {
                     .recording_certificate
                     .then(|| self.pbuffer.borrow().recording_present_damage(self.fb))
                     .flatten();
+                // Only armed on the measured frame: renderer work and the
+                // real swap certificate exist, but the host hasn't bound
+                // that certificate to the scene ledger yet.
+                if let Some(hook) = self.after_certificate.take() {
+                    assert!(damage.is_some());
+                    hook();
+                }
                 (
                     true,
                     Some(CompositedBuffer {
@@ -615,7 +646,9 @@ mod tests {
                 )
             }
         }
-        for certificate in [false, true] {
+        let certificate = change.is_some();
+        let after_certificate = FinishHook::default();
+        {
             let main = MainLoop::new().unwrap();
             let device = Rc::new(Device::default());
             let ctrl = controller(device.clone(), true);
@@ -648,6 +681,7 @@ mod tests {
             let host = SceneOutputDrawHost::new(
                 renderer,
                 Target {
+                    after_certificate: after_certificate.clone(),
                     pbuffer: Rc::new(RefCell::new(
                         EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
                     )),
@@ -715,8 +749,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(runtime.wakeup_armed().is_none() && runtime.timeout_armed().is_none());
-            let next_frame = |color: Color| {
-                node.with(|node| ColorNode::set_color(node, color)).unwrap();
+            let scheduled_frame = || {
                 runtime.schedule_frame(Reason::Scene, false);
                 for _ in 0..200 {
                     main.event_loop().dispatch().unwrap();
@@ -729,6 +762,10 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 panic!("ordinary native render did not commit");
+            };
+            let next_frame = |color: Color| {
+                node.with(|node| ColorNode::set_color(node, color)).unwrap();
+                scheduled_frame()
             };
             // Establish a normal observed certificate. Warm-up or a first
             // target swap cannot pretend that initial modeset was its base.
@@ -769,7 +806,31 @@ mod tests {
                     assert_eq!(events[start], Event::Blob(rect_bytes(region)));
                 }
             }
-            if certificate {
+            if let Some(change) = change {
+                let local = node.clone();
+                after_certificate.set(Some(Box::new(move || match change {
+                    AfterCertificate::NoMutation => std::thread::spawn(|| ()).join().unwrap(),
+                    AfterCertificate::IndependentOwner => std::thread::spawn(|| {
+                        crate::scene::node::Node::default().notify_changed();
+                    })
+                    .join()
+                    .unwrap(),
+                    AfterCertificate::SameOwner => assert!(
+                        local
+                            .with(|n| {
+                                ColorNode::set_color(
+                                    n,
+                                    Color {
+                                        r: 1.,
+                                        g: 0.,
+                                        b: 1.,
+                                        a: 1.,
+                                    },
+                                )
+                            })
+                            .unwrap()
+                    ),
+                })));
                 device.refuse_hint.set(true);
                 let start = device.events.borrow().len();
                 let pending = next_frame(Color {
@@ -782,7 +843,17 @@ mod tests {
                 assert_eq!(stats.renders - after.renders, 1);
                 assert_eq!(stats.normal_commits - after.normal_commits, 1);
                 assert_eq!(stats.damage_clips_accepted, after.damage_clips_accepted);
-                {
+                if matches!(change, AfterCertificate::SameOwner) {
+                    // No hint (and no retry): the complete yellow buffer is
+                    // valid, but does not include the later magenta mutation.
+                    assert_eq!(clip_values(&device.events.borrow()[start..]), vec![Some(0)]);
+                    flip(pending);
+                    let start = device.events.borrow().len();
+                    // Request the next frame without any new mutation. Its
+                    // shown predecessor lacks a certificate for qualification.
+                    flip(scheduled_frame());
+                    assert_eq!(clip_values(&device.events.borrow()[start..]), vec![Some(0)]);
+                } else {
                     let events = device.events.borrow();
                     let retries = &events[start..];
                     assert_eq!(clip_values(retries), vec![Some(707), Some(0)]);
@@ -801,8 +872,9 @@ mod tests {
                             .filter(|p| p.property_id != DAMAGE_PROP)
                             .collect::<Vec<_>>()
                     );
+                    drop(events);
+                    flip(pending);
                 }
-                flip(pending);
             }
         }
     }
