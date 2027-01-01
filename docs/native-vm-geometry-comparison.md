@@ -100,3 +100,53 @@ kernel, packages and 1280×800 geometry do not by themselves force failure;
 runner/QEMU/virtual CPU behavior becomes the primary factor to isolate.
 A complete FAIL keeps other hypotheses in play. Neither result proves the
 root cause or qualifies Lawn Shell, physical GPU, or production desktop.
+
+## Exact archived-image control after the new-runner timeout
+
+[Run 53129812507](https://github.com/os-medusa/lawn-compositor/actions/runs/53129812507/job/164523534256)
+verified Ubuntu 26.04 runner image `20261220.41.1`, QEMU 10.2.1,
+the same newer guest disk/6.12.123 kernel/package inventory and the
+immutable stable package. The emulated CPU flags differed from the Ubuntu
+24.04 run. The original ordinary registry probe timed out (status 124)
+before confirming a mode or starting the SHM client. The complete launcher
+log had one ready PID and no restart; no llvmpipe segfault was observed.
+On cleanup, OutputStats responded: one startup KMS commit, zero unique
+completions and one pending submission, at 17,967ms duration and 18,388ms
+process CPU. Ordinary success is **not** established, nor is a permanent
+compositor stall. The [exact evidence ZIP](https://github.com/os-medusa/lawn-compositor/actions/runs/53129812507/artifacts/18398390427)
+has SHA-256 `001f6096773d20d12217b35360bfb6c1ebaafb1854225de37116a882b9ed6841`;
+this INCOMPLETE and the earlier FAIL remain recorded.
+
+The historical successful ordinary VM used Debian 6.12.122, 3072MiB and
+default virtio-vga geometry (observed 1280×800), QEMU 10.2.1 on runner
+image `20261214.36.1`. Its [evidence ZIP](https://github.com/os-medusa/lawn-compositor/actions/runs/52963523395/artifacts/18329961102)
+has SHA-256 `c115907c9bb2335a004df62a12d737ff00fb28aa461d1d8387f9a71acb70a101`.
+It contains the exact image digest, which matches the official
+[Debian 20261217-2695 archive checksum](https://cloud.debian.org/images/cloud/trixie/20261217-2695/SHA512SUMS):
+
+`9f1a8c1fbca490070086a4c815400a9e6da6815aabe14cc855f295177feb51b4d24eb88beeafcd8979231f7b0571b03cea264aa4a1c4eb8e18fcbcf8fb953c96  debian-13-generic-amd64-20261217-2695.qcow2`
+
+The archived file returned HTTP 200 on January 1, 2027; its full bytes have
+not yet been downloaded by this preparation. A separate opt-in push to
+`validation/lawn-native-old-image-comparison` selects one fresh ordinary
+1280×800 guest (`--old-image-control`). Unlike the historical PASS, this
+case retains **the current** explicit EDID, 4096MiB, four CPUs, CPU max,
+TCG, exact stage/source and unchanged original guest installer and probe.
+The actual runner image `20261220.41.1`, Ubuntu 26.04 and exact QEMU
+package are mandatory; image/runner drift, missing archive or wrong guest
+kernel (anything other than 6.12.122+deb13-amd64) never admits a substitute.
+The archived manifest and downloaded bytes must match the pinned digest.
+
+The guest inventory and emulated CPU flag hashes are recorded by the same
+existing pre-probe mechanism. The result compares the actual installed
+package hash and CPU flags with the current newer-image case; the historical
+full package hash was not recorded and is explicitly unknown. Guest package
+installation still uses the unchanged original apt configuration, so the
+older image/kernel/full package environment is a group of potential
+differences, not a single-variable kernel proof or exact old-runner
+reproduction. No timing, client, lifecycle, current-mode or KMS gate is
+changed. COMPLETE means the archived-image **ordinary** control returned a
+conclusive result, not that the earlier INCOMPLETE run has been superseded.
+A control PASS supplies a possible ordinary VM baseline for further work;
+FAIL/INCOMPLETE retains the blocker. Neither qualifies Shell or identifies
+a single cause, and no physical hardware claim is made.

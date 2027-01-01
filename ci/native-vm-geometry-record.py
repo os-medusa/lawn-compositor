@@ -266,6 +266,71 @@ def qemu_continuation(case, runner, image_manifest):
             "shell_qualified": False, "case": case}
 
 
+# Archived baseline image digest from verified historical PASS artifact
+# 18329961102, not a floating "latest" alias. The full historical installed
+# package inventory was never recorded and cannot be reconstructed from apt
+# update logs alone. Both newer-image outcomes remain part of the result.
+OLD_CONTROL_IMAGE = "9f1a8c1fbca490070086a4c815400a9e6da6815aabe14cc855f295177feb51b4d24eb88beeafcd8979231f7b0571b03cea264aa4a1c4eb8e18fcbcf8fb953c96"
+OLD_CONTROL_IMAGE_NAME = "debian-13-generic-amd64-20261217-2695.qcow2"
+CURRENT_QEMU_ENV = {
+    "kernel": "6.12.123+deb13-amd64",
+    "packages_sha256": "d5e2ac9b6139ce1a00c3a68770a44a0fd840e659b24f1f843a86bb1e5cac27d6",
+    "cpu_flags_sha256": "60d2e2f784a85e9ff32708c67575aeee4a1cc1cd461a9fe7d63d16d4406c223a",
+}
+
+
+def old_image_control_host(text):
+    lines = text.splitlines()
+    try:
+        image_os = single([x for x in lines if x.startswith("ImageOS=")], "runner image OS")
+        image_version = single([x for x in lines if x.startswith("ImageVersion=")], "runner image version")
+    except ValueError:
+        return False
+    return (qemu_control_host(text) and image_os == "ImageOS=ubuntu26"
+            and image_version == "ImageVersion=20261220.41.1")
+
+
+def old_image_manifest(manifest):
+    return manifest == f"{OLD_CONTROL_IMAGE}  {OLD_CONTROL_IMAGE_NAME}\n"
+
+
+def old_image_control(case, runner, image_manifest):
+    env = case["environment"]
+    valid_env = valid_environment(env)
+    old_kernel = valid_env and env["kernel"] == "6.12.122+deb13-amd64"
+    host_verified = old_image_control_host(runner)
+    image_verified = old_image_manifest(image_manifest)
+    comparable = (host_verified and image_verified and old_kernel
+                  and case["requested"] == "1280x800" and case["mode_confirmed"]
+                  and case["observed"] == "1280x800" and valid_launcher(case["launcher"])
+                  and case["qemu_status"] == 0 and case["outcome"] in ("PASS", "FAIL"))
+    return {
+        "comparison": "COMPLETE" if comparable else "INCOMPLETE",
+        "comparison_semantics": "archived_image_case_only; previous_new_image_incomplete; no_single_cause_claim",
+        "prior_geometry": {"artifact": 18396737604,
+                           "artifact_sha256": "3b22e5b327f432776b9a78390691399df06dfebf84e9c7d81fa82a8af9b7c67c",
+                           "outcome": "FAIL", "environment": PREVIOUS_QEMU_ENV},
+        "prior_new_image": {"artifact": 18398390427,
+                            "artifact_sha256": "001f6096773d20d12217b35360bfb6c1ebaafb1854225de37116a882b9ed6841",
+                            "outcome": "INCOMPLETE", "probe_status": 124,
+                            "environment": CURRENT_QEMU_ENV},
+        "historical_old_image": {"artifact": 18329961102,
+                                 "artifact_sha256": "c115907c9bb2335a004df62a12d737ff00fb28aa461d1d8387f9a71acb70a101",
+                                 "outcome": "PASS", "kernel": "6.12.122+deb13-amd64",
+                                 "packages_sha256": None},
+        "current_runner_image_qemu_verified": host_verified,
+        "archived_image_manifest_verified": image_verified,
+        "historical_kernel_verified": old_kernel,
+        "same_historical_package_inventory": None,
+        "same_current_package_inventory": (env["packages_sha256"] == CURRENT_QEMU_ENV["packages_sha256"])
+                                          if valid_env else None,
+        "cpu_flags_changed_from_current": (env["cpu_flags_sha256"] != CURRENT_QEMU_ENV["cpu_flags_sha256"])
+                                          if valid_env else None,
+        "ordinary_vm_qualification_pass": comparable and case["outcome"] == "PASS",
+        "shell_qualified": False, "case": case,
+    }
+
+
 def emit(prefix, value):
     print(prefix + json.dumps(value, sort_keys=True), flush=True)
 
@@ -308,7 +373,16 @@ def main():
                                    Path(args[2]).read_text(), Path(args[3]).read_text())
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0 if report["ordinary_vm_qualification_pass"] else 1
-    raise ValueError("usage: environment | guest MODE STATUS WAYLAND_INFO LAUNCHER_LOG | host MODE STATUS SERIAL | summary CASE1 CASE2 | qemu-host RUNNER | qemu-image MANIFEST | qemu-continuation CASE RUNNER MANIFEST")
+    if len(args) == 2 and args[0] == "old-image-host":
+        return 0 if old_image_control_host(Path(args[1]).read_text()) else 1
+    if len(args) == 2 and args[0] == "old-image-manifest":
+        return 0 if old_image_manifest(Path(args[1]).read_text()) else 1
+    if len(args) == 4 and args[0] == "old-image-control":
+        report = old_image_control(json.loads(Path(args[1]).read_text()),
+                                   Path(args[2]).read_text(), Path(args[3]).read_text())
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["ordinary_vm_qualification_pass"] else 1
+    raise ValueError("usage: environment | guest MODE STATUS WAYLAND_INFO LAUNCHER_LOG | host MODE STATUS SERIAL | summary CASE1 CASE2 | qemu-host RUNNER | qemu-image MANIFEST | qemu-continuation CASE RUNNER MANIFEST | old-image-host RUNNER | old-image-manifest MANIFEST | old-image-control CASE RUNNER MANIFEST")
 
 
 if __name__ == "__main__":
