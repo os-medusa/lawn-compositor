@@ -2429,7 +2429,7 @@ dependencies = [
 [[package]]
 name = "lawn-launcher-selection"
 version = "0.1.0"
-source = "git+https://github.com/os-medusa/lawn-launcher?rev=f995796cc854313271f74624aa1cb93cc513f188#f995796cc854313271f74624aa1cb93cc513f188"
+source = "git+https://github.com/os-medusa/lawn-launcher?branch=main#543924e46a8a50b5faa59fe6758534d07fefe81b"
 dependencies = [
  "async-io",
  "futures-lite",

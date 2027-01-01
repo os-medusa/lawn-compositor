@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Developer build of the stock workspace. Locked release packaging uses Cargo directly.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+direct=false
+for arg in "$@"; do
+    case "$arg" in
+        --offline|--locked|--frozen|--help|-h) direct=true ;;
+        --manifest-path*|--config*|--lockfile-path*|-C*|-Z*|--sync-only)
+            echo "build-stock: $arg is not a stock-workspace build option" >&2
+            exit 2 ;;
+    esac
+done
+# Strict and offline invocations retain Cargo's own lockfile semantics.
+if [[ $direct == true ]]; then exec cargo build "$@"; fi
+cargo fetch --target host-tuple
+
+# Refresh only the approved first-party main-branch dependencies declared
+# here. Exact rev/tag pins and alternate dependency sources are never promoted.
+# Avoid disturbing the transitive lock graph when a main branch has not moved.
+moving_packages=$(python3 - <<'PYTHON_LOCK'
+import re
+import tomllib
+
+with open("Cargo.toml", "rb") as manifest:
+    dependencies = tomllib.load(manifest)["dependencies"]
+with open("Cargo.lock", "rb") as lockfile:
+    packages = tomllib.load(lockfile)["package"]
+for name, url in (
+    ("lawn-launcher-selection", "https://github.com/os-medusa/lawn-launcher"),
+    ("lawn-toolkit", "https://github.com/os-medusa/lawn-toolkit.git"),
+):
+    dependency = dependencies.get(name)
+    if (
+        isinstance(dependency, dict)
+        and dependency.get("git") == url
+        and dependency.get("branch") == "main"
+        and dependency.get("package", name) == name
+        and not {"rev", "tag", "path", "workspace"} & dependency.keys()
+    ):
+        source = f"git+{url}?branch=main#"
+        revisions = [
+            p["source"][len(source):]
+            for p in packages
+            if p["name"] == name and p.get("source", "").startswith(source)
+        ]
+        if len(revisions) != 1 or not re.fullmatch(r"[0-9a-f]{40}", revisions[0]):
+            raise SystemExit(f"build-stock: expected exactly one locked main revision for {name}")
+        print(url, source + name, revisions[0], sep=chr(9))
+PYTHON_LOCK
+)
+while IFS=$'\t' read -r url package locked; do
+    [[ -n $package ]] || continue
+    remote=$(git ls-remote --exit-code --refs "$url" refs/heads/main)
+    tip=${remote%%$'\t'*}
+    if [[ ! $tip =~ ^[0-9a-f]{40}$ || $remote != "$tip"$'\t'refs/heads/main ]]; then
+        echo "build-stock: unexpected main ref for $url" >&2
+        exit 1
+    fi
+    if [[ $tip != "$locked" ]]; then
+        cargo update -p "$package" --precise "$tip"
+    fi
+done <<< "$moving_packages"
+exec cargo build --locked "$@"

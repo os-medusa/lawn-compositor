@@ -128,7 +128,7 @@ Historical port documents may describe the deferred Vulkan implementation.
 Build and use the headless source startup on a normal Linux host:
 
 ```sh
-cargo build --locked --bin compositor
+./scripts/build-stock --bin compositor
 target/debug/compositor --no-drm --socket lawn-test --headless-outputs 1
 ```
 
@@ -180,10 +180,17 @@ are separate from this historical baseline.
 
 ## Check the current slice
 
-The crate depends on the public Lawn Toolkit repository's `main` branch with
-GUI features disabled. Cargo.lock selects a reproducible exact commit; use
-`cargo update -p lawn-toolkit` to intentionally refresh it to the latest main
-commit, then validate and commit the lock update.
+The crate depends on the public Lawn Toolkit and Lawn Launcher Selection
+repositories' `main` branches, with Toolkit GUI features disabled by default.
+`Cargo.lock` records exact source commits. For ordinary online development,
+`./scripts/build-stock` refreshes only these two declared main-branch dependencies
+only if their remote main revisions moved, then builds with the resulting lockfile.
+Review and commit any lock changes.
+The helper requires Bash, Python 3.11+ (`tomllib`) and Cargo with
+`--target host-tuple` support; use the verified Rust 1.101.0 toolchain.
+For offline development or exact reproduction, pass `--offline` or `--locked`
+to the helper, or call Cargo directly. Release packaging and CI keep their
+existing strictly locked builds.
 The Linux native dependencies include DRM/GBM, EGL/GLES, Wayland, xkbcommon,
 udev, libseat, libinput and fontconfig. Install the corresponding development packages
 for your distribution (for Debian, libdrm-dev, libgbm-dev, libegl-dev,
