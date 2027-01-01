@@ -1177,3 +1177,400 @@ fn named_layer_reservations_settle_after_same_name_output_replacement() {
     go.send(()).unwrap();
     client.join().unwrap();
 }
+
+#[test]
+fn passive_top_layer_on_explicit_secondary_output_preserves_focus_and_resting_areas() {
+    use lawn_compositor::{
+        compositor::output::OutputView,
+        display::{
+            display_manager::DisplayManager, display_runtime::initialize_virtual,
+            display_types::DisplayId,
+        },
+        input::input_manager::InputManager,
+    };
+    use std::collections::BTreeMap;
+    use wayland_client::EventQueue;
+
+    const CONTENT: Size = Size::new(160, 48);
+    const RESERVATION: i32 = 24;
+
+    fn configure_passive(
+        role: &layer::ZwlrLayerSurfaceV1,
+        surface: &wl_surface::WlSurface,
+        q: &mut EventQueue<State>,
+        state: &mut State,
+    ) {
+        state.configs.clear();
+        role.set_size(CONTENT.width as u32, CONTENT.height as u32);
+        role.set_anchor(layer::Anchor::Top);
+        role.set_exclusive_zone(0);
+        role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+        surface.commit();
+        q.roundtrip(state).unwrap();
+        let config = state.configs.pop().expect("real layer configure");
+        assert_eq!(config.0, role.id().protocol_id());
+        assert_eq!(
+            (config.2, config.3),
+            (CONTENT.width as u32, CONTENT.height as u32)
+        );
+        role.ack_configure(config.1);
+    }
+
+    let f = Fixture::new();
+    let display = Rc::new(DisplayManager::default());
+    let input = InputManager::new(
+        f.manager.seat().unwrap(),
+        f.dispatcher.clone(),
+        f._main.event_loop().clone(),
+    );
+    let a = Rect::new(0, 0, 1000, 800);
+    let b = Rect::new(1000, 0, 600, 800);
+    let mut models = [("Passive-A", a), ("Passive-B", b)].map(|(name, bounds)| Output {
+        name: name.into(),
+        model: name.into(),
+        position: bounds.top_left(),
+        physical_size_mm: Size::new(265, 212),
+        pixel_size: bounds.size(),
+        logical_extent: bounds.size(),
+        refresh_milli_hz: 60_000,
+        preferred: true,
+        ..Default::default()
+    });
+    f._scene.set_size(a.united(b).size());
+    f.dispatcher
+        .mutate(|t| {
+            f.manager.set_display_manager(t, Some(&display));
+            f.manager.set_output_bounds(t, a.united(b));
+            assert!(initialize_virtual(
+                &display,
+                &mut models,
+                "passive-layer-test",
+                &[],
+                t,
+                &input,
+            ));
+        })
+        .unwrap();
+    assert!(f.outputs.remove(&f.server.handle(), f.output).unwrap());
+    let output_a = f
+        .outputs
+        .create(&f.server.handle(), models[0].clone(), f._main.event_loop());
+    let output_b = f
+        .outputs
+        .create(&f.server.handle(), models[1].clone(), f._main.event_loop());
+    assert_ne!(output_a, output_b);
+    let applied = display.applied().unwrap();
+    assert_eq!(applied.logical_displays.len(), 2);
+    assert!(applied.logical_displays[0].primary);
+    assert!(!applied.logical_displays[1].primary);
+    assert_eq!(applied.logical_displays[0].wayland_name, "Passive-A");
+    assert_eq!(applied.logical_displays[1].wayland_name, "Passive-B");
+
+    // Existing ordinary WM focus serves as a positive control. This fixture
+    // observes activation/grab ownership; it does not inject input or assert
+    // physical presentation.
+    let app_bounds = Rect::new(100, 120, 220, 180);
+    let app = f
+        .dispatcher
+        .mutate(|t| {
+            let w = f
+                .manager
+                .create_window(
+                    t,
+                    None,
+                    WindowInit {
+                        requested_size: app_bounds.size(),
+                        output: a,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            w.set_bounds(t, app_bounds);
+            w.activate(t);
+            w
+        })
+        .unwrap();
+    let check_app = || {
+        assert_eq!(app.role(), WindowRole::Normal);
+        assert!(!app.is_retired());
+        assert_eq!(app.bounds(), app_bounds);
+        assert_eq!(
+            f.manager.activation().active_window().unwrap().id(),
+            app.id()
+        );
+        assert!(f.manager.keyboard_grab().is_none());
+        assert_eq!(f.manager.output_for_new_window(), a);
+    };
+    let check_areas = |b_area| {
+        assert_eq!(f.manager.resting_work_area_for_output(a), a);
+        assert_eq!(f.manager.resting_work_area_for_output(b), b_area);
+        let areas: BTreeMap<_, _> = f
+            .manager
+            .output_areas()
+            .into_iter()
+            .map(|area| (area.name, area.work_area))
+            .collect();
+        assert_eq!(
+            areas,
+            BTreeMap::from([
+                ("Passive-A".to_owned(), a),
+                ("Passive-B".to_owned(), b_area)
+            ])
+        );
+        assert_eq!(
+            display.applied().unwrap(),
+            applied,
+            "ordinary layer cannot change physical display configuration"
+        );
+        check_app();
+    };
+    let layers = || {
+        f.manager
+            .windows()
+            .into_iter()
+            .filter(|w| w.role() == WindowRole::Layer)
+            .collect::<Vec<_>>()
+    };
+    let check_mapping = || {
+        let windows = layers();
+        assert_eq!(windows.len(), 1);
+        let w = &windows[0];
+        assert!(w.is_visible() && !w.is_retired());
+        assert_eq!(w.layer_band(), LayerBand::Top);
+        assert_eq!(w.focus_policy(), FocusPolicy::NoFocus);
+        assert_eq!(
+            w.bounds(),
+            Rect::new(1220, 0, CONTENT.width, CONTENT.height)
+        );
+        assert_eq!(f.manager.output_bounds_for_window(Some(w)), b);
+        let root = w.root_surface().expect("mapped real layer root");
+        assert_eq!(
+            f.manager.shell_metadata(root).unwrap().output_name,
+            "Passive-B"
+        );
+        f.dispatcher.read(|t| {
+            let surface = t.surface(root).unwrap();
+            assert_eq!(surface.content_size(), CONTENT);
+            let applied = surface.buffer().expect("committed SHM attachment");
+            assert!(applied.capture_shm().is_some());
+            assert_eq!(applied.size(), CONTENT);
+        });
+        w.clone()
+    };
+    check_areas(b);
+
+    let (tx, rx) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let peer = f.peer();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let qh = q.handle();
+        let mut state = State::default();
+        let co: wl_compositor::WlCompositor = globals.bind(&qh, 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let ls: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+        let mut outputs = BTreeMap::new();
+        for global in globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .filter(|g| g.interface == "wl_output")
+        {
+            let output: wl_output::WlOutput = globals.registry().bind(global.name, 4, &qh, ());
+            q.roundtrip(&mut state).unwrap();
+            let name = state.output_names[&output.id().protocol_id()].clone();
+            assert!(outputs.insert(name, (global.name, output)).is_none());
+        }
+        assert_eq!(outputs.len(), 2);
+        let (global_a, _) = &outputs["Passive-A"];
+        let (global_b, selected_b) = &outputs["Passive-B"];
+        let checkpoint = |step| {
+            tx.send(step).unwrap();
+            wait.recv().unwrap();
+        };
+        let surface = co.create_surface(&qh, ());
+        let role = ls.get_layer_surface(
+            &surface,
+            Some(selected_b),
+            shell::Layer::Top,
+            "passive-visual".into(),
+            &qh,
+            (),
+        );
+        configure_passive(&role, &surface, &mut q, &mut state);
+        checkpoint(1);
+        let pixels = buffer(&shm, &qh, CONTENT.width, CONTENT.height);
+        surface.attach(Some(&pixels), 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        checkpoint(2);
+
+        // Sensitivity check: only changing the ordinary reservation of the
+        // same live layer now moves the secondary resting work area.
+        role.set_exclusive_zone(RESERVATION);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        checkpoint(3);
+        role.set_exclusive_zone(0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        checkpoint(4);
+
+        surface.attach(None, 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        assert!(state.closed.is_empty());
+        checkpoint(5);
+        configure_passive(&role, &surface, &mut q, &mut state);
+        let next_pixels = buffer(&shm, &qh, CONTENT.width, CONTENT.height);
+        surface.attach(Some(&next_pixels), 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        checkpoint(6);
+        role.destroy();
+        surface.destroy();
+        pixels.destroy();
+        next_pixels.destroy();
+        q.roundtrip(&mut state).unwrap();
+        checkpoint(7);
+
+        // A new ordinary passive role on the same actual secondary output
+        // is withdrawn by removal of that output, not by an app-side unmap.
+        let replacement = co.create_surface(&qh, ());
+        let replacement_role = ls.get_layer_surface(
+            &replacement,
+            Some(selected_b),
+            shell::Layer::Top,
+            "passive-visual-replacement".into(),
+            &qh,
+            (),
+        );
+        configure_passive(&replacement_role, &replacement, &mut q, &mut state);
+        let replacement_pixels = buffer(&shm, &qh, CONTENT.width, CONTENT.height);
+        replacement.attach(Some(&replacement_pixels), 0, 0);
+        replacement.commit();
+        q.roundtrip(&mut state).unwrap();
+        assert!(state.closed.is_empty());
+        checkpoint(8);
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.closed, [replacement_role.id().protocol_id()]);
+        let globals_now = globals.contents().clone_list();
+        assert!(
+            globals_now
+                .iter()
+                .any(|g| g.interface == "wl_output" && g.name == *global_a)
+        );
+        assert!(
+            !globals_now
+                .iter()
+                .any(|g| g.interface == "wl_output" && g.name == *global_b)
+        );
+        checkpoint(9);
+        replacement_role.destroy();
+        replacement.destroy();
+        replacement_pixels.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(10).unwrap();
+    });
+
+    assert_eq!(f.recv(&rx), 1);
+    assert!(layers().is_empty());
+    check_areas(b);
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 2);
+    let first = check_mapping();
+    check_areas(b);
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 3);
+    assert_eq!(check_mapping().id(), first.id());
+    check_areas(Rect::new(1000, RESERVATION, 600, 800 - RESERVATION));
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 4);
+    assert_eq!(check_mapping().id(), first.id());
+    check_areas(b);
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 5);
+    assert!(layers().is_empty());
+    assert!(first.is_retired());
+    check_areas(b);
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 6);
+    let remapped = check_mapping();
+    assert_ne!(remapped.id(), first.id());
+    check_areas(b);
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 7);
+    assert!(layers().is_empty());
+    assert!(remapped.is_retired());
+    assert!(
+        f.server
+            .with_state(|state| state.surface_resources.surfaces())
+            .unwrap()
+            .is_empty()
+    );
+    check_areas(b);
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 8);
+    let replacement = check_mapping();
+    assert_ne!(replacement.id(), remapped.id());
+    check_areas(b);
+
+    // Coherent synthetic topology publication follows the existing native
+    // fixture: retain exact A identity, remove B's display and wl_output
+    // together, and let the real layer observers settle at dispatcher idle.
+    let a_id = DisplayId::new(&models[0].display_id);
+    let mut hardware = display.hardware().unwrap();
+    hardware.topology_generation += 1;
+    hardware.displays.retain(|d| d.session_id == a_id);
+    let mut remaining = applied.clone();
+    remaining.topology_generation = hardware.topology_generation;
+    remaining.revision = 1;
+    remaining.physical_displays = hardware.displays.clone();
+    remaining.logical_displays.retain(|d| d.id == a_id);
+    remaining.placements.clear();
+    f.dispatcher
+        .mutate(|t| {
+            assert!(display.install_hardware(hardware, None));
+            assert!(display.install_applied(remaining.clone(), None));
+            assert!(f.outputs.remove(&f.server.handle(), output_b).unwrap());
+            t.set_output_views(vec![OutputView {
+                id: models[0].display_id.clone(),
+                bounds: a,
+                scale: models[0].scale,
+                wayland_name: models[0].name.clone(),
+            }]);
+            input.set_topology(t, &[a], a);
+        })
+        .unwrap();
+    let check_remaining = || {
+        assert!(layers().is_empty());
+        assert!(replacement.is_retired());
+        assert_eq!(
+            f.outputs.metrics(output_a).unwrap().display_id,
+            models[0].display_id
+        );
+        assert!(f.outputs.metrics(output_b).is_none());
+        assert_eq!(display.applied().unwrap(), remaining);
+        assert_eq!(f.manager.resting_work_area_for_output(a), a);
+        assert_eq!(f.manager.resting_work_area_for_output(b), Rect::default());
+        let areas = f.manager.output_areas();
+        assert_eq!(areas.len(), 1);
+        assert_eq!((&areas[0].name[..], areas[0].work_area), ("Passive-A", a));
+        check_app();
+    };
+    check_remaining();
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 9);
+    check_remaining();
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 10);
+    client.join().unwrap();
+    check_remaining();
+    assert!(
+        f.server
+            .with_state(|state| state.surface_resources.surfaces())
+            .unwrap()
+            .is_empty()
+    );
+}
