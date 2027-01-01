@@ -1,0 +1,64 @@
+name: Existing hosted KVM availability preflight
+on:
+  push:
+    branches: [validation/lawn-native-kvm-preflight]
+permissions:
+  contents: read
+concurrency:
+  group: lawn-native-kvm-preflight
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Exact source and synthetic preflight tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show -s --format='KVM preflight source %H %T'
+          python3 -BI ci/native-kvm-preflight-tests.py
+      - name: Existing unprivileged runner device access (no provisioning)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p native-kvm-evidence
+          {
+            grep -E '^(ID|VERSION_ID)=' /etc/os-release
+            printf 'ImageOS=%s\nImageVersion=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            uname -m
+            uname -r
+          } | tee native-kvm-evidence/runner.txt
+          test "$(uname -m)" = x86_64
+          python3 -I ci/native-kvm-preflight.py device | tee native-kvm-evidence/device.json
+      - name: Existing CI QEMU tooling, only after successful device open
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v qemu-system-x86_64 >/dev/null; then
+            # Same normal hosted CI dependency as the ordinary VM lane.
+            # Never change the existing device's permissions or runner groups.
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45 install --no-install-recommends -y qemu-system-x86
+          fi
+          {
+            qemu-system-x86_64 --version
+            dpkg-query -W -f='qemu-system-x86=${Version}\n' qemu-system-x86
+          } | tee -a native-kvm-evidence/runner.txt
+      - name: Initialize paused KVM machine and verify query-kvm (no boot)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I ci/native-kvm-preflight.py qemu | tee native-kvm-evidence/qemu.json
+      - name: Retain availability result only, not guest media
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-kvm-preflight-${{ github.sha }}
+          path: native-kvm-evidence/
+          retention-days: 7
+          if-no-files-found: warn
