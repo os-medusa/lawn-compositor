@@ -17,6 +17,7 @@ use crate::{
         hdr_state::{HdrOutputState, HdrRequestResult},
         native_display_delegate::PowerState,
     },
+    session::session_controller::SessionController,
     wayland::protocols::layer_shell::{
         LayerGeometryObservation, LayerGeometrySample, SettledRestingGeometry,
     },
@@ -129,6 +130,47 @@ pub(crate) struct GeometrySnapshot {
     pub ready: Option<SettledRestingGeometry>,
 }
 
+/// Ordinary UI observation only. The opaque private session stamp is read
+/// solely to detect real lifecycle changes; no secure/route epoch is exported.
+struct OrdinaryUiSource {
+    session: Weak<SessionController>,
+    instance: String,
+    seat: String,
+    lifecycle_stamp: u64,
+}
+
+#[derive(Default)]
+struct OrdinaryUiPublication {
+    source: Option<OrdinaryUiSource>,
+    revision: u64,
+    hint_queued: bool,
+    exhausted: bool,
+}
+
+impl OrdinaryUiPublication {
+    fn advance(&mut self) {
+        if let Some(next) = self.revision.checked_add(1) {
+            self.revision = next;
+        } else {
+            // Observation exhaustion must not change the session or its
+            // lock/presentation policy. Withhold this read-only observation.
+            self.exhausted = true;
+            self.source = None;
+        }
+    }
+}
+
+/// Wire values are advisory, not admission, input, visibility or presentation
+/// receipts. Unknown also covers an unavailable native observation.
+#[repr(u32)]
+enum OrdinaryUiStatus {
+    Unknown = 0,
+    CoveredOrInactive = 1,
+    OrdinaryCurrentAdvisory = 2,
+}
+
+type OrdinaryUiLifecycle = (String, String, u64, u32);
+
 pub struct DisplayConfigService {
     manager: Rc<DisplayManager>,
     controller: Rc<DisplayConfigurationController>,
@@ -145,6 +187,7 @@ pub struct DisplayConfigService {
     geometry: RefCell<GeometryPublication>,
     geometry_loop: Weak<EventLoop>,
     geometry_published: Signal<u64>,
+    ordinary_ui: RefCell<OrdinaryUiPublication>,
     #[cfg(test)]
     geometry_prepare_calls: std::cell::Cell<usize>,
 }
@@ -244,6 +287,7 @@ impl DisplayConfigService {
                 geometry: RefCell::default(),
                 geometry_loop: Rc::downgrade(ev),
                 geometry_published,
+                ordinary_ui: RefCell::default(),
                 #[cfg(test)]
                 geometry_prepare_calls: std::cell::Cell::new(0),
             }
@@ -376,6 +420,136 @@ impl DisplayConfigService {
 
     pub(crate) fn on_geometry_published(&self, callback: impl Fn(u64) + 'static) -> Subscription {
         self.geometry_published.connect(callback)
+    }
+
+    /// Attach only from the existing native display owner after it has
+    /// verified the SessionController belongs to its backend. No login or
+    /// headless owner attaches this observation. Never rebind an old service.
+    pub(crate) fn attach_ordinary_ui_observation(&self, session: &Rc<SessionController>) {
+        if self.object.borrow().is_some() {
+            return;
+        }
+        let Some(hardware) = self.manager.hardware() else {
+            return;
+        };
+        if hardware.compositor_instance_id.is_empty() || hardware.seat_id.is_empty() {
+            return;
+        }
+        let mut observation = self.ordinary_ui.borrow_mut();
+        if observation.revision != 0 || observation.exhausted {
+            return;
+        }
+        observation.source = Some(OrdinaryUiSource {
+            session: Rc::downgrade(session),
+            instance: hardware.compositor_instance_id,
+            seat: hardware.seat_id,
+            lifecycle_stamp: session.last_lifecycle_transition(),
+        });
+        observation.advance();
+    }
+
+    /// Existing session observer calls this after a real state/sleep/seat
+    /// edge. The source stamp is never exposed or used to grant anything.
+    pub(crate) fn ordinary_ui_lifecycle_changed(self: &Rc<Self>) {
+        {
+            let mut observation = self.ordinary_ui.borrow_mut();
+            let Some(source) = observation.source.as_mut() else {
+                return;
+            };
+            let Some(session) = source.session.upgrade() else {
+                return;
+            };
+            let stamp = session.last_lifecycle_transition();
+            if stamp == source.lifecycle_stamp {
+                return;
+            }
+            source.lifecycle_stamp = stamp;
+            observation.advance();
+        }
+        self.queue_ordinary_ui_hint();
+    }
+
+    /// Retire the weak observation when its native owner is dropped.
+    pub(crate) fn detach_ordinary_ui_observation(self: &Rc<Self>) {
+        {
+            let mut observation = self.ordinary_ui.borrow_mut();
+            if observation.source.take().is_none() {
+                return;
+            }
+            observation.advance();
+        }
+        self.queue_ordinary_ui_hint();
+    }
+
+    fn queue_ordinary_ui_hint(self: &Rc<Self>) {
+        let Some(ev) = self.geometry_loop.upgrade() else {
+            return;
+        };
+        {
+            let mut observation = self.ordinary_ui.borrow_mut();
+            if observation.hint_queued {
+                return;
+            }
+            observation.hint_queued = true;
+        }
+        // Coalesce through the existing owner event loop. Never emit on the
+        // lock/sleep/seat callback stack, and never include the state/reason.
+        let weak = Rc::downgrade(self);
+        ev.post(move |_| {
+            if let Some(service) = weak.upgrade() {
+                let revision = {
+                    let mut observation = service.ordinary_ui.borrow_mut();
+                    observation.hint_queued = false;
+                    observation.revision
+                };
+                service.emit("OrdinaryUiLifecycleInvalidated", &(revision,));
+            }
+        });
+    }
+
+    /// Passive owner-turn read: no state changes, wake, or security effects.
+    fn ordinary_ui_lifecycle(&self) -> Result<OrdinaryUiLifecycle> {
+        let observation = self.ordinary_ui.borrow();
+        if observation.exhausted {
+            return Err(ServiceError::unavailable());
+        }
+        let Some(source) = observation.source.as_ref() else {
+            return Ok((
+                String::new(),
+                String::new(),
+                observation.revision,
+                OrdinaryUiStatus::Unknown as u32,
+            ));
+        };
+        let session = source
+            .session
+            .upgrade()
+            .ok_or_else(ServiceError::unavailable)?;
+        if session.last_lifecycle_transition() != source.lifecycle_stamp
+            || self.manager.is_publishing()
+        {
+            return Err(ServiceError::unavailable());
+        }
+        let hardware = self
+            .manager
+            .hardware()
+            .ok_or_else(ServiceError::unavailable)?;
+        if hardware.compositor_instance_id != source.instance || hardware.seat_id != source.seat {
+            return Err(ServiceError::unavailable());
+        }
+        // Observe the existing native owner's condition only. Neither
+        // result can authorize an external client's role or prove visibility.
+        let status = if session.allows_supervised_shell() {
+            OrdinaryUiStatus::OrdinaryCurrentAdvisory
+        } else {
+            OrdinaryUiStatus::CoveredOrInactive
+        };
+        Ok((
+            source.instance.clone(),
+            source.seat.clone(),
+            observation.revision,
+            status as u32,
+        ))
     }
 
     pub fn register_service(&self, connection: Connection, service_name: &str) -> bool {
@@ -870,6 +1044,16 @@ impl WireService {
         })
         .await
     }
+    #[zbus(out_args("instanceId", "seatId", "lifecycleRevision", "status"))]
+    async fn get_ordinary_ui_lifecycle(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(String, String, u64, u32)> {
+        // Existing same-user authorization, without requiring an active
+        // session for this strictly read-only withholding observation.
+        self.authorized(header, false, |service, _| service.ordinary_ui_lifecycle())
+            .await
+    }
     #[zbus(out_args("operationToken"))]
     async fn test_configuration(
         &self,
@@ -1108,6 +1292,11 @@ impl WireService {
     async fn usable_geometry_invalidated(
         emitter: &SignalEmitter<'_>,
         geometryRevision: u64,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn ordinary_ui_lifecycle_invalidated(
+        emitter: &SignalEmitter<'_>,
+        lifecycleRevision: u64,
     ) -> zbus::Result<()>;
     #[zbus(signal)]
     async fn state_changed(

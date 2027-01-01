@@ -98,6 +98,19 @@ impl SessionObserver for ColorSessionObserver {
     fn on_session_state_changed(&self, state: SessionState) {
         if let Some(owner) = self.0.upgrade() {
             owner.secure_changed(state.is_blocked());
+            owner.service.ordinary_ui_lifecycle_changed();
+        }
+    }
+
+    fn on_session_sleeping_changed(&self, _: bool) {
+        if let Some(owner) = self.0.upgrade() {
+            owner.service.ordinary_ui_lifecycle_changed();
+        }
+    }
+
+    fn on_session_seat_active_changed(&self, _: bool) {
+        if let Some(owner) = self.0.upgrade() {
+            owner.service.ordinary_ui_lifecycle_changed();
         }
     }
 }
@@ -517,6 +530,9 @@ impl NativeDisplayController {
         this.observer_id
             .set(Some(this.session.add_observer(&observer)));
         this.observer.replace(Some(observer));
+        if !login {
+            this.service.attach_ordinary_ui_observation(&this.session);
+        }
         Ok(this)
     }
     /// Source initial recovery candidate uses the same preferences and
@@ -945,5 +961,6 @@ impl Drop for NativeDisplayController {
         if let Some(id) = self.observer_id.take() {
             self.session.remove_observer(id);
         }
+        self.service.detach_ordinary_ui_observation();
     }
 }
