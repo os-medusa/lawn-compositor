@@ -8,6 +8,15 @@ remain available in LICENSE.cutefish. Other licenses and independent notices
 remain in their respective LICENSE files and source files.
 The path and original line positions identify each transferred notice.
 
+Current source layout cross-reference (historical paths and notice line
+positions below remain unchanged):
+- src/core/session_supervision.rs: implementation and tests relocated to
+  crates/lawn-session/src/session_supervision.rs; old public path reexports it.
+- src/display/vrr_output_selection.rs: persistent-key validation relocated to
+  crates/lawn-session/src/vrr_output_keys.rs; hardware resolution remains here.
+- src/xwayland/runtime_directory.rs: the shared directory-name prefix is now
+  declared in crates/lawn-session/src/lib.rs; directory ownership remains here.
+
 --- Original notice ---
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license that can be

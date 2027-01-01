@@ -152,9 +152,9 @@ and libfontconfig1-dev and libicu-dev for the pinned Toolkit native locale). The
 in an isolated subprocess, not the user's graphical seat.
 
 ```sh
-cargo test --locked
-cargo fmt --check
-cargo check --locked
+cargo test --locked --workspace
+cargo fmt --all --check
+cargo check --locked --workspace
 ```
 
 GPU clock management is left to the driver (default dynamic frequency/voltage

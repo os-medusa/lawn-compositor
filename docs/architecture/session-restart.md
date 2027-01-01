@@ -67,12 +67,24 @@ separate layer; neither protocol support nor unsaved application data
 can be fabricated by the compositor. Native dock/panel crash cleanup
 also requires qualification with the actual installed shell clients.
 
+## Shared Cargo contract
+
+The workspace library package `lawn-session` contains the one launcher/worker
+lifecycle endpoint implementation, literal VRR key validation and the shared
+Xwayland runtime directory prefix. It depends only on the pinned Rustix
+transport; it cannot resolve physical displays or start a compositor. The
+compositor depends on this package, not the reverse. Existing compositor
+library module paths remain compatible. The actual `lawn-session` launcher
+binary still belongs to the root compositor package at this stage; installed
+paths, supervision, authority and the native session entry are unchanged.
+
 ## Test gates
 
 Run the ordinary locked source build/check and the focused unit tests:
 
 ```sh
-cargo check --locked --bins --tests
+cargo check --locked --workspace --bins --tests
+cargo test --locked -p lawn-session --lib
 cargo test --locked --bin lawn-session
 cargo test --locked --lib recovered_lock_creates_fresh_auth_cycle_without_visible_proof
 cargo test --locked --test wayland_server supervised_listener_survives_worker_shutdown_and_accepts_next_generation -- --ignored

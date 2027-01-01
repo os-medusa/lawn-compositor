@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-pub const PREFIX: &str = "cutefish-xwayland-";
+pub use lawn_session::XWAYLAND_RUNTIME_DIRECTORY_PREFIX as PREFIX;
 
 fn remove_leftovers(parent: &Path) {
     let Ok(entries) = fs::read_dir(parent) else {

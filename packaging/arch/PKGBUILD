@@ -42,15 +42,15 @@ prepare() {
 build() {
   cd "$srcdir/lawn-compositor"
   source packaging/build-env.sh
-  cargo build --locked --release --bins
+  cargo build --locked --workspace --release --bins
 }
 check() {
   cd "$srcdir/lawn-compositor"
   source packaging/build-env.sh
   export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless RUST_TEST_THREADS=2
-  cargo fmt --check
-  cargo check --locked --all-targets
-  cargo test --locked --all-targets --no-fail-fast
+  cargo fmt --all --check
+  cargo check --locked --workspace --all-targets
+  cargo test --locked --workspace --all-targets --no-fail-fast
 }
 package() {
   cd "$srcdir/lawn-compositor"

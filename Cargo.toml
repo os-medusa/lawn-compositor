@@ -1,3 +1,10 @@
+[workspace]
+members = ["crates/lawn-session"]
+# Plain Cargo invocations from the repository root include the shared
+# contract tests as well as the compositor package.
+default-members = [".", "crates/lawn-session"]
+resolver = "3"
+
 [package]
 name = "compositor"
 default-run = "compositor"
@@ -32,6 +39,7 @@ gpui-content = ["dep:gpui", "lawn-toolkit/gpui-fast"]
 gpui-content-test = ["gpui-content", "gpui/test-support"]
 
 [dependencies]
+lawn-session = { path = "crates/lawn-session", version = "=0.1.0" }
 lawn-launcher-selection = { git = "https://github.com/os-medusa/lawn-launcher", rev = "f995796cc854313271f74624aa1cb93cc513f188", features = ["bus"] }
 gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false, optional = true }
 lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", branch = "main", default-features = false, features = ["dbus", "native-locale"] }

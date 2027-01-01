@@ -1,25 +1,29 @@
 //! Exact startup VRR selection by source persistent physical identity.
 //! DisplayId identifies a current session, not the next compositor launch.
 use super::display_types::{DisplayConnectionType, DisplayId, HardwareSnapshot};
+use lawn_session::vrr_output_keys::VrrOutputKeys;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct VrrOutputSelection {
-    keys: BTreeSet<String>,
+    keys: VrrOutputKeys,
+}
+impl std::fmt::Debug for VrrOutputSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Preserve the previous representation at the compositor API boundary.
+        f.debug_struct("VrrOutputSelection")
+            .field("keys", self.keys())
+            .finish()
+    }
 }
 impl VrrOutputSelection {
     pub fn from_keys(keys: &[String]) -> Result<Self, &'static str> {
-        if keys.iter().any(|key| !valid_persistent_physical_key(key)) {
-            return Err(
-                "Invalid --vrr-output; expected an exact persistent physical edid: or port: display key",
-            );
-        }
         Ok(Self {
-            keys: keys.iter().cloned().collect(),
+            keys: VrrOutputKeys::from_keys(keys)?,
         })
     }
     pub fn keys(&self) -> &BTreeSet<String> {
-        &self.keys
+        self.keys.keys()
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
@@ -42,7 +46,7 @@ impl VrrOutputSelection {
         matches!(
             display.connection_type,
             DisplayConnectionType::Internal | DisplayConnectionType::External
-        ) && self.keys.contains(&display.persistent_key)
+        ) && self.keys().contains(&display.persistent_key)
             && hardware
                 .displays
                 .iter()
@@ -50,31 +54,4 @@ impl VrrOutputSelection {
                 .count()
                 == 1
     }
-}
-
-fn valid_persistent_physical_key(key: &str) -> bool {
-    if key.trim() != key || key.chars().any(char::is_control) || key.contains(['*', '?']) {
-        return false;
-    }
-    // Source port_key has device_key/port_path. This is a literal saved
-    // identity, not the connector's short name or a path lookup.
-    let port = |value: &str| {
-        value
-            .rsplit_once('/')
-            .is_some_and(|(device, path)| !device.is_empty() && !path.is_empty())
-    };
-    if let Some(value) = key.strip_prefix("port:") {
-        return port(value);
-    }
-    let Some(value) = key.strip_prefix("edid:") else {
-        return false;
-    };
-    let (digest, qualifier) = value
-        .split_once('@')
-        .map_or((value, None), |(digest, path)| (digest, Some(path)));
-    // Source Edid::key is SHA256; duplicate monitors append the exact
-    // current port key. Do not strip that qualifier or normalize case.
-    digest.len() == 64
-        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && qualifier.is_none_or(port)
 }

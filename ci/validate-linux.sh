@@ -31,11 +31,11 @@ report package-metadata-fixtures python3 packaging/package_metadata.py --self-te
 report package-archive-fixtures python3 ci/verify-vm-archive.py --self-test
 report vm-trace-parser python3 ci/vm-client-trace.py --self-test
 report vm-output-stats-parser python3 ci/vm-output-stats.py --self-test
-report format cargo fmt --check
-report check cargo_run check --locked --all-targets
-report tests cargo_run test --locked --all-targets --no-fail-fast
+report format cargo fmt --all --check
+report check cargo_run check --locked --workspace --all-targets
+report tests cargo_run test --locked --workspace --all-targets --no-fail-fast
 # Build the actual packaged binaries with isolated resource/auth/catalog paths.
-report release bash -c 'source packaging/build-env.sh; bash ci/with-toolkit-source.sh build --locked --release --bins' 
+report release bash -c 'source packaging/build-env.sh; bash ci/with-toolkit-source.sh build --locked --workspace --release --bins'
 build_bins="${CARGO_TARGET_DIR:-target}/release"
 stage_dir=$(mktemp -d)
 trap 'rm -rf -- "$stage_dir"' EXIT

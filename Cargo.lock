@@ -753,6 +753,7 @@ dependencies = [
  "khronos-egl",
  "kurbo",
  "lawn-launcher-selection",
+ "lawn-session",
  "lawn-toolkit",
  "libc",
  "libloading",
@@ -2444,6 +2445,13 @@ version = "0.1.0"
 source = "git+https://github.com/os-medusa/lawn-toolkit.git?branch=main#85f7dcd1fc710a57471da3f6140fc446ff237be4"
 dependencies = [
  "pkg-config",
+]
+
+[[package]]
+name = "lawn-session"
+version = "0.1.0"
+dependencies = [
+ "rustix 1.1.7",
 ]
 
 [[package]]

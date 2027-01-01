@@ -42,7 +42,7 @@ to check the actual fixed binary paths and all staged asset hashes.
 
 ```sh
 source packaging/build-env.sh
-cargo build --locked --release --bins
+cargo build --locked --workspace --release --bins
 # DESTDIR must be an empty, disposable directory; this does NOT install /usr.
 bash packaging/stage-package.sh "$PWD/pkg-stage" target/release arch
 bash packaging/verify-stage.sh "$PWD/pkg-stage"
