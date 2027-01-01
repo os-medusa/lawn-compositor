@@ -1,4 +1,4 @@
-# Native Lawn shell consumer contract (v1)
+# Native Lawn shell consumer contract
 
 The compositor owns window identity, applied geometry, focus, work areas,
 status-item surfaces, session security and rendering. Lawn Dock and Lawn Panel
@@ -34,6 +34,16 @@ after the seat and session are active.
   [lawn-toplevel-task-v1.xml](../protocols/lawn-toplevel-task-v1.xml).
   Bind when present; create a task from an existing same-connection handle,
   track state/done and result/closed. Do not infer identity from the app ID.
+  The existing v1/v2 messages remain compatible; the protocol names do not
+  change when negotiating a newer supported interface version.
+- Optional interface version 3 adds `snapshot_roster`: a one-shot read of an
+  existing active foreign inventory and its exact current task extensions.
+  A `complete` response has begin, all rows and done for the request cookie;
+  an empty complete list is valid. `incomplete` or `retired` returns only
+  done with revision zero, never a partial complete roster. Use existing
+  list/handle/task notifications to invalidate and refresh the observation.
+  There is no roster stream, new identity or action authority; see the exact
+  [protocol XML](../protocols/lawn-toplevel-task-v1.xml).
 - Activate, minimize, restore and close use a recent one-use actual input
   serial delivered to the Dock's own mapped layer surface. WM focus,
   modality and workspace rules remain authoritative. Close requests graceful
@@ -41,6 +51,18 @@ after the seat and session are active.
 - When availability goes to zero, discard the old task/list handles; create a
   new list and tasks after availability returns. No client-side polling is
   necessary.
+
+## Advisory usable geometry
+
+The existing DisplayConfig1 service also exposes the additive read-only
+[usable output geometry observation](usable-output-geometry.md): settled
+ordinary resting work areas, output incarnations and independent
+invalidation. It does not change the existing applied configuration, grant
+visibility or input, or prove presentation. Follow the documented same-session
+Wayland roundtrip/refetch and complete-output mapping procedure; an unknown
+observation is not an empty available output set. Current Shell consumer
+integration of this geometry (#15) and the optional Dock v3 roster (#22)
+remains to be qualified against the actual selected component versions.
 
 ## Panel global menu
 
@@ -136,16 +158,27 @@ wallpaper appearance tests remain mandatory.
 
 ## Independent acceptance
 
-These XMLs and compositor owners are the compositor-side interface. The
-separate production Lawn Panel and Dock clients now bind these contracts. Their
-source repositories retain isolated native subprocess qualification, including
-real inherited Wayland layer roles, pointer actions, and supervised retirement.
-The Panel fixture also verifies metadata-only status negotiation before slot
-placement and normal child exit on idle lease EOF. Socketpair, controlled WM
-and software-Mesa tests cover the owners and protocol behavior. Physical
-DRM/VRR/HDR, PAM/greetd, and live hardware presentation remain release
-qualification, not assertions based on fixtures. No broad trusted shell
-control socket or default capture grant was added.
+These XMLs and compositor owners are the compositor-side interface. Separate
+Lawn Panel and Dock clients have their existing consumer integrations and
+isolated native subprocess qualification, including real inherited Wayland
+layer roles, pointer actions and supervised retirement. The Panel fixture
+also verifies metadata-only status negotiation before slot placement and
+normal child exit on idle lease EOF. Socketpair, controlled WM and
+software-Mesa tests cover the owners and protocol behavior. The planned
+unified external Lawn Shell and the newer #15/#22 consumer flows are not
+established by those older tests.
+
+The private D-Bus AppMenu registrar continuity test (#24) passed 1/1 in the
+[hosted validation job](https://github.com/os-medusa/lawn-compositor/actions/runs/53089589998/job/164397789432):
+an ordinary fixture Panel consumer disconnect/rebind leaves the registrar
+alive, an app update needs no re-registration, and app-owner departure is
+observed.
+This is an isolated registrar test, not acceptance of the actual Lawn Shell
+or StatusNotifier (SNI) integration. Follow the separate
+[assembled desktop acceptance](native-shell-qualification.md) for those.
+Physical DRM/VRR/HDR, PAM/greetd, and live hardware presentation remain
+release qualification, not assertions based on fixtures. No broad trusted
+shell control socket or default capture grant was added.
 
 Native desk switching now uses the existing tree-aware compositor snapshot
 owner only for complete, lit, configured output routes with current seat

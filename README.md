@@ -22,6 +22,43 @@ recognized DMA-BUF plane ownership and DRM FourCC types. Smithay's
 wayland-rs transport (pinned 0.31.11; [MIT license](LICENSE.wayland-rs))
 provides the native server and client lifetime. Native EGL/GLES rendering and grouped DRM state have software and controlled-KMS coverage; these checks do not qualify a physical desktop. Reuse Smithay components where they preserve the original behavior.
 
+## System and process ownership
+
+The following diagram describes the **current native desktop session**. The
+[`lawn-session`](crates/lawn-session/Cargo.toml) launcher is a separate
+Cargo workspace package and executable, shipped in the same installed
+`compositor` system package. It supervises the compositor session, not a
+second window manager or renderer. [`SessionRuntime`](src/core/session_runtime.rs)
+is the owner inside the compositor process, not the launcher executable.
+
+```mermaid
+flowchart TD
+    login["Lawn Wayland session entry"] --> launcher["lawn-session: session supervisor"]
+    launcher --> runtime
+    subgraph compositor["compositor process"]
+        runtime["SessionRuntime"] --> wm["Wayland, WM, input and output owners"]
+        wm --> scene["Retained scene and output frame planning"]
+        wallpaper["WallpaperRuntime: selected source and shared picture cache"] --> scene
+        runtime --> wallpaper
+        runtime --> services["SessionServicesRuntime: external shell supervision"]
+    end
+    services --> dock["Optional lawn-dock process"]
+    services --> panel["Optional lawn-panel process"]
+    dock -->|Wayland| wm
+    panel -->|Wayland| wm
+    scene --> hardware["EGL/GLES and DRM/KMS outputs"]
+    future["Planned unified Lawn Shell: one external process"] -.->|Future integration| wm
+```
+
+The separate Dock and Panel are the current implementation; a single external
+Lawn Shell is the intended direction, not an existing unified runtime.
+Wallpaper selection, its shared picture cache and retained scene stay in the
+compositor. See the [ordinary wallpaper revision contract](docs/ordinary-wallpaper-revision-contract.md),
+[external shell contract](docs/external-shell-contract.md), and
+[package migration](docs/packaging.md#project-and-package-migration).
+This diagram does not establish boot/greeter-to-desktop handoff, real
+login/lock continuity or physical display qualification.
+
 ## How a frame reaches an output
 
 The executable selects a backend, not a second window manager: both the native
@@ -131,12 +168,15 @@ support. See [session restart architecture and qualification](docs/architecture/
 
 ## Validation status
 
-The [locked Linux validation](https://github.com/os-medusa/lawn-compositor/actions/runs/52135417930)
+Historical virtual-DRM baseline: the [locked Linux validation](https://github.com/os-medusa/lawn-compositor/actions/runs/52135417930)
 and [virtual-seat qualification](https://github.com/os-medusa/lawn-compositor/actions/runs/52136789292)
 passed on commit `8585ca3`: a clean Debian guest booted the native Wayland
 entry point over virtual DRM, accepted SHM client frames and observed KMS
 completions. This is not a physical-GPU or full desktop qualification. Later
-source changes require their own validation; see [validation gates](docs/validation.md).
+source changes require their own exact validation; see [validation gates](docs/validation.md).
+The current compositor-side [shell contracts](docs/external-shell-contract.md)
+and [independent desktop acceptance](docs/native-shell-qualification.md)
+are separate from this historical baseline.
 
 ## Check the current slice
 
