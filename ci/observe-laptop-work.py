@@ -31,6 +31,19 @@ COUNTERS = (
     "demand-probes", "demand-suppressed", "demand-conservative",
 )
 GAUGES = ("pending-current", "pending-limit", "pending-high-water")
+# Older traces may not expose every attribution group. Never convert an
+# unavailable group into zero work. These are existing wire fields only.
+REASON_ORDER = "startup/resume/scene/surface/decoration"
+REASON_COUNTERS = tuple("request-"+reason for reason in REASON_ORDER.split("/"))
+ADAPTIVE_COUNTERS = ("adaptive-healthy-samples", "adaptive-downshifts", "adaptive-upshifts")
+ADAPTIVE_FIELDS = ("adaptive-queue-enabled",)+ADAPTIVE_COUNTERS
+ATTRIBUTION_GROUPS = {
+    "request-reasons": REASON_COUNTERS,
+    "copy-only": ("plan-copies-only",),
+    "damage-clips": ("damage-clips-accepted",),
+    "adaptive-queue": ADAPTIVE_FIELDS,
+}
+MAX_U64 = 2**64-1
 TIMING_COUNTERS = ("fixed-measured-presents", "fixed-measured-misses", "fixed-measured-late-demand",
                    "fixed-unobservable-presents", "fixed-completion-late-without-stamp")
 SHADOW_COUNTERS = ("shadow-eligible", "shadow-excluded", "shadow-compared",
@@ -102,6 +115,47 @@ def parse_replay(value):
     return samples
 
 
+def attribution_present(record, fields):
+    """Validate an optional complete group, including loaded JSON traces."""
+    if not any(key in record for key in fields):
+        return False
+    require(all(key in record for key in fields), "incomplete attribution group")
+    require(all(type(record[key]) is int and 0 <= record[key] <= MAX_U64 for key in fields),
+            "invalid unsigned attribution field")
+    if fields == REASON_COUNTERS:
+        requests = record.get("requests")
+        require(type(requests) is int and 0 <= requests <= MAX_U64
+                and sum(record[key] for key in fields) == requests,
+                "request reason totals do not match requests")
+    if fields == ADAPTIVE_FIELDS:
+        require(record["adaptive-queue-enabled"] in (0, 1), "invalid adaptive queue mode")
+    return True
+
+
+def parse_attribution(row, tokens, record):
+    # This one historical field is a positional vector rather than a list
+    # of separate named counters. Verify its exact header and all entries.
+    if "reasons" in tokens or REASON_ORDER in tokens:
+        require(tokens.count("reasons") == tokens.count(REASON_ORDER) == 1,
+                "missing or duplicate request reason marker")
+        i = tokens.index("reasons")
+        require(i+1 < len(tokens) and tokens[i+1] == REASON_ORDER,
+                "invalid request reason order")
+        end = i+2+len(REASON_COUNTERS)
+        values = tokens[i+2:end]
+        require(len(values) == len(REASON_COUNTERS)
+                and all(v.isascii() and v.isdecimal() for v in values),
+                "incomplete or invalid request reason vector")
+        require(end == len(tokens) or re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", tokens[end]) is not None,
+                "unexpected extra request reason value")
+        record.update(zip(REASON_COUNTERS, map(int, values)))
+    for fields in ATTRIBUTION_GROUPS.values():
+        if fields != REASON_COUNTERS and any(key in tokens for key in fields):
+            _, values = output_record(row, fields)
+            record.update(zip(fields, values))
+        attribution_present(record, fields)
+
+
 def parse_stats(reply):
     fields = shlex.split(reply)
     require(len(fields) > 2 and fields[0] == "as" and fields[1].isascii()
@@ -117,6 +171,7 @@ def parse_stats(reply):
             value = float(tokens[tokens.index(key)+1])
             require(math.isfinite(value) and value > 0, f"invalid {key}")
             record[key] = value
+        parse_attribution(row, tokens, record)
         # Older releases remain valid; new fields are an atomic optional
         # extension. An incomplete new record is not valid evidence.
         extras=TIMING_COUNTERS+("shadow-enabled",)
@@ -239,8 +294,21 @@ def work_delta(before, after, conditions, scenario, backend):
         a, b = before[name], after[name]
         nominal = conditions["outputs"][name]["refresh_hz"]
         require(abs(a["refresh-Hz"]-b["refresh-Hz"]) <= 0.02 and abs(a["refresh-Hz"]-nominal) <= 0.2,
-                f"{name}: unmatched or changed physical refresh")
+                f"{name}: unmatched or changed configured refresh")
         delta = {key: b[key]-a[key] for key in COUNTERS}
+        attribution = {}
+        for group, fields in ATTRIBUTION_GROUPS.items():
+            available = attribution_present(a, fields)
+            require(available == attribution_present(b, fields),
+                    f"{name}: {group} attribution availability changed")
+            attribution[group] = "available" if available else "N/A"
+            if available:
+                counters = fields
+                if fields == ADAPTIVE_FIELDS:
+                    require(a["adaptive-queue-enabled"] == b["adaptive-queue-enabled"],
+                            f"{name}: adaptive queue mode changed")
+                    counters = ADAPTIVE_COUNTERS
+                delta.update({key:b[key]-a[key] for key in counters})
         if any(key in a or key in b for key in TIMING_COUNTERS+("shadow-enabled",)):
             require(all(key in a and key in b for key in TIMING_COUNTERS+("shadow-enabled",))
                     and a["shadow-enabled"] == b["shadow-enabled"] in (0,1),
@@ -266,7 +334,10 @@ def work_delta(before, after, conditions, scenario, backend):
                     f"{name}: unexpected Vulkan direct/overlay route")
         outputs[name] = {"delta": delta, "before_gauges": {key:a[key] for key in GAUGES},
                          "after_gauges": {key:b[key] for key in GAUGES},
-                         "refresh_hz": a["refresh-Hz"], "pacing_hz": [a["pacing-Hz"], b["pacing-Hz"]]}
+                         "refresh_hz": a["refresh-Hz"], "pacing_hz": [a["pacing-Hz"], b["pacing-Hz"]],
+                         "attribution_availability": attribution}
+        if attribution["adaptive-queue"] == "available":
+            outputs[name]["adaptive_queue_enabled"] = a["adaptive-queue-enabled"]
         if "earlier-budget-enabled" in a:
             outputs[name]["earlier_budget_enabled"] = a["earlier-budget-enabled"]
     if scenario != "idle":
@@ -384,11 +455,21 @@ def compare_pair(gles,vulkan,same_renderer):
     first,second=labels
     for name in work[first]:
         require(abs(work[first][name]["refresh_hz"]-work[second][name]["refresh_hz"]) <= 0.02,
-                "unmatched actual output refresh")
+                "unmatched configured output refresh")
     result = {"scenario":gles["scenario"],"per_output_work":work,
               "elapsed_seconds":{label:row["elapsed_seconds"] for label,row in zip(labels,(gles,vulkan))},
               "upload_telemetry":gles["upload_telemetry"],"battery":None,
               "interpretation":"work counts and whole-system battery only; route differences may explain fullscreen results, not intrinsic GPU API energy"}
+    # Preserve per-leg deltas even across old and new traces, but never
+    # present a one-sided group as an improvement over a zero baseline.
+    result["attribution_comparability"] = {}
+    for name in work[first]:
+        availability = {}
+        for group in ATTRIBUTION_GROUPS:
+            legs = [label for label in labels
+                    if work[label][name]["attribution_availability"][group] == "N/A"]
+            availability[group] = "N/A: missing from "+", ".join(legs) if legs else "available in both"
+        result["attribution_comparability"][name] = availability
     if same_renderer:
         result["operator_renderer"]=gles["operator_renderer"]
         result["builds"]={label:{key:row[key] for key in BUILD_KEYS} |
@@ -503,6 +584,139 @@ class MetadataTests(unittest.TestCase):
             with self.assertRaises(ValueError): parse(bad)
         after["eDP-1"]["earlier-budget-enabled"]=0
         with self.assertRaises(ValueError): work_delta(old,after,conditions,"composited","gles")
+
+    def attribution_trace(self, duration=1000, requests=8, suffix=""):
+        counters = dict.fromkeys(COUNTERS+GAUGES, 0)
+        counters.update({"duration-ms": duration, "requests": requests,
+                         "refresh-Hz": 60.0, "pacing-Hz": 60.0})
+        row = "Output scheduling eDP-1 "+ " ".join(f"{key} {value}" for key,value in counters.items())
+        return "as 1 "+shlex.quote(row+" "+suffix)
+
+    def test_current_attribution_wire_and_legacy_absence(self):
+        # Exact field names and positional layout used by the native Rust
+        # wire. Fixture values are synthetic, not a physical measurement.
+        first_suffix = (
+            "reasons startup/resume/scene/surface/decoration 1 0 2 3 2 "
+            "plan-copies-only 2 damage-clips-accepted 1 adaptive-queue-enabled 1 "
+            "adaptive-healthy-samples 4 adaptive-downshifts 1 adaptive-upshifts 0"
+        )
+        last_suffix = (
+            "reasons startup/resume/scene/surface/decoration 1 0 3 5 3 "
+            "plan-copies-only 5 damage-clips-accepted 3 adaptive-queue-enabled 1 "
+            "adaptive-healthy-samples 6 adaptive-downshifts 1 adaptive-upshifts 1"
+        )
+        old = parse_stats(self.attribution_trace(suffix=first_suffix))
+        new = parse_stats(self.attribution_trace(2000, 12, last_suffix))
+        conditions = {"outputs":{"eDP-1":{"refresh_hz":60}}}
+        work = work_delta(old,new,conditions,"idle","gles")["eDP-1"]
+        self.assertEqual(work["attribution_availability"], dict.fromkeys(ATTRIBUTION_GROUPS,"available"))
+        self.assertEqual(work["adaptive_queue_enabled"], 1)
+        self.assertEqual([work["delta"][key] for key in REASON_COUNTERS], [0,0,1,2,1])
+        self.assertEqual(work["delta"]["plan-copies-only"], 3)
+        self.assertEqual(work["delta"]["damage-clips-accepted"], 2)
+        self.assertEqual([work["delta"][key] for key in ADAPTIVE_COUNTERS], [2,0,1])
+        self.assertNotIn("adaptive-queue-enabled",work["delta"])
+        legacy_old = parse_stats(self.attribution_trace())
+        legacy_new = parse_stats(self.attribution_trace(2000,12))
+        legacy_work = work_delta(legacy_old,legacy_new,conditions,"idle","gles")["eDP-1"]
+        self.assertEqual(legacy_work["attribution_availability"], dict.fromkeys(ATTRIBUTION_GROUPS,"N/A"))
+        self.assertNotIn("adaptive_queue_enabled",legacy_work)
+        for fields in ATTRIBUTION_GROUPS.values():
+            for key in fields:
+                self.assertNotIn(key,legacy_work["delta"])
+        # Different historical subsets are legitimate complete records.
+        isolated = parse_stats(self.attribution_trace(suffix="plan-copies-only 0"))
+        later = parse_stats(self.attribution_trace(2000,12,"plan-copies-only 2"))
+        isolated_work = work_delta(isolated,later,conditions,"idle","gles")["eDP-1"]
+        self.assertEqual(isolated_work["delta"]["plan-copies-only"],2)
+        self.assertEqual(isolated_work["attribution_availability"]["damage-clips"],"N/A")
+
+    def test_attribution_rejects_partial_or_malformed_wire(self):
+        reason = "reasons startup/resume/scene/surface/decoration 1 0 2 3 2"
+        adaptive = "adaptive-queue-enabled 1 adaptive-healthy-samples 1 adaptive-downshifts 0 adaptive-upshifts 0"
+        malformed = [
+            "reasons", "startup/resume/scene/surface/decoration 1 0 2 3 2",
+            "reasons startup/scene/resume/surface/decoration 1 0 2 3 2",
+            reason.rsplit(" ",1)[0], reason+" 0", reason+" -1",
+            reason+" "+reason, reason.replace("1 0","-1 0"),
+            reason.replace("1 0","١ 0"), reason.replace("1 0","2 0"),
+            reason.replace("1 0",str(MAX_U64+1)+" 0"),
+            "plan-copies-only", "plan-copies-only -1", "plan-copies-only 1.5",
+            "plan-copies-only 1 plan-copies-only 2",
+            "damage-clips-accepted "+str(MAX_U64+1),
+            "damage-clips-accepted 1 damage-clips-accepted 1",
+            adaptive.rsplit(" ",2)[0], adaptive.replace("enabled 1","enabled 2"),
+            adaptive+" adaptive-upshifts 0",
+        ]
+        for suffix in malformed:
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                parse_stats(self.attribution_trace(suffix=suffix))
+
+    def test_attribution_rejects_endpoint_changes_resets_and_invalid_saved_values(self):
+        suffix = (
+            "reasons startup/resume/scene/surface/decoration 1 0 2 3 2 "
+            "plan-copies-only 2 damage-clips-accepted 1 adaptive-queue-enabled 1 "
+            "adaptive-healthy-samples 4 adaptive-downshifts 1 adaptive-upshifts 0"
+        )
+        old = parse_stats(self.attribution_trace(suffix=suffix))
+        new = old["eDP-1"] | {"duration-ms":2000,"requests":9,"request-surface":4}
+        conditions = {"outputs":{"eDP-1":{"refresh_hz":60}}}
+        def delta(after):
+            return work_delta(old,{"eDP-1":after},conditions,"idle","gles")
+        for group,fields in ATTRIBUTION_GROUPS.items():
+            for key in fields:
+                with self.subTest(group=group,key=key), self.assertRaises(ValueError):
+                    delta({k:v for k,v in new.items() if k!=key})
+            without = {k:v for k,v in new.items() if k not in fields}
+            with self.subTest(group=group,endpoint="absent"), self.assertRaises(ValueError):
+                delta(without)
+        for change in (
+            {"plan-copies-only":1}, {"damage-clips-accepted":0},
+            {"adaptive-healthy-samples":3}, {"adaptive-downshifts":0},
+            {"adaptive-upshifts":-1}, {"adaptive-queue-enabled":0},
+            {"request-startup":0,"request-surface":5}, # sum still correct, old counter reset
+            {"request-startup":0}, {"plan-copies-only":True},
+            {"damage-clips-accepted":1.0}, {"adaptive-downshifts":"1"},
+            {"plan-copies-only":MAX_U64+1},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                delta(new|change)
+        # Availability appearing only at the second endpoint is equally invalid.
+        legacy = parse_stats(self.attribution_trace())
+        with self.assertRaises(ValueError):
+            work_delta(legacy,{"eDP-1":new},conditions,"idle","gles")
+
+    def test_same_gles_aba_pairs_keep_one_sided_attribution_unavailable(self):
+        conditions = {"workload_id":"synthetic fixture","outputs":{"eDP-1":{"mode":"1x1","scale":1,"refresh_hz":60}},
+                      "brightness":"fixture","power_profile":"balanced","power_source":"AC",
+                      "warmup_seconds":60,"color_mode":"SDR","background":"fixture"}
+        old = parse_stats(self.attribution_trace())
+        def sample(variant, before, after):
+            return {"valid":True,"schema":1,"source_sha":"a"*40,"package_sha256":"b"*64,
+                    "running_executable_sha256":"c"*64,"operator_renderer":"gles","operator_variant":variant,
+                    "scenario":"idle","requested_seconds":180,"elapsed_seconds":180.0,
+                    "conditions":conditions,"settings_before":{},"settings_after":{},
+                    "output_stats_before":before,"output_stats_after":after,
+                    "upload_telemetry":"fixture N/A","battery":None}
+        a1 = sample("baseline",old,parse_stats(self.attribution_trace(181000,8)))
+        a2 = sample("baseline",old,parse_stats(self.attribution_trace(181000,9)))
+        b = sample("candidate",parse_stats(self.attribution_trace(suffix="plan-copies-only 0")),
+                   parse_stats(self.attribution_trace(181000,8,"plan-copies-only 3")))
+        for baseline in (a1,a2):
+            paired = pair_same_renderer(baseline,b)
+            self.assertEqual(paired["operator_renderer"],"gles")
+            compare = paired["attribution_comparability"]["eDP-1"]
+            self.assertEqual(compare["copy-only"],"N/A: missing from baseline")
+            self.assertEqual(compare["request-reasons"],"N/A: missing from baseline, candidate")
+            self.assertNotIn("plan-copies-only",paired["per_output_work"]["baseline"]["eDP-1"]["delta"])
+            self.assertEqual(paired["per_output_work"]["candidate"]["eDP-1"]["delta"]["plan-copies-only"],3)
+        reversed_pair = pair_same_renderer(b,a1)
+        self.assertEqual(reversed_pair["attribution_comparability"]["eDP-1"]["copy-only"],"N/A: missing from candidate")
+        b_other = b|{"operator_variant":"other candidate"}
+        self.assertEqual(pair_same_renderer(b,b_other)["attribution_comparability"]["eDP-1"]["copy-only"],
+                         "available in both")
+        with self.assertRaises(ValueError):
+            pair_same_renderer(a1,a2) # the same build and same variant is not a treatment pair
 
     def test_pair_requires_matched_declared_and_observed_conditions(self):
         # Synthetic parser records only, not assertion of a real power test.

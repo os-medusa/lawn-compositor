@@ -25,8 +25,8 @@ declaring a stable release, not continuing development.
 - Candidate commit, package hashes, Toolkit and external shell revisions;
   build, isolated-protocol and virtual-GPU evidence links.
 - Kernel, Mesa/driver versions, GPU(s), display connector/EDID modes, output
-  scale/rotation and selected renderer (default EGL/GLES, or experimental
-  Vulkan SDR where qualified).
+  scale/rotation and selected renderer (current package: EGL/GLES only;
+  experimental Vulkan is deferred to its own development branch).
 - AC/battery state, power profile, display brightness and refresh rates.
   Do not save credentials or device serial numbers in the report.
 - Keep the original Cutefish session available for rollback.
@@ -35,15 +35,15 @@ declaring a stable release, not continuing development.
 
 | Scenario | Acceptance evidence | Physical status |
 | --- | --- | --- |
-| Native DRM/KMS | Open the real graphical session; verify rendering, input, direct scanout where eligible, matching unique presentation completions, VT switch and return on the default EGL/GLES backend; no leaked or stale frame/route ownership. Experimental Vulkan intentionally terminates on lost seat: verify fail-closed retirement, then explicit new session entry, not live VT resume. | Pending |
-| HDR | On an HDR-capable output, test source HDR10 capability, SDR→HDR and HDR→SDR transitions, 10-bit target/metadata and recovery; compare output to the known SDR baseline, not just property state. Do not require managed HDR on the experimental Vulkan SDR route. | Pending |
+| Native DRM/KMS | Open the real graphical session; verify rendering, input, direct scanout where eligible, matching unique presentation completions, VT switch and return on the current EGL/GLES backend; no leaked or stale frame/route ownership. | Pending |
+| HDR | On an HDR-capable output, test source HDR10 capability, SDR→HDR and HDR→SDR transitions, 10-bit target/metadata and recovery; compare output to the known SDR baseline, not just property state. | Pending |
 | Fixed refresh | On available displays (including VRR-capable hardware), verify supported fixed-refresh modes such as 60/120 Hz, fullscreen/windowed transitions, actual presentation cadence and recovery without assuming a requested refresh is achieved. | Pending |
 | Variable refresh (VRR) | Experimental explicit per-output opt-in is implemented and software-tested. Start a normal fixed-refresh session first, then use `lawn-session --vrr-output='<exact persistent-display-key>'` for a supported independent physical output (repeat for other selected outputs). Compare actual presentation cadence under changing frame demand, flicker and visible latency against the fixed baseline; exercise lock/sleep, mirroring, hotplug or rejected transitions, and return to fixed refresh with the normal launcher without the option. Unselected/unsupported routes must stay fixed; an acknowledged `VRR_ENABLED` property is not itself proof of physical variable cadence. Record these in the same final physical test session. | Pending |
-| Suspend and resume | On the default EGL/GLES session test lock, lid/suspend and resume; verify display restoration, no exposure of protected frames, restored input and correct output-present barriers; use normal driver-managed DVFS (no compositor-forced clock or profile). Experimental Vulkan is not a live-resume qualification if libseat withdraws the device: require secure terminal teardown and fresh native session. | Pending |
+| Suspend and resume | On the default EGL/GLES session test lock, lid/suspend and resume; verify display restoration, no exposure of protected frames, restored input and correct output-present barriers; use normal driver-managed DVFS (no compositor-forced clock or profile). | Pending |
 | Monitors | Internal eDP and available external HDMI/DP; hotplug/unplug, resolution, independent and mirrored modes, primary changes, fractional scale/rotation, reattach after sleep; exercise active capture and client relocation/retirement. | Pending |
 | Battery and power | With matched brightness/mode/refresh/profile and workloads, compare idle, typical desktop, fullscreen and locked/sleep behavior on AC and battery. Record observed battery drain or power telemetry over stated intervals; no wattage claim from process CPU or compositor scheduling counters alone. | Pending |
 
-For the optional matched idle/composited/fullscreen EGL/Vulkan observation, see
+For the optional matched idle/composited/fullscreen EGL/GLES A/B/A observation, see
 [paired laptop frame-work and battery protocol](frame-plan-laptop-observation.md).
 
 For each row, record backend, exact steps, result (pass, fail, pending
