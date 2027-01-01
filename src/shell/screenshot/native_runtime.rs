@@ -34,6 +34,7 @@ use std::{
     cell::{Cell, RefCell},
     fs::File,
     io::{self, Write},
+    num::NonZeroUsize,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -323,21 +324,19 @@ impl NativeScreenshotRuntime {
                             }
                         }
                         Delivery::Files(prepared) => {
-                            if let Ok(prepared) = prepared {
-                                let published = prepared.publish();
-                                if !published.saved.is_empty() {
-                                    this.notifier.play_shutter();
-                                    // The public notification service has
-                                    // no screenshot authority, even to a
-                                    // saved file locator or launch action.
-                                    this.notifier.notify_saved_without_preview_or_actions();
-                                }
-                                if !published.complete {
-                                    this.failed("The screenshot could not be saved.");
-                                }
-                            } else {
-                                this.failed("The screenshot could not be saved.");
-                            }
+                            let requested = NonZeroUsize::new(outputs.len())
+                                .expect("nonempty full-screen output snapshot");
+                            let published = match prepared {
+                                Ok(prepared) => prepared.publish(),
+                                Err(_) => Published::NothingSaved { requested },
+                            };
+                            debug_assert_eq!(published.requested(), requested);
+                            report_file_publication(
+                                published,
+                                &this.notifier,
+                                || this.notifier.play_shutter(),
+                                |reason| this.failed(reason),
+                            );
                         }
                     }
                 },
@@ -379,9 +378,57 @@ enum StagedPng {
     Anonymous(File),
     Memory(Vec<u8>),
 }
-struct Published {
-    saved: Vec<PathBuf>,
-    complete: bool,
+/// Terminal result of the already-authorized native file publication.
+/// A partial result retains the confirmed prefix and does not retry or
+/// claim that the remaining images were saved. Counts stay on the owner
+/// loop; this is neither a wire receipt nor a grant of screenshot access.
+#[derive(Debug, PartialEq, Eq)]
+enum Published {
+    AllSaved {
+        saved: NonZeroUsize,
+    },
+    Incomplete {
+        saved: NonZeroUsize,
+        unsaved: NonZeroUsize,
+    },
+    NothingSaved {
+        requested: NonZeroUsize,
+    },
+}
+impl Published {
+    fn requested(&self) -> NonZeroUsize {
+        match self {
+            Self::AllSaved { saved } => *saved,
+            Self::Incomplete { saved, unsaved } => {
+                // The counts are disjoint parts of the original image set.
+                NonZeroUsize::new(saved.get() + unsaved.get()).unwrap()
+            }
+            Self::NothingSaved { requested } => *requested,
+        }
+    }
+}
+
+/// Consume the current request's result exactly once. The public
+/// notification service receives only generic feedback, never file locators,
+/// images, preview or launch actions. Keep the existing failure/authority
+/// handler and shutter implementation at the caller.
+fn report_file_publication(
+    result: Published,
+    notifier: &CaptureNotifier,
+    shutter: impl FnOnce(),
+    failed: impl FnOnce(&str),
+) {
+    match result {
+        Published::AllSaved { .. } => {
+            shutter();
+            notifier.notify_saved_without_preview_or_actions();
+        }
+        Published::Incomplete { .. } => {
+            shutter();
+            notifier.notify_incomplete_without_preview_or_actions();
+        }
+        Published::NothingSaved { .. } => failed("The screenshot could not be saved."),
+    }
 }
 struct PreparedFiles {
     folder: PathBuf,
@@ -429,25 +476,30 @@ impl PreparedFiles {
         })
     }
     fn publish(self) -> Published {
-        let mut saved = Vec::with_capacity(self.images.len());
+        self.publish_with(publish_png)
+    }
+    fn publish_with(
+        self,
+        mut publish_one: impl FnMut(&File, &Path, &str, &mut u64, StagedPng) -> io::Result<PathBuf>,
+    ) -> Published {
+        // prepare rejects an empty image list. Deliberately stop at the
+        // first failed publication, exactly as the existing owner does.
+        let requested = NonZeroUsize::new(self.images.len()).expect("nonempty prepared files");
         let mut index = 1u64;
-        for png in self.images {
+        for (saved, png) in self.images.into_iter().enumerate() {
             // A source timestamp collision or a planted symlink must never
             // overwrite another file. linkat and persist_noclobber enforce it.
-            match publish_png(&self.directory, &self.folder, &self.stem, &mut index, png) {
-                Ok(path) => saved.push(path),
-                Err(_) => {
-                    return Published {
+            if publish_one(&self.directory, &self.folder, &self.stem, &mut index, png).is_err() {
+                return match NonZeroUsize::new(saved) {
+                    Some(saved) => Published::Incomplete {
                         saved,
-                        complete: false,
-                    };
-                }
+                        unsaved: NonZeroUsize::new(requested.get() - saved.get()).unwrap(),
+                    },
+                    None => Published::NothingSaved { requested },
+                };
             }
         }
-        Published {
-            saved,
-            complete: true,
-        }
+        Published::AllSaved { saved: requested }
     }
 }
 fn publish_png(
@@ -540,16 +592,18 @@ mod tests {
         let saved = PreparedFiles::prepare(folder.clone(), stem.into(), vec![image.clone(), image])
             .unwrap()
             .publish();
-        assert!(saved.complete);
         assert_eq!(
-            saved.saved,
-            [
-                folder.join(format!("{stem} (2).png")),
-                folder.join(format!("{stem} (3).png"))
-            ]
+            saved,
+            Published::AllSaved {
+                saved: NonZeroUsize::new(2).unwrap(),
+            },
         );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
         assert_eq!(std::fs::read(&first).unwrap(), b"existing");
-        for path in saved.saved {
+        for path in [
+            folder.join(format!("{stem} (2).png")),
+            folder.join(format!("{stem} (3).png")),
+        ] {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 Bitmap::decode(&std::fs::read(&path).unwrap()).pixel(2, 2),
@@ -559,6 +613,227 @@ mod tests {
                 std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
+        }
+    }
+
+    /// Inject the error at the exact per-image publication call, before any
+    /// work on that image. The confirmed prefix uses real no-clobber PNG
+    /// publication. Nothing after the failed image may be attempted.
+    fn file_publication(requested: usize, fail_at: Option<usize>, force_memory: bool) -> Published {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = file::temporary_directory(&std::env::temp_dir(), "lawn-file-outcome-").unwrap();
+        let folder = temp.path();
+        let stem = "fixture";
+        let existing = folder.join("fixture.png");
+        std::fs::write(&existing, b"existing sentinel").unwrap();
+
+        let colors = [0xff112233, 0xff224466, 0xff336699];
+        let images = colors[..requested]
+            .iter()
+            .map(|color| {
+                let mut image = Bitmap::new(4, 4, Format::Argb32Premultiplied);
+                image.fill(*color);
+                image
+            })
+            .collect::<Vec<_>>();
+        let mut staged =
+            PreparedFiles::prepare(folder.to_owned(), stem.into(), images.clone()).unwrap();
+        if force_memory {
+            // Exercise the real existing memory fallback even on filesystems
+            // supporting O_TMPFILE. No change to the publication primitive.
+            staged.images = images
+                .iter()
+                .map(|image| StagedPng::Memory(image.encode_png().unwrap()))
+                .collect();
+        }
+        eprintln!(
+            "stages: anonymous={} memory={} force_memory={force_memory}",
+            staged
+                .images
+                .iter()
+                .filter(|s| matches!(s, StagedPng::Anonymous(_)))
+                .count(),
+            staged
+                .images
+                .iter()
+                .filter(|s| matches!(s, StagedPng::Memory(_)))
+                .count(),
+        );
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+        let mut calls = 0;
+        let published = staged.publish_with(|directory, folder, stem, index, png| {
+            let ordinal = calls;
+            calls += 1;
+            if fail_at == Some(ordinal) {
+                return Err(io::Error::other(
+                    "injected ordinary file publication failure",
+                ));
+            }
+            publish_png(directory, folder, stem, index, png)
+        });
+
+        let saved = fail_at.unwrap_or(requested);
+        assert_eq!(calls, fail_at.map_or(requested, |index| index + 1));
+        let count = |n| NonZeroUsize::new(n).unwrap();
+        let expected = if saved == requested {
+            Published::AllSaved {
+                saved: count(saved),
+            }
+        } else if saved > 0 {
+            Published::Incomplete {
+                saved: count(saved),
+                unsaved: count(requested - saved),
+            }
+        } else {
+            Published::NothingSaved {
+                requested: count(requested),
+            }
+        };
+        assert_eq!(published, expected);
+        assert_eq!(published.requested().get(), requested);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing sentinel");
+        // Exact directory contents rule out a second/third output or named
+        // staging debris. Check actual distinct pixels and private file mode.
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1 + saved);
+        for (index, color) in colors[..saved].iter().enumerate() {
+            let path = folder.join(format!("fixture ({}).png", index + 2));
+            assert_eq!(
+                Bitmap::decode(&std::fs::read(&path).unwrap()).pixel(2, 2),
+                *color
+            );
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        published
+    }
+
+    use lawn_toolkit::base::dbus_types::VariantMap;
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+    #[derive(Default)]
+    struct Notices(Mutex<Vec<(String, String)>>);
+    struct Notifications(Arc<Notices>);
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl Notifications {
+        fn notify(
+            &self,
+            app: String,
+            replaced: u32,
+            icon: String,
+            summary: String,
+            body: String,
+            actions: Vec<String>,
+            hints: VariantMap,
+            expires: i32,
+        ) -> u32 {
+            assert_eq!(
+                (app.as_str(), replaced, icon.as_str(), expires),
+                ("", 0, "accessories-screenshot", -1)
+            );
+            assert!(actions.is_empty());
+            assert_eq!(hints.len(), 2);
+            assert!(hints.contains_key("urgency") && hints.contains_key("desktop-entry"));
+            let mut notices = self.0.0.lock().unwrap();
+            notices.push((summary, body));
+            u32::try_from(notices.len()).unwrap()
+        }
+    }
+    fn notification_peers(notices: Arc<Notices>) -> (Connection, Connection) {
+        async_io::block_on(async {
+            use zbus::{
+                Guid,
+                connection::{Builder, socket::Channel},
+            };
+            let (server, client) = Channel::pair();
+            let guid = Guid::generate();
+            let server = Builder::authenticated_socket(server, guid.clone())
+                .unwrap()
+                .p2p()
+                .unique_name(":1.80")
+                .unwrap()
+                .serve_at(super::super::capture_notifier::PATH, Notifications(notices))
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let client = Builder::authenticated_socket(client, guid)
+                .unwrap()
+                .p2p()
+                .unique_name(":1.81")
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            (
+                Connection::from_native(server),
+                Connection::from_native(client),
+            )
+        })
+    }
+
+    #[test]
+    fn native_file_publication_reports_one_terminal_feedback_for_confirmed_prefix() {
+        let event_loop = EventLoop::new().unwrap();
+        let notices = Arc::new(Notices::default());
+        let (_server, client) = notification_peers(notices.clone());
+        let notifier = CaptureNotifier::with_authorities(
+            &event_loop,
+            Some(client),
+            ":1.80",
+            ":1.80",
+            Rc::new(|_, _| panic!("no real launcher in this fixture")),
+        );
+
+        // Both the actual staging choice and explicit existing memory
+        // fallback; include a third image to prove no later attempt.
+        for force_memory in [false, true] {
+            for (requested, fail_at) in [(2, None), (2, Some(0)), (2, Some(1)), (3, Some(1))] {
+                let published = file_publication(requested, fail_at, force_memory);
+                let (shutter_count, failure_count) = (Cell::new(0), Cell::new(0));
+                let before = notices.0.lock().unwrap().len();
+                let expected = match &published {
+                    Published::AllSaved { .. } => (tr("Screenshot"), tr("Screenshot saved")),
+                    Published::Incomplete { .. } => (
+                        tr("Screenshot"),
+                        tr("Some screenshots were saved; others could not be saved."),
+                    ),
+                    Published::NothingSaved { .. } => (
+                        tr("Screenshot Failed"),
+                        tr("The screenshot could not be saved."),
+                    ),
+                };
+                // Exercise the exact terminal-feedback function used after
+                // current-intent validation. The inert shutter closure is
+                // independent of sound themes; the only wire peer is local.
+                report_file_publication(
+                    published,
+                    &notifier,
+                    || shutter_count.set(shutter_count.get() + 1),
+                    |reason| {
+                        failure_count.set(failure_count.get() + 1);
+                        notifier.notify_failed(&tr("Screenshot Failed"), &tr(reason));
+                    },
+                );
+                let deadline = Instant::now() + Duration::from_secs(8);
+                // Wait for every actual Notify call's completion, not a
+                // fixed sleep or the first arriving notice. A duplicate
+                // call would still be counted even if received later.
+                while notifier.pending_notices() != 0 {
+                    event_loop.dispatch().unwrap();
+                    assert!(
+                        Instant::now() < deadline,
+                        "private notification peer deadline"
+                    );
+                    std::thread::yield_now();
+                }
+                assert_eq!(&notices.0.lock().unwrap()[before..], &[expected]);
+                assert_eq!(shutter_count.get(), usize::from(fail_at != Some(0)));
+                assert_eq!(failure_count.get(), usize::from(fail_at == Some(0)));
+            }
         }
     }
 }

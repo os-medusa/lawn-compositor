@@ -236,6 +236,19 @@ impl CaptureNotifier {
             &Bitmap::default(),
         );
     }
+    pub(super) fn notify_incomplete_without_preview_or_actions(&self) {
+        self.notify(
+            &tr("Screenshot"),
+            &tr("Some screenshots were saved; others could not be saved."),
+            "",
+            "",
+            &Bitmap::default(),
+        );
+    }
+    #[cfg(test)]
+    pub(super) fn pending_notices(&self) -> usize {
+        self.pending.borrow().len()
+    }
     pub fn notify_copied_without_preview(&self) {
         self.notify(
             &tr("Screenshot"),
