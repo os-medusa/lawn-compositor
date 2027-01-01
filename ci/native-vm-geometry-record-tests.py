@@ -241,6 +241,44 @@ class HostTests(unittest.TestCase):
         self.assertFalse(same_report["cpu_flags_changed_from_current"])
         self.assertIsNone(same_report["same_historical_package_inventory"])
 
+    def test_historical_config_requires_same_archived_guest_and_retains_all_results(self):
+        env = {"kernel":"6.12.122+deb13-amd64",
+               "packages_sha256":"4f9cbd50efd79beaa9a320c47200e5bd7d71636c59b1f409cbbb352150f7c5dd",
+               "cpu_flags_sha256":"60d2e2f784a85e9ff32708c67575aeee4a1cc1cd461a9fe7d63d16d4406c223a"}
+        e = "LAWN_GEOMETRY_ENV " + json.dumps(env)
+        case = record.classify("\n".join([e,*OLD[:-1],LAUNCHER,result(expected="1280x800",observed="1280x800"),OLD[-1]]),"1280x800",0)
+        host = 'ID=ubuntu\nVERSION_ID="26.04"\nImageOS=ubuntu26\nImageVersion=20261220.41.1\nQEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4)\nqemu-system-x86=1:10.2.1+ds-1ubuntu3.4\n'
+        image = "9f1a8c1fbca490070086a4c815400a9e6da6815aabe14cc855f295177feb51b4d24eb88beeafcd8979231f7b0571b03cea264aa4a1c4eb8e18fcbcf8fb953c96  debian-13-generic-amd64-20261217-2695.qcow2\n"
+        def report_case(control=case, runner=host, manifest=image):
+            return record.historical_config_control(control, runner, manifest)
+        report = report_case()
+        self.assertTrue(report["ordinary_vm_qualification_pass"])
+        self.assertEqual(report["comparison"], "COMPLETE")
+        self.assertTrue(report["same_archived_guest_environment"])
+        self.assertEqual(report["prior_geometry"]["outcome"],"FAIL")
+        self.assertEqual(report["prior_new_image"]["outcome"],"INCOMPLETE")
+        self.assertEqual(report["prior_archived_image"]["outcome"],"INCOMPLETE")
+        self.assertEqual(report["historical_old_image"]["outcome"],"PASS")
+        self.assertIsNone(report["same_historical_package_inventory"])
+        self.assertFalse(report["shell_qualified"])
+        self.assertEqual(report["requested_configuration"],{"memory_mib":3072,"device":"virtio-vga","cpu":"max","vcpus":4})
+        for key in env:
+            e = dict(env)
+            e[key] = "6.12.123+deb13-amd64" if key == "kernel" else "0"*64
+            changed = dict(case, environment=e)
+            self.assertEqual(report_case(changed)["comparison"],"INCOMPLETE")
+            self.assertFalse(report_case(changed)["ordinary_vm_qualification_pass"])
+        for bad in (dict(case, launcher=None), dict(case,qemu_status=124),
+                    dict(case,mode_confirmed=False),dict(case,observed="800x600"),
+                    dict(case,outcome="INCOMPLETE",probe_status=124)):
+            self.assertEqual(report_case(bad)["comparison"],"INCOMPLETE")
+            self.assertFalse(report_case(bad)["ordinary_vm_qualification_pass"])
+        self.assertFalse(report_case(runner=host.replace("20261220.41.1","20261221.42.1"))["ordinary_vm_qualification_pass"])
+        self.assertFalse(report_case(manifest=image.replace("9f1a","9f2a"))["ordinary_vm_qualification_pass"])
+        failed = dict(case,outcome="FAIL",probe_status=1)
+        self.assertEqual(report_case(failed)["comparison"],"COMPLETE")
+        self.assertFalse(report_case(failed)["ordinary_vm_qualification_pass"])
+
     def test_timeout_or_crash_are_not_pass(self):
         log="\n".join([ENV,*OLD[:-1],LAUNCHER,result(),OLD[-1]])
         self.assertNotEqual(record.classify(log,"800x600",124)["outcome"],"PASS")

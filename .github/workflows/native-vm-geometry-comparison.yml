@@ -2,7 +2,7 @@ name: Ordinary client native VM geometry comparison
 on:
   workflow_dispatch:
   push:
-    branches: [validation/lawn-native-geometry-comparison, validation/lawn-native-qemu-host-comparison, validation/lawn-native-old-image-comparison]
+    branches: [validation/lawn-native-geometry-comparison, validation/lawn-native-qemu-host-comparison, validation/lawn-native-old-image-comparison, validation/lawn-native-historical-config-comparison]
 permissions:
   contents: read
   actions: read
@@ -12,9 +12,9 @@ concurrency:
 jobs:
   ordinary-geometry:
     # The existing two-mode test keeps its original Ubuntu 24.04 runner.
-    # Both one-case controls use the old successful route (actual Ubuntu
+    # All one-case controls use the old successful route (actual Ubuntu
     # 26.04/QEMU 10.2.1 package verified before starting a guest).
-    runs-on: ${{ (github.ref_name == 'validation/lawn-native-qemu-host-comparison' || github.ref_name == 'validation/lawn-native-old-image-comparison') && 'ubuntu-latest' || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.ref_name == 'validation/lawn-native-qemu-host-comparison' || github.ref_name == 'validation/lawn-native-old-image-comparison' || github.ref_name == 'validation/lawn-native-historical-config-comparison') && 'ubuntu-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -54,7 +54,7 @@ jobs:
       - name: Compare independent ordinary-client results in fresh virtual DRM guests
         shell: bash
         env:
-          COMPARISON_PROFILE: ${{ github.ref_name == 'validation/lawn-native-old-image-comparison' && 'old-image-control' || github.ref_name == 'validation/lawn-native-qemu-host-comparison' && 'qemu-continuation' || 'geometry' }}
+          COMPARISON_PROFILE: ${{ github.ref_name == 'validation/lawn-native-historical-config-comparison' && 'historical-config-control' || github.ref_name == 'validation/lawn-native-old-image-comparison' && 'old-image-control' || github.ref_name == 'validation/lawn-native-qemu-host-comparison' && 'qemu-continuation' || 'geometry' }}
         run: |
           set -euo pipefail
           case "$COMPARISON_PROFILE" in
@@ -66,6 +66,9 @@ jobs:
               ;;
             old-image-control)
               bash ci/native-vm-geometry-comparison.sh "$GITHUB_WORKSPACE/vm-input" "$GITHUB_WORKSPACE/native-geometry-evidence" --old-image-control
+              ;;
+            historical-config-control)
+              bash ci/native-vm-geometry-comparison.sh "$GITHUB_WORKSPACE/vm-input" "$GITHUB_WORKSPACE/native-geometry-evidence" --historical-config-control
               ;;
             *) exit 2 ;;
           esac

@@ -331,6 +331,33 @@ def old_image_control(case, runner, image_manifest):
     }
 
 
+# Exact current archived-image timeout (artifact 18398143837). Keep its
+# complete observed environment, not the unknown historical full inventory.
+ARCHIVED_CURRENT_ENV = {
+    "kernel": "6.12.122+deb13-amd64",
+    "packages_sha256": "4f9cbd50efd79beaa9a320c47200e5bd7d71636c59b1f409cbbb352150f7c5dd",
+    "cpu_flags_sha256": "60d2e2f784a85e9ff32708c67575aeee4a1cc1cd461a9fe7d63d16d4406c223a",
+}
+
+
+def historical_config_control(case, runner, image_manifest):
+    report = old_image_control(case, runner, image_manifest)
+    same_env = valid_environment(case["environment"]) and case["environment"] == ARCHIVED_CURRENT_ENV
+    complete = same_env and report["comparison"] == "COMPLETE"
+    report.update(
+        comparison="COMPLETE" if complete else "INCOMPLETE",
+        comparison_semantics="archived_image_ram_device_group; prior_timeouts_retained; no_single_cause_claim",
+        prior_archived_image={"artifact": 18398143837,
+                              "artifact_sha256": "c039bb85e0b008807f4262403a4d1e016b3e279837eef5b3c5a522e58c2de44f",
+                              "outcome": "INCOMPLETE", "probe_status": 124,
+                              "environment": ARCHIVED_CURRENT_ENV},
+        same_archived_guest_environment=same_env,
+        requested_configuration={"memory_mib": 3072, "device": "virtio-vga", "cpu": "max", "vcpus": 4},
+        ordinary_vm_qualification_pass=complete and report["ordinary_vm_qualification_pass"],
+    )
+    return report
+
+
 def emit(prefix, value):
     print(prefix + json.dumps(value, sort_keys=True), flush=True)
 
@@ -382,7 +409,12 @@ def main():
                                    Path(args[2]).read_text(), Path(args[3]).read_text())
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0 if report["ordinary_vm_qualification_pass"] else 1
-    raise ValueError("usage: environment | guest MODE STATUS WAYLAND_INFO LAUNCHER_LOG | host MODE STATUS SERIAL | summary CASE1 CASE2 | qemu-host RUNNER | qemu-image MANIFEST | qemu-continuation CASE RUNNER MANIFEST | old-image-host RUNNER | old-image-manifest MANIFEST | old-image-control CASE RUNNER MANIFEST")
+    if len(args) == 4 and args[0] == "historical-config-control":
+        report = historical_config_control(json.loads(Path(args[1]).read_text()),
+                                            Path(args[2]).read_text(), Path(args[3]).read_text())
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["ordinary_vm_qualification_pass"] else 1
+    raise ValueError("usage: environment | guest MODE STATUS WAYLAND_INFO LAUNCHER_LOG | host MODE STATUS SERIAL | summary CASE1 CASE2 | qemu-host RUNNER | qemu-image MANIFEST | qemu-continuation CASE RUNNER MANIFEST | old-image-host RUNNER | old-image-manifest MANIFEST | old-image-control CASE RUNNER MANIFEST | historical-config-control CASE RUNNER MANIFEST")
 
 
 if __name__ == "__main__":

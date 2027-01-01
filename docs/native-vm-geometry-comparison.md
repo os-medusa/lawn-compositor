@@ -150,3 +150,42 @@ conclusive result, not that the earlier INCOMPLETE run has been superseded.
 A control PASS supplies a possible ordinary VM baseline for further work;
 FAIL/INCOMPLETE retains the blocker. Neither qualifies Shell or identifies
 a single cause, and no physical hardware claim is made.
+
+## Final historical virtual RAM/device group control
+
+The [archived-image run 53131834539](https://github.com/os-medusa/lawn-compositor/actions/runs/53131834539/job/164529887187)
+verified the old image and kernel 6.12.122 on current runner image
+`20261220.41.1`, QEMU 10.2.1, the same emulated CPU flags as the
+newer-image timeout and a different installed-package inventory.
+It nevertheless timed out at the **same** original registry gate
+(status 124), before confirming a mode or starting the SHM client.
+The full launcher log had one ready PID, no restart, no llvmpipe SIGSEGV
+and graceful shutdown. OutputStats reported one startup submission,
+zero unique completions and one pending submission at 20,044ms duration
+and 20,529ms process CPU. Its [exact evidence ZIP](https://github.com/os-medusa/lawn-compositor/actions/runs/53131834539/artifacts/18398143837)
+has SHA-256 `c039bb85e0b008807f4262403a4d1e016b3e279837eef5b3c5a522e58c2de44f`.
+The result does not support an explanation based only on the newer Debian
+image/kernel, while a permanent stall or exact cause is still unproven.
+
+The final opt-in branch `validation/lawn-native-historical-config-comparison`
+selects one `--historical-config-control` guest on the same current
+runner/QEMU, same exact archived image, same exact installed guest kernel,
+package-inventory and CPU-flags hashes as that INCOMPLETE run, and same
+immutable stage. It restores only the virtual RAM/device **group**
+from the earlier PASS: `-m 3072` and `-device virtio-vga`, without
+an explicit EDID, xres or yres override. The TCG machine, CPU max, four
+vCPUs, setup, ordinary client and all deadlines remain as before.
+The host records the actual chosen QEMU arguments in inputs.txt.
+1280×800 is the intended observed mode, not a forced EDID; the same strict
+existing current-mode/scale/transform checks decide whether it qualifies.
+
+No prior result is overwritten; a different actual package inventory,
+CPU flags, kernel, runner, QEMU or image is INCOMPLETE rather than
+credited as an equivalent test. The historical successful runner image
+(`20261214.36.1`) differs from the current verified one, and its full package
+inventory is unknown; this is not a reproduction of every historical
+input. The two altered virtual settings form one diagnostic factor,
+not an isolated cause. An ordinary PASS would provide a candidate virtual
+baseline; a FAIL or INCOMPLETE leaves the original ordinary-client blocker.
+Shell is never executed or qualified by this test. No product changes,
+timeout increase, or additional critical-path instrumentation.
