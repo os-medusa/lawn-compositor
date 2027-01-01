@@ -90,6 +90,7 @@ struct State {
     closed: Vec<u32>,
     xdg_serials: Vec<u32>,
     popup_bounds: Vec<(i32, i32, i32, i32)>,
+    popup_done: Vec<u32>,
     output_names: std::collections::BTreeMap<u32, String>,
 }
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -171,20 +172,21 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
 impl Dispatch<xdg_popup::XdgPopup, ()> for State {
     fn event(
         s: &mut Self,
-        _: &xdg_popup::XdgPopup,
+        resource: &xdg_popup::XdgPopup,
         e: xdg_popup::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let xdg_popup::Event::Configure {
-            x,
-            y,
-            width,
-            height,
-        } = e
-        {
-            s.popup_bounds.push((x, y, width, height));
+        match e {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => s.popup_bounds.push((x, y, width, height)),
+            xdg_popup::Event::PopupDone => s.popup_done.push(resource.id().protocol_id()),
+            _ => {}
         }
     }
 }
@@ -1573,4 +1575,379 @@ fn passive_top_layer_on_explicit_secondary_output_preserves_focus_and_resting_ar
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn layered_popup_slides_within_explicit_mixed_scale_secondary_and_retires_with_parent() {
+    use lawn_compositor::{
+        compositor::{output::OutputView, output_scale::OutputScale},
+        display::{
+            display_manager::DisplayManager, display_runtime::initialize_virtual,
+            display_types::DisplayId,
+        },
+        input::input_manager::InputManager,
+    };
+    use std::collections::BTreeMap;
+
+    const PARENT: Size = Size::new(160, 48);
+    const POPUP: Size = Size::new(120, 80);
+    // Raw BottomRight anchor/gravity would put the child at global x1600,
+    // wholly beyond the secondary right edge. SlideX alone must move it by
+    // exactly 120 logical pixels, not flip, resize or use the primary's scale.
+    const RELATIVE: (i32, i32, i32, i32) = (40, 48, 120, 80);
+    let f = Fixture::new();
+    let display = Rc::new(DisplayManager::default());
+    let input = InputManager::new(
+        f.manager.seat().unwrap(),
+        f.dispatcher.clone(),
+        f._main.event_loop().clone(),
+    );
+    let a = Rect::new(0, 0, 1000, 800);
+    let b = Rect::new(1000, 0, 600, 800);
+    let secondary_scale = OutputScale::from_numerator(180).unwrap();
+    let mut models = [
+        Output {
+            name: "Popup-A".into(),
+            model: "Popup-A".into(),
+            position: a.top_left(),
+            physical_size_mm: Size::new(265, 212),
+            pixel_size: a.size(),
+            logical_extent: a.size(),
+            refresh_milli_hz: 60_000,
+            preferred: true,
+            ..Default::default()
+        },
+        Output {
+            name: "Popup-B".into(),
+            model: "Popup-B".into(),
+            position: b.top_left(),
+            physical_size_mm: Size::new(225, 300),
+            pixel_size: Size::new(900, 1200),
+            logical_extent: b.size(),
+            scale: secondary_scale,
+            refresh_milli_hz: 60_000,
+            preferred: true,
+            ..Default::default()
+        },
+    ];
+    f._scene.set_size(a.united(b).size());
+    f.dispatcher
+        .mutate(|t| {
+            f.manager.set_display_manager(t, Some(&display));
+            f.manager.set_output_bounds(t, a.united(b));
+            assert!(initialize_virtual(
+                &display,
+                &mut models,
+                "mixed-scale-layer-popup",
+                &[],
+                t,
+                &input
+            ));
+        })
+        .unwrap();
+    assert!(f.outputs.remove(&f.server.handle(), f.output).unwrap());
+    let output_a = f
+        .outputs
+        .create(&f.server.handle(), models[0].clone(), f._main.event_loop());
+    let output_b = f
+        .outputs
+        .create(&f.server.handle(), models[1].clone(), f._main.event_loop());
+    let applied = display.applied().unwrap();
+    assert_eq!(applied.logical_displays.len(), 2);
+    let da = &applied.logical_displays[0];
+    let db = &applied.logical_displays[1];
+    assert!(da.primary && !db.primary);
+    assert_eq!(
+        (&da.wayland_name[..], da.bounds, da.scale),
+        ("Popup-A", a, OutputScale::default())
+    );
+    assert_eq!(
+        (&db.wayland_name[..], db.bounds, db.scale),
+        ("Popup-B", b, secondary_scale)
+    );
+    assert_eq!(applied.pixel_size(db, &db.id), Size::new(900, 1200));
+    assert_eq!(f.outputs.metrics(output_b).unwrap().scale, secondary_scale);
+    let check_two_outputs = || {
+        assert_eq!(display.applied().unwrap(), applied);
+        assert_eq!(f.manager.resting_work_area_for_output(a), a);
+        assert_eq!(f.manager.resting_work_area_for_output(b), b);
+        assert_eq!(
+            f.outputs.metrics(output_a).unwrap().display_id,
+            models[0].display_id
+        );
+        assert_eq!(
+            f.outputs.metrics(output_b).unwrap().display_id,
+            models[1].display_id
+        );
+    };
+    check_two_outputs();
+    let check_mapped = || {
+        let windows = f.manager.windows();
+        assert_eq!(windows.len(), 2);
+        let parent = windows
+            .iter()
+            .find(|w| w.role() == WindowRole::Layer)
+            .unwrap();
+        let child = windows.iter().find(|w| w.is_popup()).unwrap();
+        assert!(parent.is_visible() && child.is_visible());
+        assert_eq!(parent.layer_band(), LayerBand::Top);
+        assert_eq!(
+            parent.bounds(),
+            Rect::new(1440, 0, PARENT.width, PARENT.height)
+        );
+        assert_eq!(parent.content_bounds(), parent.bounds());
+        assert_eq!(
+            child.bounds(),
+            Rect::new(1480, 48, POPUP.width, POPUP.height)
+        );
+        assert!(b.contains_rect(child.bounds()));
+        assert_eq!(child.transient_parent().unwrap().id(), parent.id());
+        assert_eq!(f.manager.output_bounds_for_window(Some(parent)), b);
+        assert_eq!(f.manager.output_bounds_for_window(Some(child)), b);
+        let parent_root = parent.root_surface().expect("actual layer root");
+        let child_root = child.root_surface().expect("actual popup root");
+        assert_ne!(parent_root, child_root);
+        let wire_roots = f
+            .server
+            .with_state(|state| state.surface_resources.surfaces())
+            .unwrap();
+        assert_eq!(wire_roots.len(), 2);
+        assert!(wire_roots.contains(&parent_root) && wire_roots.contains(&child_root));
+        assert_eq!(
+            f.manager.shell_metadata(parent_root).unwrap().output_name,
+            "Popup-B"
+        );
+        f.dispatcher.read(|t| {
+            for (root, size) in [(parent_root, PARENT), (child_root, POPUP)] {
+                assert!(
+                    t.parent_surface(root).is_none(),
+                    "both are independent wl_surface roots"
+                );
+                let surface = t.surface(root).unwrap();
+                assert_eq!(surface.content_size(), size);
+                let buffer = surface.buffer().expect("committed real SHM");
+                assert!(buffer.capture_shm().is_some());
+                assert_eq!(buffer.size(), size);
+            }
+        });
+        (parent.clone(), child.clone())
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let peer = f.peer();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let qh = q.handle();
+        let mut s = State::default();
+        let co: wl_compositor::WlCompositor = globals.bind(&qh, 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let ls: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+        let wm: xdg_wm_base::XdgWmBase = globals.bind(&qh, 5..=5, ()).unwrap();
+        let mut outputs = BTreeMap::new();
+        for global in globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .filter(|g| g.interface == "wl_output")
+        {
+            let output: wl_output::WlOutput = globals.registry().bind(global.name, 4, &qh, ());
+            q.roundtrip(&mut s).unwrap();
+            assert!(
+                outputs
+                    .insert(
+                        s.output_names[&output.id().protocol_id()].clone(),
+                        (global.name, output)
+                    )
+                    .is_none()
+            );
+        }
+        assert_eq!(outputs.len(), 2);
+        let (global_a, _) = &outputs["Popup-A"];
+        let (global_b, selected_b) = &outputs["Popup-B"];
+        let checkpoint = |cycle, phase| {
+            tx.send((cycle, phase)).unwrap();
+            wait.recv().unwrap();
+        };
+        // Three fresh ordinary pairs share the same observed geometry, then
+        // exercise distinct parent lifetimes and the real output removal.
+        // There are no grab requests, simulated child input, or activation.
+        for cycle in 1..=3 {
+            s.configs.clear();
+            s.xdg_serials.clear();
+            s.popup_bounds.clear();
+            s.popup_done.clear();
+            assert!(s.closed.is_empty());
+            let parent = co.create_surface(&qh, ());
+            let role = ls.get_layer_surface(
+                &parent,
+                Some(selected_b),
+                shell::Layer::Top,
+                "ordinary-popup-parent".into(),
+                &qh,
+                (),
+            );
+            let role_id = role.id().protocol_id();
+            role.set_size(PARENT.width as u32, PARENT.height as u32);
+            role.set_anchor(layer::Anchor::Top | layer::Anchor::Right);
+            role.set_exclusive_zone(0);
+            role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+            parent.commit();
+            q.roundtrip(&mut s).unwrap();
+            let config = s.configs.pop().unwrap();
+            assert_eq!(
+                (config.0, config.2, config.3),
+                (role_id, PARENT.width as u32, PARENT.height as u32)
+            );
+            role.ack_configure(config.1);
+            let child = co.create_surface(&qh, ());
+            let xdg = wm.get_xdg_surface(&child, &qh, ());
+            let pos = wm.create_positioner(&qh, ());
+            pos.set_size(POPUP.width, POPUP.height);
+            pos.set_anchor_rect(140, 32, 20, 16);
+            pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+            pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+            pos.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::SlideX);
+            let popup = xdg.get_popup(None, &pos, &qh, ());
+            let popup_id = popup.id().protocol_id();
+            role.get_popup(&popup);
+            child.commit();
+            q.roundtrip(&mut s).unwrap();
+            assert!(
+                s.popup_bounds.is_empty() && s.xdg_serials.is_empty() && s.popup_done.is_empty()
+            );
+            let pb = buffer(&shm, &qh, PARENT.width, PARENT.height);
+            parent.attach(Some(&pb), 0, 0);
+            parent.commit();
+            q.roundtrip(&mut s).unwrap();
+            assert_eq!(s.popup_bounds, [RELATIVE]);
+            assert_eq!(s.xdg_serials.len(), 1);
+            xdg.ack_configure(s.xdg_serials.pop().unwrap());
+            let cb = buffer(&shm, &qh, POPUP.width, POPUP.height);
+            child.attach(Some(&cb), 0, 0);
+            child.commit();
+            q.roundtrip(&mut s).unwrap();
+            assert!(s.popup_done.is_empty() && s.closed.is_empty());
+            checkpoint(cycle, 1);
+
+            match cycle {
+                1 => {
+                    parent.attach(None, 0, 0);
+                    parent.commit();
+                }
+                2 => {
+                    role.destroy();
+                    parent.destroy();
+                }
+                3 => {} // the compositor-side test has removed live B
+                _ => unreachable!(),
+            }
+            q.roundtrip(&mut s).unwrap();
+            assert_eq!(
+                s.popup_done,
+                [popup_id],
+                "exact ordinary child dismissal receipt"
+            );
+            if cycle == 3 {
+                assert_eq!(s.closed, [role_id]);
+                let current = globals.contents().clone_list();
+                assert!(
+                    current
+                        .iter()
+                        .any(|g| g.interface == "wl_output" && g.name == *global_a)
+                );
+                assert!(
+                    !current
+                        .iter()
+                        .any(|g| g.interface == "wl_output" && g.name == *global_b)
+                );
+            } else {
+                assert!(s.closed.is_empty());
+            }
+            checkpoint(cycle, 2);
+            popup.destroy();
+            xdg.destroy();
+            child.destroy();
+            pos.destroy();
+            if cycle != 2 {
+                role.destroy();
+                parent.destroy();
+            }
+            pb.destroy();
+            cb.destroy();
+            q.roundtrip(&mut s).unwrap();
+            checkpoint(cycle, 3);
+        }
+    });
+
+    let a_id = DisplayId::new(&models[0].display_id);
+    let mut removed_hardware = display.hardware().unwrap();
+    removed_hardware.topology_generation += 1;
+    removed_hardware.displays.retain(|d| d.session_id == a_id);
+    let mut remaining = applied.clone();
+    remaining.topology_generation = removed_hardware.topology_generation;
+    remaining.revision = 1;
+    remaining.physical_displays = removed_hardware.displays.clone();
+    remaining.logical_displays.retain(|d| d.id == a_id);
+    remaining.placements.clear();
+    let check_remaining = || {
+        assert_eq!(
+            f.outputs.metrics(output_a).unwrap().display_id,
+            models[0].display_id
+        );
+        assert!(f.outputs.metrics(output_b).is_none());
+        assert_eq!(display.applied().unwrap(), remaining);
+        assert_eq!(f.manager.resting_work_area_for_output(a), a);
+        assert_eq!(f.manager.resting_work_area_for_output(b), Rect::default());
+        let areas = f.manager.output_areas();
+        assert_eq!(areas.len(), 1);
+        assert_eq!((&areas[0].name[..], areas[0].work_area), ("Popup-A", a));
+    };
+    for cycle in 1..=3 {
+        assert_eq!(f.recv(&rx), (cycle, 1));
+        let (parent, child) = check_mapped();
+        check_two_outputs();
+        if cycle == 3 {
+            f.dispatcher
+                .mutate(|t| {
+                    assert!(display.install_hardware(removed_hardware.clone(), None));
+                    assert!(display.install_applied(remaining.clone(), None));
+                    assert!(f.outputs.remove(&f.server.handle(), output_b).unwrap());
+                    t.set_output_views(vec![OutputView {
+                        id: models[0].display_id.clone(),
+                        bounds: a,
+                        scale: models[0].scale,
+                        wayland_name: models[0].name.clone(),
+                    }]);
+                    input.set_topology(t, &[a], a);
+                })
+                .unwrap();
+        }
+        go.send(()).unwrap();
+        assert_eq!(f.recv(&rx), (cycle, 2));
+        assert!(parent.is_retired() && child.is_retired());
+        assert!(f.manager.windows().is_empty());
+        if cycle == 3 {
+            check_remaining();
+        } else {
+            check_two_outputs();
+        }
+        go.send(()).unwrap();
+        assert_eq!(f.recv(&rx), (cycle, 3));
+        assert!(f.manager.windows().is_empty());
+        assert!(
+            f.server
+                .with_state(|state| state.surface_resources.surfaces())
+                .unwrap()
+                .is_empty()
+        );
+        if cycle == 3 {
+            check_remaining();
+        } else {
+            check_two_outputs();
+        }
+        go.send(()).unwrap();
+    }
+    client.join().unwrap();
 }
