@@ -218,6 +218,16 @@ impl DisplayConfigService {
                         );
                     }
                 });
+            // Publish one invalidation hint for each existing quiescent
+            // source-cache observation. The signal contains no geometry and
+            // does not create a second layout or revision owner.
+            let geometry_published = Signal::default();
+            let w = weak.clone();
+            let geometry_signal = geometry_published.connect(move |revision: u64| {
+                if let Some(this) = w.upgrade() {
+                    this.emit("UsableGeometryInvalidated", &(revision,));
+                }
+            });
             Self {
                 manager,
                 controller,
@@ -227,13 +237,13 @@ impl DisplayConfigService {
                 service_name: RefCell::default(),
                 object: RefCell::default(),
                 owner_changes: RefCell::default(),
-                _subscriptions: vec![changed, preview, operation, geometry_dirty],
+                _subscriptions: vec![changed, preview, operation, geometry_dirty, geometry_signal],
                 night_light: RefCell::default(),
                 read_hdr: RefCell::default(),
                 write_hdr: RefCell::default(),
                 geometry: RefCell::default(),
                 geometry_loop: Rc::downgrade(ev),
-                geometry_published: Signal::default(),
+                geometry_published,
                 #[cfg(test)]
                 geometry_prepare_calls: std::cell::Cell::new(0),
             }
@@ -321,8 +331,8 @@ impl DisplayConfigService {
         if let Some(hook) = hook {
             ev.remove_prepare_hook(hook);
         }
-        // Not a legacy StateChanged, nor a wire event in this internal slice.
-        // Run after the cache/guard update, never from a borrowed reflow.
+        // Not a legacy StateChanged. The existing cache observer emits the
+        // additive wire hint after the guard/update, never from reflow.
         self.geometry_published.emit(published_revision);
     }
 
@@ -839,6 +849,27 @@ impl WireService {
         self.dispatch(|service| Ok(wire::get_state(&service.manager, &service.controller)))
             .await
     }
+    #[zbus(out_args(
+        "instanceId",
+        "seatId",
+        "geometryRevision",
+        "topologyGeneration",
+        "appliedRevision",
+        "available",
+        "outputs"
+    ))]
+    async fn get_usable_geometry(
+        &self,
+    ) -> Result<(String, String, u64, u64, u64, bool, Vec<wire::UsableOutput>)> {
+        // Same read-only local dispatch as GetState. No layout, publication,
+        // authority change, extra wake or notification from this getter.
+        self.dispatch(|service| {
+            service
+                .geometry_snapshot()
+                .map(wire::usable_geometry_to_wire)
+        })
+        .await
+    }
     #[zbus(out_args("operationToken"))]
     async fn test_configuration(
         &self,
@@ -1073,6 +1104,11 @@ impl WireService {
     }
     #[zbus(signal)]
     async fn output_color_changed(emitter: &SignalEmitter<'_>, id: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn usable_geometry_invalidated(
+        emitter: &SignalEmitter<'_>,
+        geometryRevision: u64,
+    ) -> zbus::Result<()>;
     #[zbus(signal)]
     async fn state_changed(
         emitter: &SignalEmitter<'_>,

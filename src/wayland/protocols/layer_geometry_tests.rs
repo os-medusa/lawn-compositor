@@ -14,7 +14,10 @@ use crate::{
         display_types::{DisplayId, DisplayRotation},
     },
     input::{input_manager::InputManager, seat::Seat},
-    ipc::display_config_service::tests::GeometryPeer,
+    ipc::{
+        display_config_service::{GeometrySnapshot, tests::GeometryPeer},
+        display_dbus_types::UsableGeometry,
+    },
     scene::scene::Scene,
 };
 
@@ -132,6 +135,65 @@ impl Fixture {
     }
 }
 
+fn assert_geometry_wire(wire: &UsableGeometry, expected: &GeometrySnapshot) {
+    assert_eq!(wire.2, expected.revision);
+    let Some(ready) = expected.ready.as_ref() else {
+        assert!(!wire.5);
+        assert!(wire.0.is_empty() && wire.1.is_empty());
+        assert_eq!((wire.3, wire.4), (0, 0));
+        assert!(wire.6.is_empty());
+        return;
+    };
+    assert!(wire.5, "even a positively settled empty list is available");
+    assert_eq!(
+        (&wire.0, &wire.1, wire.3, wire.4),
+        (
+            &ready.instance,
+            &ready.seat,
+            ready.topology_generation,
+            ready.applied_revision
+        )
+    );
+    assert_eq!(wire.6.len(), ready.outputs.len());
+    for ((incarnation, logical), row) in wire.6.iter().zip(&ready.outputs) {
+        assert_eq!(*incarnation, row.output.incarnation());
+        assert!(*incarnation != 0);
+        let value = &row.logical;
+        assert_eq!(logical.0, value.id.value());
+        assert_eq!(logical.1, value.wayland_name);
+        assert_eq!(
+            logical.2,
+            value
+                .destinations
+                .iter()
+                .map(|id| id.value().to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            (logical.3, logical.4, logical.5, logical.6),
+            (
+                value.bounds.x(),
+                value.bounds.y(),
+                value.bounds.width(),
+                value.bounds.height()
+            )
+        );
+        assert_eq!(
+            (logical.7, logical.8, logical.9, logical.10),
+            (
+                value.work_area.x(),
+                value.work_area.y(),
+                value.work_area.width(),
+                value.work_area.height()
+            )
+        );
+        assert_eq!(
+            (logical.11, logical.12, logical.13),
+            (value.scale.numerator(), value.rotation.raw(), value.primary)
+        );
+    }
+}
+
 fn attach_publication(f: &Fixture) -> (GeometryPeer, Rc<RefCell<Vec<u64>>>, Subscription) {
     let peer = GeometryPeer::new(f.main.event_loop(), f.display.clone());
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -142,6 +204,13 @@ fn attach_publication(f: &Fixture) -> (GeometryPeer, Rc<RefCell<Vec<u64>>>, Subs
     let missing = peer.service.geometry_snapshot().unwrap();
     assert!(missing.ready.is_none());
     assert_eq!(peer.prepare_state(), (false, 0));
+    let (missing_wire, invalidated, changed) = peer.read_geometry(peer.subscribe());
+    assert_geometry_wire(&missing_wire, &missing);
+    assert!(invalidated.is_empty() && changed.is_empty());
+    assert_eq!(peer.prepare_state(), (false, 0));
+    // The peer observes the actual public signal by subscribing before
+    // attachment, independently of the in-process observation callback.
+    let stream = peer.subscribe();
     peer.service.attach_geometry_observation(f.observation());
     let pending = peer.service.geometry_snapshot().unwrap();
     assert!(pending.ready.is_none());
@@ -152,6 +221,10 @@ fn attach_publication(f: &Fixture) -> (GeometryPeer, Rc<RefCell<Vec<u64>>>, Subs
     assert!(ready.ready.is_some());
     assert!(ready.revision > pending.revision);
     assert_eq!(&*events.borrow(), &[ready.revision]);
+    let (wire, invalidated, changed) = peer.read_geometry(stream);
+    assert_geometry_wire(&wire, &ready);
+    assert_eq!(invalidated, [ready.revision]);
+    assert!(changed.is_empty());
     assert_eq!(peer.prepare_state(), (false, 1));
     (peer, events, subscription)
 }
@@ -167,12 +240,18 @@ fn geometry_publication_is_pure_coalesced_and_retries_only_pending_source() {
     // unavailable row at the old Ready revision. Reading posts nothing and
     // does not execute unrelated deferred source work.
     let deferred = Rc::new(Cell::new(false));
+    let stream = peer.subscribe();
     f.dispatcher
         .mutate(|_| {
             let deferred_edit = deferred.clone();
             f.dispatcher
                 .mutate_when_idle(move |_| deferred_edit.set(true));
             assert!(peer.service.geometry_snapshot().is_err());
+            assert!(matches!(
+                peer.geometry_reply(),
+                Err(zbus::Error::MethodError(name, _, _))
+                    if name.as_str() == "org.freedesktop.DBus.Error.Failed"
+            ));
             assert!(!deferred.get());
             assert_eq!(peer.prepare_state(), (false, 1));
             assert_eq!(f.manager.layer_zone_install_id(), before_token);
@@ -180,6 +259,11 @@ fn geometry_publication_is_pure_coalesced_and_retries_only_pending_source() {
         .unwrap();
     assert!(deferred.get());
     assert_eq!(peer.service.geometry_snapshot().unwrap(), initial);
+    // An unrelated busy interval need not emit a hint: a client retry on
+    // its own next turn can recover exactly the same ready revision.
+    let (retry, invalidated, changed) = peer.read_geometry(stream);
+    assert_geometry_wire(&retry, &initial);
+    assert!(invalidated.is_empty() && changed.is_empty());
 
     // The actual owner may renew its equal aggregate and view traversal can
     // reorder without changing logical rows. A pure metric non-geometry
@@ -202,6 +286,10 @@ fn geometry_publication_is_pure_coalesced_and_retries_only_pending_source() {
     }
     assert_eq!(peer.prepare_state(), (false, 1));
     assert_eq!(&*events.borrow(), &[initial.revision]);
+    let (unchanged_wire, invalidated, changed) = peer.read_geometry(peer.subscribe());
+    assert_geometry_wire(&unchanged_wire, &initial);
+    assert!(invalidated.is_empty() && changed.is_empty());
+    assert_eq!(peer.prepare_state(), (false, 1));
 
     // An independent equal install invalidates even though old WM changed
     // signals were silent. A nested prepare during the actual borrow must
@@ -345,6 +433,7 @@ fn geometry_publication_first_known_empty_requires_actual_applied_and_layer_inst
             assert!(manager.layer_zone_install_id().is_none());
         }
         assert!(!dispatcher.read(SurfaceHierarchy::have_output_views));
+        let initial_geometry_stream = peer.subscribe();
         let mut models: [Output; 0] = [];
         dispatcher
             .mutate(|t| {
@@ -386,6 +475,12 @@ fn geometry_publication_first_known_empty_requires_actual_applied_and_layer_inst
             "first known empty views must permit actual owner settlement (late registry={late_registry})"
         );
         assert!(manager.layer_zone_install_id().is_some());
+        let (empty_wire, geometry_hints, state_changes) =
+            peer.read_geometry(initial_geometry_stream);
+        assert_geometry_wire(&empty_wire, &empty);
+        assert!(empty_wire.5 && empty_wire.6.is_empty());
+        assert_eq!(geometry_hints, [empty.revision]);
+        assert_eq!(state_changes.len(), 2);
         assert_eq!(events.borrow().last().copied(), Some(empty.revision));
         assert!(!peer.prepare_state().0);
         let calls = peer.prepare_state().1;
@@ -411,6 +506,7 @@ fn geometry_publication_first_known_empty_requires_actual_applied_and_layer_inst
         .unwrap();
     create_layer_shell_global(&server, &manager).unwrap();
     let peer = GeometryPeer::new(main.event_loop(), display.clone());
+    let hardware_only_stream = peer.subscribe();
     peer.service.attach_geometry_observation(
         server
             .with_state(|s| s.layer_geometry_observation())
@@ -464,7 +560,12 @@ fn geometry_publication_first_known_empty_requires_actual_applied_and_layer_inst
     drop((repaint, visibility));
     main.event_loop().dispatch().unwrap();
     assert!(display.applied().is_none());
-    assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+    let unknown = peer.service.geometry_snapshot().unwrap();
+    assert!(unknown.ready.is_none());
+    let (unknown_wire, geometry_hints, state_changes) = peer.read_geometry(hardware_only_stream);
+    assert_geometry_wire(&unknown_wire, &unknown);
+    assert_eq!(geometry_hints, [unknown.revision]);
+    assert_eq!(state_changes.len(), 1);
     assert!(manager.layer_zone_install_id().is_none());
     assert!(!peer.prepare_state().0);
 }
@@ -480,6 +581,7 @@ fn geometry_publication_restores_retained_receipt_after_view_only_mismatch() {
     // Neither the actual wl_output registry nor the applied state changed.
     // The hierarchy view alone temporarily loses its exact name proof.
     mismatched[1].wayland_name = "wrong-view-name".into();
+    let mismatch_stream = peer.subscribe();
     f.dispatcher
         .mutate(|t| assert!(t.set_output_views(mismatched)))
         .unwrap();
@@ -489,7 +591,12 @@ fn geometry_publication_restores_retained_receipt_after_view_only_mismatch() {
     assert!(unavailable.ready.is_none());
     assert!(unavailable.revision > initial.revision);
     assert_eq!(f.manager.layer_zone_install_id(), install);
+    let (unavailable_wire, geometry_hints, state_changes) = peer.read_geometry(mismatch_stream);
+    assert_geometry_wire(&unavailable_wire, &unavailable);
+    assert_eq!(geometry_hints, [unavailable.revision]);
+    assert!(state_changes.is_empty());
     assert!(!peer.prepare_state().0);
+    let restore_stream = peer.subscribe();
 
     // This is not a new output or changed reservation. The live coherent
     // view proves the still-retained actual layer installation again.
@@ -507,6 +614,10 @@ fn geometry_publication_restores_retained_receipt_after_view_only_mismatch() {
     assert_eq!(restored.ready, initial.ready);
     assert!(restored.revision > pending.revision);
     assert_eq!(f.manager.layer_zone_install_id(), install);
+    let (restored_wire, geometry_hints, state_changes) = peer.read_geometry(restore_stream);
+    assert_geometry_wire(&restored_wire, &restored);
+    assert_eq!(geometry_hints, [restored.revision]);
+    assert!(state_changes.is_empty());
     assert_eq!(
         &*events.borrow(),
         &[initial.revision, unavailable.revision, restored.revision]
@@ -578,10 +689,17 @@ fn geometry_publication_legacy_base_and_equal_name_incarnation_are_current() {
     assert!(!peer.prepare_state().0);
     // Explicit real owner reflow in this artificial registry-only case,
     // not a claim that native topology with unchanged views triggers one.
+    let successor_stream = peer.subscribe();
     f.actual_reflow();
     f.main.event_loop().dispatch().unwrap();
     let successor = peer.service.geometry_snapshot().unwrap();
     assert!(successor.revision > unknown.revision);
+    let (successor_wire, geometry_hints, state_changes) = peer.read_geometry(successor_stream);
+    assert_geometry_wire(&successor_wire, &successor);
+    assert_eq!(geometry_hints, [successor.revision]);
+    assert!(state_changes.is_empty());
+    assert_eq!(successor_wire.6[1].0, replacement.incarnation());
+    assert_ne!(successor_wire.6[1].0, f.globals[1].incarnation());
     let successor = successor.ready.unwrap();
     let original = initial.ready.unwrap();
     assert_eq!(successor.applied_revision, original.applied_revision);
@@ -638,6 +756,7 @@ fn geometry_publication_uses_exact_display_and_weak_layer_owner() {
     // existing DisplayConfig service and loop alive for observation.
     let ev = f.main.event_loop().clone();
     let old = peer.service.geometry_snapshot().unwrap().revision;
+    let withdrawal_stream = peer.subscribe();
     drop(f);
     assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
     ev.dispatch().unwrap();
@@ -645,6 +764,10 @@ fn geometry_publication_uses_exact_display_and_weak_layer_owner() {
     assert!(withdrawn.ready.is_none());
     assert!(withdrawn.revision > old);
     assert_eq!(events.borrow().last().copied(), Some(withdrawn.revision));
+    let (withdrawn_wire, geometry_hints, state_changes) = peer.read_geometry(withdrawal_stream);
+    assert_geometry_wire(&withdrawn_wire, &withdrawn);
+    assert_eq!(geometry_hints, [withdrawn.revision]);
+    assert!(state_changes.is_empty());
     assert!(!peer.prepare_state().0);
 }
 
@@ -738,6 +861,7 @@ fn retained_global_metadata_and_actual_same_name_replacement() {
     let install = f.manager.layer_zone_install_id();
     let mut old_id = DisplayId::new(&f.models[1].display_id);
     let hdr_stream = peer.subscribe();
+    let hdr_geometry_stream = peer.subscribe();
     f.display.record_hdr_preference(&old_id, true);
     let after_hdr = observation
         .current()
@@ -750,6 +874,10 @@ fn retained_global_metadata_and_actual_same_name_replacement() {
     let hdr_publication = peer.service.geometry_snapshot().unwrap();
     assert_eq!(hdr_publication.revision, original_publication.revision);
     assert_eq!(hdr_publication.ready, Some(after_hdr.clone()));
+    let (hdr_wire, geometry_hints, wire_state_changes) = peer.read_geometry(hdr_geometry_stream);
+    assert_geometry_wire(&hdr_wire, &hdr_publication);
+    assert!(geometry_hints.is_empty());
+    assert_eq!(wire_state_changes, state_changes);
     assert_eq!(&*geometry_events.borrow(), &[original_publication.revision]);
     assert_eq!(peer.prepare_state(), (false, 1));
 
@@ -860,6 +988,7 @@ fn retained_global_metadata_and_actual_same_name_replacement() {
     applied.placements[0].display = successor.clone();
     f.models[1].display_id = successor.value().to_owned();
     let old_global = f.globals[1];
+    let replacement_stream = peer.subscribe();
     let current_global = f
         .dispatcher
         .mutate(|t| {
@@ -886,6 +1015,12 @@ fn retained_global_metadata_and_actual_same_name_replacement() {
     let replacement = peer.service.geometry_snapshot().unwrap();
     assert!(replacement.revision > rotation_publication.revision);
     assert_eq!(replacement.ready, Some(settled));
+    let (replacement_wire, invalidated, state_changes) = peer.read_geometry(replacement_stream);
+    assert_geometry_wire(&replacement_wire, &replacement);
+    assert_eq!(replacement_wire.6[1].0, current_global.incarnation());
+    assert_ne!(replacement_wire.6[1].0, old_global.incarnation());
+    assert_eq!(invalidated, [replacement.revision]);
+    assert_eq!(state_changes.len(), 2);
     assert_eq!(
         geometry_events.borrow().last().copied(),
         Some(replacement.revision)
@@ -897,6 +1032,7 @@ fn retained_global_metadata_and_actual_same_name_replacement() {
 fn deferred_view_publication_settles_and_mirror_has_one_current_output() {
     let mut f = Fixture::new(false);
     let observation = f.observation();
+    let (peer, _events, _subscription) = attach_publication(&f);
     assert!(observation.current().is_some());
     let mut applied = f.display.applied().unwrap();
     applied.revision += 1;
@@ -924,6 +1060,10 @@ fn deferred_view_publication_settles_and_mirror_has_one_current_output() {
         .expect("existing view notification drove actual settlement");
     assert_eq!(current.outputs[1].logical.bounds, new_bounds);
     assert_eq!(current.outputs[1].logical.work_area, new_bounds);
+    f.main.event_loop().dispatch().unwrap();
+    let independent = peer.service.geometry_snapshot().unwrap();
+    assert_eq!(independent.ready, Some(current));
+    let mirror_stream = peer.subscribe();
 
     let mut mirrored = f.display.applied().unwrap();
     mirrored.revision += 1;
@@ -945,6 +1085,17 @@ fn deferred_view_publication_settles_and_mirror_has_one_current_output() {
     assert_eq!(current.outputs.len(), 1);
     assert_eq!(current.outputs[0].logical.destinations.len(), 2);
     assert_eq!(current.outputs[0].output, f.globals[0]);
+    f.main.event_loop().dispatch().unwrap();
+    let mirrored = peer.service.geometry_snapshot().unwrap();
+    assert!(mirrored.revision > independent.revision);
+    assert_eq!(mirrored.ready, Some(current));
+    let (mirror_wire, geometry_hints, state_changes) = peer.read_geometry(mirror_stream);
+    assert_geometry_wire(&mirror_wire, &mirrored);
+    assert_eq!(mirror_wire.6.len(), 1);
+    assert_eq!(mirror_wire.6[0].1.2.len(), 2);
+    assert_eq!(mirror_wire.6[0].0, f.globals[0].incarnation());
+    assert_eq!(geometry_hints, [mirrored.revision]);
+    assert_eq!(state_changes.len(), 1);
 }
 
 #[test]
@@ -995,7 +1146,11 @@ fn extra_active_globals_and_retained_recovery_globals_are_unknown() {
     let recovery_unknown = peer.service.geometry_snapshot().unwrap();
     assert!(recovery_unknown.ready.is_none());
     assert!(recovery_unknown.revision > recovered.revision);
+    let (unknown_wire, invalidated, _) = peer.read_geometry(peer.subscribe());
+    assert_geometry_wire(&unknown_wire, &recovery_unknown);
+    assert!(invalidated.is_empty());
     assert!(!peer.prepare_state().0);
+    let empty_stream = peer.subscribe();
     for global in f.globals {
         assert!(f.outputs.remove(&f.server.handle(), global).unwrap());
     }
@@ -1007,6 +1162,11 @@ fn extra_active_globals_and_retained_recovery_globals_are_unknown() {
     let settled_empty = peer.service.geometry_snapshot().unwrap();
     assert_eq!(settled_empty.ready, Some(empty));
     assert!(settled_empty.revision > recovery_unknown.revision);
+    let (empty_wire, invalidated, state_changes) = peer.read_geometry(empty_stream);
+    assert_geometry_wire(&empty_wire, &settled_empty);
+    assert!(empty_wire.5 && empty_wire.6.is_empty());
+    assert_eq!(invalidated, [settled_empty.revision]);
+    assert!(state_changes.is_empty());
     assert_eq!(
         events.borrow().last().copied(),
         Some(settled_empty.revision)
@@ -1139,6 +1299,7 @@ fn settled_geometry_observes_actual_mapped_layer_reservation() {
     let (old_state, old_events) = peer.read_state(peer.subscribe());
     assert!(old_events.is_empty());
     let configure_stream = peer.subscribe();
+    let configure_geometry_stream = peer.subscribe();
     create_compositor_global(&f.server.handle());
     create_shm_global(&f.server.handle());
     let (server_socket, client_socket) = UnixStream::pair().unwrap();
@@ -1231,8 +1392,13 @@ fn settled_geometry_observes_actual_mapped_layer_reservation() {
     let (configured_state, configured_events) = peer.read_state(configure_stream);
     assert_eq!(configured_state, old_state);
     assert!(configured_events.is_empty());
+    let (configured_wire, configured_hints, configured_changes) =
+        peer.read_geometry(configure_geometry_stream);
+    assert_geometry_wire(&configured_wire, &initial_publication);
+    assert!(configured_hints.is_empty() && configured_changes.is_empty());
     assert_eq!(&*publish_events.borrow(), &[initial_publication.revision]);
     let map_stream = peer.subscribe();
+    let mapped_geometry_stream = peer.subscribe();
     go.send(()).unwrap();
     assert_eq!(receive(), 2);
     let reserved = observation
@@ -1248,29 +1414,64 @@ fn settled_geometry_observes_actual_mapped_layer_reservation() {
     let pending_map = peer.service.geometry_snapshot().unwrap();
     assert!(pending_map.ready.is_none());
     assert!(pending_map.revision > initial_publication.revision);
+    // Hold an unrelated source-tree borrow while dispatching the real peer
+    // method. The pending revision is explicitly unavailable, never the old
+    // settled rows. No new geometry publication from this getter.
+    let pending_stream = peer.subscribe();
+    f.dispatcher
+        .mutate(|_| {
+            let (pending_wire, hints, changed) = peer.read_geometry(pending_stream);
+            assert_geometry_wire(&pending_wire, &pending_map);
+            assert!(hints.is_empty() && changed.is_empty());
+            assert_eq!(&*publish_events.borrow(), &[initial_publication.revision]);
+            assert!(peer.prepare_state().0);
+        })
+        .unwrap();
+    f.main.event_loop().dispatch().unwrap();
     let (mapped_state, mapped_events) = peer.read_state(map_stream);
     assert_eq!(mapped_state, old_state);
     assert!(mapped_events.is_empty());
     let mapped = peer.service.geometry_snapshot().unwrap();
     assert!(mapped.revision > pending_map.revision);
     assert_eq!(mapped.ready, Some(reserved));
+    let (mapped_wire, hints, changes) = peer.read_geometry(mapped_geometry_stream);
+    assert_geometry_wire(&mapped_wire, &mapped);
+    assert_eq!(hints, [mapped.revision]);
+    assert!(changes.is_empty());
+    assert_eq!(
+        (
+            mapped_wire.6[1].1.7,
+            mapped_wire.6[1].1.8,
+            mapped_wire.6[1].1.9,
+            mapped_wire.6[1].1.10
+        ),
+        (1000, 0, 600, 760)
+    );
+    assert_eq!(mapped_wire.6[1].1.11, 180);
     assert_eq!(
         &*publish_events.borrow(),
         &[initial_publication.revision, mapped.revision]
     );
     let unmap_stream = peer.subscribe();
+    let unmapped_geometry_stream = peer.subscribe();
     go.send(()).unwrap();
     assert_eq!(receive(), 3);
     assert_eq!(observation.current(), Some(initial.clone()));
     let pending_unmap = peer.service.geometry_snapshot().unwrap();
     assert!(pending_unmap.ready.is_none());
     assert!(pending_unmap.revision > mapped.revision);
+    f.main.event_loop().dispatch().unwrap();
     let (unmapped_state, unmapped_events) = peer.read_state(unmap_stream);
     assert_eq!(unmapped_state, old_state);
     assert!(unmapped_events.is_empty());
     let unmapped = peer.service.geometry_snapshot().unwrap();
     assert!(unmapped.revision > pending_unmap.revision);
     assert_eq!(unmapped.ready, Some(initial));
+    let (unmapped_wire, hints, changes) = peer.read_geometry(unmapped_geometry_stream);
+    assert_geometry_wire(&unmapped_wire, &unmapped);
+    assert_eq!(hints, [unmapped.revision]);
+    assert!(changes.is_empty());
+    assert_eq!(unmapped_wire.6[1].0, mapped_wire.6[1].0);
     assert_eq!(
         &*publish_events.borrow(),
         &[

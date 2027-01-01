@@ -74,6 +74,8 @@ DisplayConfig source XML was not present in the pinned compositor source;
 the live Rust D-Bus API is introspectable, not replaced by a guessed XML.
 Lawn now publishes its native display service as `ru.medusium.lawn.DisplayConfig`,
 interface `ru.medusium.lawn.DisplayConfig1`, object `/ru/medusium/lawn/DisplayConfig`.
+The additive read-only [usable output geometry observation](usable-output-geometry.md)
+uses the same service, independently of the applied configuration.
 Confirmed display settings live only in
 `${XDG_CONFIG_HOME:-$HOME/.config}/medusium/ru.medusium.lawn.DisplayConfig.json`;
 Lawn does not load, migrate, or update the Cutefish display settings file.

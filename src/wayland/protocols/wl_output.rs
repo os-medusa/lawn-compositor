@@ -47,6 +47,13 @@ const REMOVED_LIFETIME: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OutputId(u64);
+impl OutputId {
+    /// Read-only incarnation within this compositor/output registry. This is
+    /// neither a wl_registry advertised name nor a client object ID.
+    pub(crate) fn incarnation(self) -> u64 {
+        self.0
+    }
+}
 #[derive(Clone, Copy)]
 pub struct OutputData(OutputId);
 struct Binding {

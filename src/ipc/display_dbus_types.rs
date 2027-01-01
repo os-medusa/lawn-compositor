@@ -53,6 +53,13 @@ pub type LogicalDisplay = (
     u32,
     bool,
 );
+/// Existing logical wire row, qualified as resting work area, plus the
+/// actual live output object's opaque compositor-scoped incarnation.
+pub type UsableOutput = (u64, LogicalDisplay);
+/// Instance, seat, geometry revision, topology generation, applied revision,
+/// availability, rows. Unavailable uses empty correlation/rows; true empty
+/// is available with no outputs. Never a configuration request or authority.
+pub type UsableGeometry = (String, String, u64, u64, u64, bool, Vec<UsableOutput>);
 pub type DisplayRequest = (String, bool, RequestedMode, u32, u32);
 pub type Placement = (String, String, u32, i32);
 pub type HdrState = (String, bool, bool, bool, String, String);
@@ -197,32 +204,59 @@ pub fn physical_to_wire(displays: &[native::DisplaySnapshot]) -> Vec<PhysicalDis
         })
         .collect()
 }
+fn logical_row(value: &native::LogicalDisplay) -> LogicalDisplay {
+    (
+        value.id.value().into(),
+        value.wayland_name.clone(),
+        value
+            .destinations
+            .iter()
+            .map(|id| id.value().to_string())
+            .collect(),
+        value.bounds.x(),
+        value.bounds.y(),
+        value.bounds.width(),
+        value.bounds.height(),
+        value.work_area.x(),
+        value.work_area.y(),
+        value.work_area.width(),
+        value.work_area.height(),
+        value.scale.numerator(),
+        value.rotation.raw(),
+        value.primary,
+    )
+}
 pub fn logical_to_wire(displays: &[native::LogicalDisplay]) -> Vec<LogicalDisplay> {
-    displays
+    displays.iter().map(logical_row).collect()
+}
+pub(crate) fn usable_geometry_to_wire(
+    snapshot: super::display_config_service::GeometrySnapshot,
+) -> UsableGeometry {
+    let Some(ready) = snapshot.ready else {
+        return (
+            String::new(),
+            String::new(),
+            snapshot.revision,
+            0,
+            0,
+            false,
+            vec![],
+        );
+    };
+    let outputs = ready
+        .outputs
         .iter()
-        .map(|value| {
-            (
-                value.id.value().into(),
-                value.wayland_name.clone(),
-                value
-                    .destinations
-                    .iter()
-                    .map(|id| id.value().to_string())
-                    .collect(),
-                value.bounds.x(),
-                value.bounds.y(),
-                value.bounds.width(),
-                value.bounds.height(),
-                value.work_area.x(),
-                value.work_area.y(),
-                value.work_area.width(),
-                value.work_area.height(),
-                value.scale.numerator(),
-                value.rotation.raw(),
-                value.primary,
-            )
-        })
-        .collect()
+        .map(|row| (row.output.incarnation(), logical_row(&row.logical)))
+        .collect();
+    (
+        ready.instance,
+        ready.seat,
+        snapshot.revision,
+        ready.topology_generation,
+        ready.applied_revision,
+        true,
+        outputs,
+    )
 }
 pub fn placements_to_wire(placements: &[native::DisplayPlacement]) -> Vec<Placement> {
     placements

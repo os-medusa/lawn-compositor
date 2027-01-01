@@ -178,13 +178,118 @@ impl GeometryPeer {
         }
     }
     pub(crate) fn subscribe(&self) -> zbus::MessageStream {
-        zbus::MessageStream::from(self.client.native())
+        // Activating a local receiver does not order prior server sends with
+        // delivery by the client's asynchronous reader. Establish a lower
+        // bound on this same connection with a test-peer-only roundtrip,
+        // before the owner thread performs the action under observation.
+        // Ready is served by zbus, not the native compositor event loop; do
+        // not dispatch that loop or inadvertently settle pending geometry.
+        let conn = self.client.native();
+        let mut stream = zbus::MessageStream::from(conn);
+        async_io::block_on(futures_lite::future::race(
+            async {
+                let reply = conn
+                    .call_method(
+                        Some(":1.10"),
+                        "/org/lawn/Ready",
+                        Some("org.lawn.Ready"),
+                        "Ping",
+                        &(),
+                    )
+                    .await
+                    .expect("geometry observation barrier");
+                assert!(reply.body().deserialize::<bool>().unwrap());
+                // Channel::Reader forwards Message objects without assigning
+                // recv_position. Match the reply to our unique call instead.
+                let boundary = reply.header().reply_serial().expect("barrier reply serial");
+                loop {
+                    let message = stream.next().await.expect("live barrier stream").unwrap();
+                    let header = message.header();
+                    if header.message_type() == zbus::message::Type::MethodReturn
+                        && header.reply_serial() == Some(boundary)
+                    {
+                        break;
+                    }
+                }
+            },
+            async {
+                async_io::Timer::after(Duration::from_secs(8)).await;
+                panic!("geometry observation barrier timeout");
+            },
+        ));
+        stream
     }
     pub(crate) fn prepare_state(&self) -> (bool, usize) {
         (
             self.service.geometry.borrow().prepare.is_some(),
             self.service.geometry_prepare_calls.get(),
         )
+    }
+    pub(crate) fn read_geometry(
+        &self,
+        mut stream: zbus::MessageStream,
+    ) -> (wire::UsableGeometry, Vec<u64>, Vec<(u64, u64)>) {
+        let client = self.client.clone();
+        run_peer(&self.ev, async move {
+            let reply = client
+                .native()
+                .call_method(
+                    Some(":1.10"),
+                    PATH,
+                    Some(INTERFACE),
+                    "GetUsableGeometry",
+                    &(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                reply.body().signature().to_string_no_parens(),
+                "sstttba(t(ssasiiiiiiiiuub))"
+            );
+            let geometry = reply.body().deserialize::<wire::UsableGeometry>().unwrap();
+            let serial = reply.header().reply_serial();
+            let mut invalidated = vec![];
+            let mut state_changed = vec![];
+            loop {
+                let message = stream.next().await.expect("live D-Bus stream").unwrap();
+                let h = message.header();
+                if h.message_type() == zbus::message::Type::Signal
+                    && let Some(member) = h.member()
+                {
+                    match member.as_str() {
+                        "UsableGeometryInvalidated" => {
+                            assert_eq!(message.body().signature().to_string_no_parens(), "t");
+                            invalidated.push(message.body().deserialize::<(u64,)>().unwrap().0);
+                        }
+                        "StateChanged" => {
+                            state_changed.push(message.body().deserialize::<(u64, u64)>().unwrap());
+                        }
+                        _ => {}
+                    }
+                }
+                if h.message_type() == zbus::message::Type::MethodReturn
+                    && h.reply_serial() == serial
+                {
+                    break;
+                }
+            }
+            (geometry, invalidated, state_changed)
+        })
+    }
+    pub(crate) fn geometry_reply(&self) -> zbus::Result<zbus::Message> {
+        let client = self.client.clone();
+        run_peer(&self.ev, async move {
+            client
+                .native()
+                .call_method(
+                    Some(":1.10"),
+                    PATH,
+                    Some(INTERFACE),
+                    "GetUsableGeometry",
+                    &(),
+                )
+                .await
+        })
     }
     pub(crate) fn read_state(&self, mut stream: zbus::MessageStream) -> (Vec<u8>, Vec<(u64, u64)>) {
         let client = self.client.clone();
@@ -834,24 +939,76 @@ fn source_docked_without_available_external_or_applied_state() {
 fn source_service_reply_signature_and_introspection() {
     let f = Fixture::new();
     let client = f.client.clone();
-    let (sig, xml) = f.run(async move {
+    let (sig, geometry_sig, unknown, xml) = f.run(async move {
         let reply = client
             .native()
             .call_method(Some(":1.10"), PATH, Some(INTERFACE), "GetState", &())
             .await
             .unwrap();
         let sig = reply.body().signature().to_string_no_parens();
+        let geometry = client
+            .native()
+            .call_method(
+                Some(":1.10"),
+                PATH,
+                Some(INTERFACE),
+                "GetUsableGeometry",
+                &(),
+            )
+            .await
+            .unwrap();
+        let geometry_sig = geometry.body().signature().to_string_no_parens();
+        let unknown = geometry
+            .body()
+            .deserialize::<wire::UsableGeometry>()
+            .unwrap();
         let xml = client
             .proxy(":1.10", PATH, INTERFACE)
             .introspect()
             .await
             .unwrap();
-        (sig, xml)
+        (sig, geometry_sig, unknown, xml)
     });
     assert_eq!(
         sig,
         "sstta(sssssssasssiiuuua(iiiiiiubbs))a(ssasiiiiiiiiuub)a(ssui)st"
     );
+    assert_eq!(geometry_sig, "sstttba(t(ssasiiiiiiiiuub))");
+    assert_eq!((&unknown.0, &unknown.1), (&String::new(), &String::new()));
+    assert!(unknown.2 > 0);
+    assert_eq!((unknown.3, unknown.4, unknown.5), (0, 0, false));
+    assert!(unknown.6.is_empty());
+    let method = xml
+        .split("<method name=\"GetUsableGeometry\">")
+        .nth(1)
+        .expect("additive geometry method")
+        .split("</method>")
+        .next()
+        .unwrap();
+    for name in [
+        "instanceId",
+        "seatId",
+        "geometryRevision",
+        "topologyGeneration",
+        "appliedRevision",
+        "available",
+        "outputs",
+    ] {
+        assert!(
+            method.contains(&format!("name=\"{name}\"")),
+            "{name}: {method}"
+        );
+    }
+    let signal = xml
+        .split("<signal name=\"UsableGeometryInvalidated\">")
+        .nth(1)
+        .expect("additive invalidation signal")
+        .split("</signal>")
+        .next()
+        .unwrap();
+    assert!(signal.contains("name=\"geometryRevision\""));
+    assert!(signal.contains("type=\"t\""));
+    assert!(xml.contains("<signal name=\"StateChanged\">"));
     for name in [
         "displays",
         "operationToken",
