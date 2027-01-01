@@ -7,6 +7,7 @@ pub mod cursor_shape;
 pub mod cutefish_shell;
 pub mod data_control;
 pub mod dbus_address;
+pub mod display_instance;
 pub mod dmabuf_feedback_manager;
 pub mod dmabuf_scanout_policy;
 pub mod ext_background_effect;

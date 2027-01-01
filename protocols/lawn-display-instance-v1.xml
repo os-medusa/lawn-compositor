@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lawn_display_instance_v1">
+  <copyright>SPDX-License-Identifier: BSD-3-Clause</copyright>
+  <interface name="lawn_display_instance_v1" version="1">
+    <description summary="public advisory display instance correlation">
+      A read-only observation of the native desktop compositor instance and
+      seat label, using the same public correlation fields as DisplayConfig1.
+      One identity event is sent when the object is bound. The event does
+      not change during this global's lifetime.
+
+      The fields are not credentials, authentication, session admission,
+      role grants, output identity, visibility, or presentation receipts.
+      A matching value from another transport is only an advisory
+      correlation, not proof that the other party has any authority.
+      Invalidate the observation on global removal, connection loss or
+      independent display service owner/context changes.
+    </description>
+    <request name="destroy" type="destructor">
+      <description summary="release the observation object"/>
+    </request>
+    <event name="identity">
+      <description summary="one immutable public correlation tuple">
+        Both fields belong to the compositor's existing native desktop
+        display owner. The instance label is process-lifetime correlation,
+        not a persistent host identifier. The seat label is the existing
+        DisplayConfig seat correlation label, not a client-side wl_seat ID.
+        The event is not a statement about the session lock or readiness.
+      </description>
+      <arg name="instance_id" type="string"/>
+      <arg name="seat_id" type="string"/>
+    </event>
+  </interface>
+</protocol>

@@ -22,6 +22,7 @@ use crate::{
     },
     render::color_transform::ColorTransform,
     shell::screenshot::native_runtime::NativeScreenshotRuntime,
+    wayland::protocols::{ProtocolState, display_instance::create_display_instance_global},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -88,6 +89,7 @@ impl Runtime {
 /// capture, output bindings, controller and libseat/DRM resources retire while
 /// their scene and Wayland state still exist.
 pub struct NativeShell {
+    display_instance: Option<wayland_server::backend::GlobalId>,
     screenshot: Option<Rc<NativeScreenshotRuntime>>,
     pub controller: Rc<NativeDisplayController>,
     pub capture: Rc<CaptureRuntime>,
@@ -251,7 +253,22 @@ impl NativeShell {
                 })));
             owner
         });
+        // This is the same common server and display manager supplied to
+        // the actual native controller above. Register before listening;
+        // no independent identity source, protected login or headless path.
+        let display_instance = if d.options.login {
+            None
+        } else {
+            common.display.hardware().and_then(|hardware| {
+                create_display_instance_global(
+                    &common.wayland.server.handle(),
+                    &hardware.compositor_instance_id,
+                    &hardware.seat_id,
+                )
+            })
+        };
         Ok(Self {
+            display_instance,
             screenshot,
             controller,
             capture,
@@ -351,6 +368,21 @@ impl NativeShell {
 impl Drop for NativeShell {
     fn drop(&mut self) {
         let _ = self.shutdown();
+        // The normal shutdown has already closed the client connections.
+        // Retire the immutable observation with this native owner, not
+        // on output, seat activity or lock-state changes.
+        if let Some(global) = self.display_instance.take() {
+            let server = &self.common.wayland.server;
+            let handle = server.handle();
+            if server.tracked_client_count() == 0 {
+                handle.remove_global::<ProtocolState>(global);
+            } else {
+                // Unsuccessful shutdown: withdraw the advertisement, but
+                // avoid invalidating an in-flight bind. Server destruction
+                // reclaims the inert data.
+                handle.disable_global::<ProtocolState>(global);
+            }
+        }
     }
 }
 
