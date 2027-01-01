@@ -67,16 +67,19 @@ separate layer; neither protocol support nor unsaved application data
 can be fabricated by the compositor. Native dock/panel crash cleanup
 also requires qualification with the actual installed shell clients.
 
-## Shared Cargo contract
+## Workspace ownership
 
-The workspace library package `lawn-session` contains the one launcher/worker
-lifecycle endpoint implementation, literal VRR key validation and the shared
-Xwayland runtime directory prefix. It depends only on the pinned Rustix
-transport; it cannot resolve physical displays or start a compositor. The
-compositor depends on this package, not the reverse. Existing compositor
-library module paths remain compatible. The actual `lawn-session` launcher
-binary still belongs to the root compositor package at this stage; installed
-paths, supervision, authority and the native session entry are unchanged.
+The independent Cargo package `lawn-session` owns the launcher executable
+and shared library contracts: the launcher/worker lifecycle endpoint,
+canonical startup arguments, exact persistent VRR key validation, the
+readiness pipe and the existing activation environment/endpoint reader.
+The compositor depends on this package, not the reverse. The package uses
+the existing pinned Rustix, libc, Wayland socket transport and Toolkit JSON
+parser (no optional Toolkit UI or bus features); it does not resolve physical
+displays, own compositor objects, render, authenticate or acquire a seat.
+Existing compositor library module paths remain compatible. Installation
+still stages the same `/usr/bin/lawn-session` in the same OS package,
+with unchanged session identity, native worker, private paths and authority.
 
 ## Test gates
 
@@ -85,18 +88,23 @@ Run the ordinary locked source build/check and the focused unit tests:
 ```sh
 cargo check --locked --workspace --bins --tests
 cargo test --locked -p lawn-session --lib
-cargo test --locked --bin lawn-session
+cargo test --locked -p lawn-session --bin lawn-session
+cargo test --locked -p compositor --test session_launcher_contract
 cargo test --locked --lib recovered_lock_creates_fresh_auth_cycle_without_visible_proof
 cargo test --locked --test wayland_server supervised_listener_survives_worker_shutdown_and_accepts_next_generation -- --ignored
-cargo test --locked --test session_restart -- --ignored
+cargo build --locked -p lawn-session --bin lawn-session
+LAWN_TEST_SESSION_BIN="$(realpath target/debug/lawn-session)" \
+  cargo test --locked -p compositor --test session_restart -- \
+  --ignored --exact real_launcher_replace_crash_and_logout_keep_one_session_owner
 ```
 
-The last two need an ordinary-user Linux test environment with filesystem
-UNIX sockets and D-Bus. The launcher integration test uses an isolated
-runtime directory, a private D-Bus session, the real launcher and
-`--replace` entry point, and a worker fixture that validates FD/readiness
-ownership. It is not a native DRM or Qt qualification. Native acceptance
-must additionally exercise a real reconnect-capable Qt application with
+The ignored listener and launcher lifecycle tests need an ordinary-user
+Linux test environment with filesystem UNIX sockets and D-Bus. The launcher
+integration test uses an isolated runtime directory, a private D-Bus session,
+the explicitly supplied built launcher and `--replace` entry point, and a
+worker fixture that validates FD/readiness ownership. Linux package CI runs
+this exact ignored test with the staged launcher as an ordinary user; it is
+not a native DRM or Qt qualification. Native acceptance must additionally exercise a real reconnect-capable Qt application with
 unsaved data, worker crash while locked/unlocking, VT/suspend, first secure
 KMS presentation, external shell component lifetimes and actual Xwayland
 client behavior. Do not claim the native session is qualified until those

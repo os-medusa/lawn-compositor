@@ -4,12 +4,20 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "GPL-3.0-only"
-description = "Shared native Lawn session contracts"
+description = "Native Lawn session launcher and shared contracts"
 repository = "https://github.com/os-medusa/lawn-compositor"
+
+[[bin]]
+name = "lawn-session"
+path = "src/main.rs"
 
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-rustix = { version = "=1.1.7", features = ["net", "process"] }
+# Use the exact existing Toolkit Value parser, without optional UI or bus features.
+lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", branch = "main", default-features = false }
+libc = "=0.2.192"
+rustix = { version = "=1.1.7", features = ["fs", "net", "process"] }
+wayland-server = "=0.31.11"

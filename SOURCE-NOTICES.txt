@@ -16,6 +16,11 @@ positions below remain unchanged):
   crates/lawn-session/src/vrr_output_keys.rs; hardware resolution remains here.
 - src/xwayland/runtime_directory.rs: the shared directory-name prefix is now
   declared in crates/lawn-session/src/lib.rs; directory ownership remains here.
+- src/bin/lawn-session.rs: launcher relocated to crates/lawn-session/src/main.rs;
+  the existing startup argument, activation environment and readiness-pipe
+  helpers are in launcher_options.rs, activation.rs and startup_fd.rs in
+  that same directory. The two cross-package tests moved to
+  tests/session_launcher_contract.rs.
 
 --- Original notice ---
 // Copyright 2026 Reion Wong <reionwong@gmail.com>

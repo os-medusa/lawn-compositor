@@ -5,6 +5,7 @@ use lawn_compositor::core::session_supervision::{REPLACE_SOCKET, SESSION_SOCKET}
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use std::{
     fs,
+    io::Read,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -81,6 +82,23 @@ fn wait_for<T>(mut condition: impl FnMut() -> Option<T>) -> T {
 #[ignore = "requires non-root isolated Linux with filesystem UNIX sockets and dbus-run-session"]
 fn real_launcher_replace_crash_and_logout_keep_one_session_owner() {
     assert!(!rustix::process::getuid().is_root(), "run as ordinary user");
+    // Cargo's CARGO_BIN_EXE paths belong to this test's own package.
+    // Require the exact built launcher from its separate workspace package;
+    // never silently pick a PATH executable or stale sibling artifact.
+    let launcher_source = PathBuf::from(
+        std::env::var_os("LAWN_TEST_SESSION_BIN")
+            .expect("set LAWN_TEST_SESSION_BIN to the exact built lawn-session executable"),
+    );
+    assert!(launcher_source.is_absolute());
+    let metadata = fs::symlink_metadata(&launcher_source).unwrap();
+    assert!(metadata.is_file() && metadata.mode() & 0o111 != 0);
+    let mut magic = [0; 4];
+    fs::File::open(&launcher_source)
+        .unwrap()
+        .read_exact(&mut magic)
+        .unwrap();
+    assert_eq!(&magic, b"\x7fELF");
+
     // Short, private path: sockaddr_un has a limited pathname capacity.
     let dir = PathBuf::from(format!("/tmp/lawn-restart-test-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -88,7 +106,7 @@ fn real_launcher_replace_crash_and_logout_keep_one_session_owner() {
     let runtime = dir.join("runtime");
     fs::create_dir(&bin).unwrap();
     fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_lawn-session"), bin.join("lawn-session")).unwrap();
+    fs::copy(&launcher_source, bin.join("lawn-session")).unwrap();
     let worker = bin.join("compositor");
     fs::write(&worker, r#"#!/usr/bin/python3
 import os, signal, socket, sys

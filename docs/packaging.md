@@ -18,6 +18,11 @@ remains an exact relative link to the canonical ELF. Developers must use
 target is produced. Native startup and replacement are still supervised
 by `lawn-session`.
 
+The launcher executable now belongs to its independent `lawn-session` Cargo
+workspace package; `compositor` remains the default executable of the root
+package. The workspace release build produces the same five executables,
+and the system package still owns the exact same installed paths.
+
 The Rust library target `lawn_compositor`, Wayland globals and protocol
 names, D-Bus service/interface/object identities, stored preferences,
 Lawn session desktop ID, runtime socket names, private resource prefixes,

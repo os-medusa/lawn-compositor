@@ -1,7 +1,7 @@
 path_or_install_contract	source_owner	status	required_for_release
 usr/bin/compositor	Cargo default-run	staged-target	Native owner and release build paths; no headless fallback
 usr/bin/lawn-compositor -> compositor	Package compatibility link	staged-target	Legacy command alias to the same canonical ELF; no duplicate executable
-usr/bin/lawn-session	Cargo src/bin/lawn-session.rs	staged-target	Selectable native session, readiness and bounded teardown
+usr/bin/lawn-session	Cargo crates/lawn-session/src/main.rs	staged-target	Selectable native session, readiness and bounded teardown
 usr/bin/lawn-displayctl -> ../lib/lawn-compositor/bin/cutefish-displayctl	Cargo compatibility CLI	staged-target	Real DisplayConfig service; preserves existing Cutefish executable
 usr/bin/lawn-screenshot -> ../lib/lawn-compositor/bin/cutefish-screenshot	Cargo screenshot CLI	staged-target	Actual capture D-Bus owner; verify screenshot selection/file output
 usr/lib/lawn-compositor/bin/cutefish-displayctl	Cargo src/bin/cutefish-displayctl.rs	staged-target	Private compatibility command in Lawn session PATH

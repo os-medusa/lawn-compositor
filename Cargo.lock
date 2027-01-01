@@ -2451,7 +2451,10 @@ dependencies = [
 name = "lawn-session"
 version = "0.1.0"
 dependencies = [
+ "lawn-toolkit",
+ "libc",
  "rustix 1.1.7",
+ "wayland-server",
 ]
 
 [[package]]

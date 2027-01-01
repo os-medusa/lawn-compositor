@@ -42,6 +42,47 @@ trap 'rm -rf -- "$stage_dir"' EXIT
 report package-stage bash packaging/stage-package.sh "$stage_dir" "$build_bins" debian
 report package-verify bash packaging/verify-stage.sh "$stage_dir"
 report staged-entry bash ci/staged-entry-negative.sh "$stage_dir"
+# The launcher is now a different Cargo package: the integration test needs
+# the exact staged executable, not CARGO_BIN_EXE from the compositor package.
+# Compile/discover the real harness through Cargo's structured output.
+cargo_run test --locked -p compositor --test session_restart --no-run --message-format=json \
+    > "$LAWN_EVIDENCE_DIR/session-restart-build.jsonl" \
+    2> "$LAWN_EVIDENCE_DIR/session-restart-build.log"
+session_restart_elf=$(python3 - "$LAWN_EVIDENCE_DIR/session-restart-build.jsonl" <<'PYTEST'
+import json
+from pathlib import Path
+import sys
+artifacts = (json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines())
+matches = [
+    item["executable"] for item in artifacts
+    if item.get("reason") == "compiler-artifact"
+    and item["target"]["name"] == "session_restart"
+    and item["target"]["kind"] == ["test"]
+    and item["profile"]["test"]
+    and item.get("executable")
+]
+if len(matches) != 1:
+    raise SystemExit("expected exactly one Cargo session_restart test executable")
+print(Path(matches[0]).resolve(strict=True))
+PYTEST
+)
+session_launcher=$(realpath -e "$stage_dir/usr/bin/lawn-session")
+sha256sum "$session_restart_elf" "$session_launcher" > "$LAWN_EVIDENCE_DIR/session-restart-inputs.sha256"
+# Reuse the staged-entry probe's already established synthetic ordinary UID
+# only in the disposable CI container. Never run this lifecycle test as root.
+session_runner=()
+if [[ $(id -u) == 0 ]]; then
+    test "${LAWN_DISPOSABLE_X11_NAMESPACE:-0}" = 1 || {
+        echo "Session lifecycle test requires an ordinary user or disposable CI container" >&2
+        exit 1
+    }
+    session_runner=(setpriv --reuid=65534 --regid=65534 --clear-groups)
+fi
+session_restart_test=real_launcher_replace_crash_and_logout_keep_one_session_owner
+report session-restart timeout --kill-after=2s 120s "${session_runner[@]}" \
+    env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LAWN_TEST_SESSION_BIN="$session_launcher" \
+    "$session_restart_elf" --ignored --exact "$session_restart_test" --test-threads=1
+grep -F "test $session_restart_test ... ok" "$LAWN_EVIDENCE_DIR/session-restart.log"
 package_artifact=$(realpath -m "$LAWN_EVIDENCE_DIR/../package-artifact")
 mkdir -p "$package_artifact"
 test -z "$(find "$package_artifact" -mindepth 1 -maxdepth 1 -print -quit)"
