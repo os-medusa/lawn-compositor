@@ -159,9 +159,9 @@ revision. Local guest media must carry `source.json` along with the archive
 and its checksum manifest. The artifact is an input to further testing, not a
 publicly distributed package or stable release.
 
-The **Lawn virtual DRM session qualification** workflow runs automatically after
-a successful validation of current main. It can also be run manually with
-a successful main validation workflow's run ID. It verifies the source
+The **Lawn virtual DRM session qualification** workflow is manual only. Supply
+a successful main validation workflow's run ID to test its exact artifact.
+It verifies the source
 commit and archive contents and boots a fresh disposable Debian generic
 guest under QEMU TCG. The official image SHA512 and package SHA256 are
 recorded. The probe retains bounded launcher/client diagnostics with phase markers

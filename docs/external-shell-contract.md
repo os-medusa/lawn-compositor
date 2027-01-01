@@ -190,10 +190,10 @@ loss invalidates pending/in-flight capture work, without adding any new
 capture permission. Window capture uses actual decoration shadow bounds only
 when requested.
 
-A successful same-repository main validation run can automatically launch the
-virtual DRM qualification using its exact staged-package SHA. Stale automatic
-runs are skipped if main has since advanced; explicit manual qualification of
-an older successful run remains available. The VM workflow has read-only
+A successful same-repository main validation makes its exact staged-package
+SHA available for an explicitly dispatched virtual DRM qualification. No VM
+starts from validation alone. A prior successful main run can also be selected.
+The VM workflow has read-only
 contents/actions permissions and does not run a guest for fork/PR artifacts.
 
 ### Edge layers in Overview

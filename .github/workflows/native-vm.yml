@@ -2,10 +2,6 @@ name: Lawn virtual DRM session qualification
 run-name: Lawn VM from validation ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.validation_run_id }}
 
 on:
-  workflow_run:
-    workflows: ["Compositor validation"]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       validation_run_id:
