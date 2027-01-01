@@ -877,6 +877,7 @@ impl Dispatch<wire::CutefishGlobalMenuV1, GlobalData> for ProtocolState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod registrar_lifecycle;
     use crate::compositor::menu_model::MenuSignals;
     #[derive(Default)]
     struct Model {

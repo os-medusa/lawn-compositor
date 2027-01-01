@@ -60,6 +60,11 @@ sha256sum "$build_bins/compositor" "$build_bins/lawn-session" "$build_bins/cutef
 report named-sockets cargo_run test --locked --test wayland_server -- --ignored
 grep -F 'test original_socket_auto_explicit_conflict_and_weak_display_reference ... ok' "$LAWN_EVIDENCE_DIR/named-sockets.log"
 grep -F 'test original_listener_accepts_actual_named_socket_on_loop_and_direct_dispatch ... ok' "$LAWN_EVIDENCE_DIR/named-sockets.log"
+# Actual canonical registrar owner/lifecycle on a private daemon socket.
+# This requires named Unix sockets and is an exact mandatory CI gate.
+appmenu_test=wayland::protocols::global_menu::tests::registrar_lifecycle::real_canonical_appmenu_registrar_survives_panel_reconnect
+report private-appmenu timeout 90 bash ci/with-toolkit-source.sh test --locked --lib "$appmenu_test" -- --ignored --exact
+grep -F "test $appmenu_test ... ok" "$LAWN_EVIDENCE_DIR/private-appmenu.log"
 # This requires a fresh private X11 namespace (the CI job's container), not an
 # ordinary host with an existing desktop. Never skip this mandatory gate.
 test "${LAWN_DISPOSABLE_X11_NAMESPACE:-0}" = "1" || {
