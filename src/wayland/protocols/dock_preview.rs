@@ -2,6 +2,7 @@
 use super::*;
 use crate::compositor::sub_surface::SurfaceId;
 use crate::scene::preview_privacy;
+use crate::wayland::protocols::layer_shell::LayerSurface;
 use crate::wm::window::WindowHost;
 use lawn_toolkit::ui::bitmap::{Bitmap, Format};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
@@ -43,6 +44,7 @@ struct Slot {
     handle: ObjectId,
     entry: Weak<Entry>,
     layer: SurfaceId,
+    layer_binding: Weak<LayerSurface>,
     surface: WlWeak<wl_surface::WlSurface>,
     output: String,
     output_view_id: String,
@@ -172,6 +174,16 @@ impl Slot {
         }) else {
             return false;
         };
+        // Read the same server-side layer binding selected for this slot,
+        // not a replacement association inferred from the WM root alone.
+        if !self
+            .layer_binding
+            .upgrade()
+            .and_then(|binding| binding.current_mapped_window(self.layer))
+            .is_some_and(|mapped| Rc::ptr_eq(&mapped, &layer))
+        {
+            return false;
+        }
         // A mapped layer may remain in the logical layout while its head is
         // powered off. Only the slot's assigned, lit output is authority to
         // display its minimized thumbnail, not some other intersecting head.
@@ -344,6 +356,18 @@ impl Dispatch<manager::LawnDockPreviewManagerV1, u64> for ProtocolState {
             r.closed();
             return;
         };
+        let mut bindings = s
+            .layer_surfaces
+            .values()
+            .filter(|binding| binding.is_root(surface));
+        let Some(binding) = bindings.next() else {
+            r.closed();
+            return;
+        };
+        if bindings.next().is_some() {
+            r.closed();
+            return;
+        }
         let slot = Slot {
             proxy: r.downgrade(),
             handle: handle.id(),
@@ -351,6 +375,7 @@ impl Dispatch<manager::LawnDockPreviewManagerV1, u64> for ProtocolState {
             output: e.source.output_name.borrow().clone(),
             output_view_id,
             layer: surface,
+            layer_binding: Rc::downgrade(binding),
             surface: layer.downgrade(),
             sent: Cell::new(false),
             last_frame: Default::default(),

@@ -930,14 +930,36 @@ impl LayerSurface {
             .map(|role| (window.id(), role))
     }
 
-    /// Exact live layer object, never inferred from namespace/app-id.
+    /// Read the current mapping of an already-selected server layer object.
+    /// This is not a role or authorization check. The caller still owns its
+    /// protocol-specific connection, session and visibility checks.
+    pub(super) fn current_mapped_window(&self, root: SurfaceId) -> Option<Rc<Window>> {
+        if !self.mapped.get() || self.closed.get() || !self.is_root(root) {
+            return None;
+        }
+        self.resource.upgrade().ok()?;
+        let registry = self.registry.upgrade()?;
+        // Match the existing reflow rule without waiting for the next
+        // layout pass. An absent legacy output ID is not a replacement ID.
+        if self
+            .output_id
+            .get()
+            .is_some_and(|id| registry.outputs.metrics(id).is_none())
+        {
+            return None;
+        }
+        let window = self.host.window()?;
+        (self.host.root_surface() == Some(root) && window.root_surface() == Some(root))
+            .then_some(window)
+    }
+
+    /// Exact live top layer object, never inferred from namespace/app-id.
     pub(super) fn status_host_shell(&self) -> Option<Rc<ShellSurface>> {
-        (self.mapped.get()
-            && !self.closed.get()
-            && self.band == LayerBand::Top
-            && self.host.window().is_some()
-            && self.root.get().is_some())
-        .then(|| self.host.clone())
+        if self.band != LayerBand::Top {
+            return None;
+        }
+        self.current_mapped_window(self.root.get()?)?;
+        Some(self.host.clone())
     }
     pub(super) fn status_host_output(&self) -> Option<String> {
         self.status_host_shell()?;

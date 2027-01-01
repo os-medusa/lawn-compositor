@@ -1203,15 +1203,31 @@ mod tests {
             done.send(()).unwrap();
         });
         f.recv(&wait);
-        assert!(
-            f.manager
-                .windows()
-                .iter()
-                .any(|w| w.role() == crate::wm::types::WindowRole::Layer)
-        );
+        let mapped = f
+            .manager
+            .windows()
+            .into_iter()
+            .find(|w| w.role() == crate::wm::types::WindowRole::Layer)
+            .unwrap();
+        let root = mapped.root_surface().unwrap();
+        let binding = f
+            .server
+            .with_state(|s| s.layer_surfaces.values().find(|l| l.is_root(root)).cloned())
+            .unwrap()
+            .unwrap();
+        // Mapping is a fact, not supervised Panel admission.
+        assert!(Rc::ptr_eq(
+            &binding.current_mapped_window(root).unwrap(),
+            &mapped
+        ));
+        drop(mapped);
         assert!(roles().is_empty());
         close.send(()).unwrap();
         f.recv(&wait);
+        // Holding the old binding for inspection cannot keep its mapping
+        // current after the actual role has been destroyed.
+        assert!(binding.current_mapped_window(root).is_none());
+        drop(binding);
         ordinary.join().unwrap();
         let (peer, lease) = privileges
             .supervised_shell_connections()
