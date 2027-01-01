@@ -3,6 +3,7 @@
 use crate::shell::wallpaper::{
     wallpaper::{Background, Wallpaper},
     wallpaper_cache::{RequestHandle, WallpaperCache},
+    wallpaper_revision::PictureKey,
 };
 use lawn_toolkit::{
     base::{
@@ -119,8 +120,6 @@ pub fn shrink(decode: &Bitmap<'_>, target: Size) -> Shrunk {
         image: image.to_image(),
     }
 }
-#[derive(Clone, Debug, PartialEq)]
-struct Key(PathBuf, Size);
 pub struct LaunchpadWallpaper {
     ev: Rc<EventLoop>,
     wallpaper: Option<Rc<Wallpaper>>,
@@ -132,8 +131,9 @@ pub struct LaunchpadWallpaper {
     picture: Cell<bool>,
     color: Cell<Color>,
     result: RefCell<Shrunk>,
-    key: RefCell<Option<Key>>,
-    pending: RefCell<Option<Key>>,
+    key: RefCell<Option<PictureKey>>,
+    shown_selection: RefCell<Option<PathBuf>>,
+    pending: RefCell<Option<PictureKey>>,
     request: RefCell<Option<RequestHandle>>,
     job: RefCell<Option<Job>>,
     subscription: RefCell<Option<Subscription>>,
@@ -171,6 +171,7 @@ impl LaunchpadWallpaper {
             color: Color::rgb(0).into(),
             result: Default::default(),
             key: Default::default(),
+            shown_selection: Default::default(),
             pending: Default::default(),
             request: Default::default(),
             job: Default::default(),
@@ -208,16 +209,34 @@ impl LaunchpadWallpaper {
             a: 255,
         }
     }
+    fn selected_background(&self) -> Option<Background> {
+        self.wallpaper
+            .as_ref()
+            .map(|w| w.background())
+            .or_else(|| self.background.borrow().clone())
+    }
+    fn desired_key(&self, background: &Background, extent: Size) -> Option<PictureKey> {
+        if background.kind != 0 {
+            return None;
+        }
+        match &self.wallpaper {
+            Some(wallpaper) => wallpaper.picture_key(extent),
+            None => PictureKey::observe(&background.path, extent),
+        }
+    }
+    fn request_is_current(&self, key: &PictureKey) -> bool {
+        self.selected_background().is_some_and(|background| {
+            let size = self.surface.get();
+            self.desired_key(&background, size).as_ref() == Some(key)
+                && key.matches_selection(&background.path, size)
+        })
+    }
     pub fn refresh(&self) {
         let size = self.surface.get();
         if size.is_empty() {
             return;
         }
-        let bg = self
-            .wallpaper
-            .as_ref()
-            .map(|w| w.background())
-            .or_else(|| self.background.borrow().clone());
+        let bg = self.selected_background();
         let Some(bg) = bg else {
             self.loaded.set(true);
             self.picture.set(false);
@@ -231,6 +250,7 @@ impl LaunchpadWallpaper {
             }
             self.pending.take();
             self.key.take();
+            self.shown_selection.take();
             let same = self.loaded.get() && !self.picture.get() && self.color.get() == bg.color;
             self.loaded.set(true);
             self.picture.set(false);
@@ -241,9 +261,47 @@ impl LaunchpadWallpaper {
             }
             return;
         }
-        let key = Key(bg.path, size);
-        if self.key.borrow().as_ref() == Some(&key) || self.pending.borrow().as_ref() == Some(&key)
-        {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let Some(key) = self.desired_key(&bg, size) else {
+            self.request.take();
+            if let Some(mut job) = self.job.take() {
+                job.cancel();
+            }
+            self.pending.take();
+            // Retain only the same-selection usable picture. Otherwise
+            // preserve the source's existing empty picture fallback.
+            if self.key.borrow().is_some()
+                && self.shown_selection.borrow().as_ref() == Some(&bg.path)
+            {
+                return;
+            }
+            let same = self.loaded.get()
+                && self.picture.get()
+                && self.key.borrow().is_none()
+                && self.shown_selection.borrow().as_ref() == Some(&bg.path);
+            self.key.take();
+            self.shown_selection.replace(Some(bg.path));
+            self.loaded.set(true);
+            self.picture.set(true);
+            self.result.replace(Default::default());
+            if !same {
+                self.changed.emit(());
+            }
+            return;
+        };
+        if self.key.borrow().as_ref() == Some(&key) {
+            // Return to an already displayed exact selection/extent while
+            // another key is pending: retire the obsolete work too.
+            self.request.take();
+            if let Some(mut job) = self.job.take() {
+                job.cancel();
+            }
+            self.pending.take();
+            return;
+        }
+        if self.pending.borrow().as_ref() == Some(&key) {
             return;
         }
         self.pending.replace(Some(key.clone()));
@@ -251,21 +309,39 @@ impl LaunchpadWallpaper {
         if let Some(mut job) = self.job.take() {
             job.cancel();
         }
-        let Some(cache) = &self.cache else {
-            self.pending.take();
-            return;
-        };
         let weak = self.this.clone();
-        let path = key.0.clone();
-        let req = cache.load(&path, size, move |bitmap| {
+        let expected = key.clone();
+        let req = cache.load_key(key, move |bitmap| {
             if let Some(a) = weak.upgrade() {
-                a.decoded(key, bitmap);
+                a.decoded(expected, bitmap);
             }
         });
         self.request.replace(req);
     }
-    fn decoded(&self, key: Key, decode: Bitmap<'static>) {
+    fn decoded(&self, key: PictureKey, decode: Bitmap<'static>) {
         if self.pending.borrow().as_ref() != Some(&key) {
+            return;
+        }
+        if !self.request_is_current(&key) {
+            self.pending.take();
+            return;
+        }
+        if decode.is_null() {
+            let selected = self.selected_background().unwrap().path;
+            self.pending.take();
+            // A failed same-selection replacement must not label the old
+            // backdrop with the new revision or throw away its usable pixels.
+            if self.key.borrow().is_some()
+                && self.shown_selection.borrow().as_ref() == Some(&selected)
+            {
+                return;
+            }
+            self.key.take();
+            self.shown_selection.replace(Some(selected));
+            self.loaded.set(true);
+            self.picture.set(true);
+            self.result.replace(Default::default());
+            self.changed.emit(());
             return;
         }
         let size = self.surface.get();
@@ -285,7 +361,12 @@ impl LaunchpadWallpaper {
                     return;
                 }
                 a.pending.take();
+                if !a.request_is_current(&key) {
+                    return;
+                }
                 a.key.replace(Some(key));
+                a.shown_selection
+                    .replace(a.selected_background().map(|background| background.path));
                 a.loaded.set(true);
                 a.picture.set(true);
                 a.result.replace(result);
@@ -338,7 +419,7 @@ mod tests {
         let a = LaunchpadWallpaper::create(&ev, None, Some(cache));
         a.background.replace(Some(Background {
             kind: 0,
-            path: image_path,
+            path: image_path.clone(),
             color: Color::rgb(0),
         }));
         a.set_surface_size(Size::new(64, 48));
@@ -351,6 +432,77 @@ mod tests {
         assert_eq!(a.image().width(), 8);
         assert_eq!(a.image().height(), 6);
         assert_eq!(a.backdrop_color(), Color::rgb(0x603a13));
+        let old_key = a.key.borrow().clone().unwrap();
+        let replacement = dir.0.join("replacement.png");
+        image.fill(0xff208060);
+        assert!(image.save_png(&replacement));
+        fs::rename(replacement, &image_path).unwrap();
+        a.refresh();
+        while a.key.borrow().as_ref() == Some(&old_key) {
+            ev.dispatch().unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(a.backdrop_color(), Color::rgb(0x134d3a));
+        let revised = a.key.borrow().clone().unwrap();
+        a.refresh();
+        assert_eq!(a.key.borrow().as_ref(), Some(&revised));
+        assert!(
+            a.pending.borrow().is_none(),
+            "equal revision does not re-decode"
+        );
+        // A different raw selected name needs its own key, even when it
+        // currently resolves to the exact same file. Returning to the shown
+        // selection must cancel that pending key without re-decoding A.
+        let alias = dir.0.join("alias.png");
+        std::os::unix::fs::symlink(&image_path, &alias).unwrap();
+        let select = |path: &PathBuf| {
+            a.background.replace(Some(Background {
+                kind: 0,
+                path: path.clone(),
+                color: Color::rgb(0),
+            }));
+            a.refresh();
+        };
+        select(&alias);
+        let alias_key = a.pending.borrow().clone().unwrap();
+        assert_ne!(alias_key, revised);
+        select(&image_path);
+        assert_eq!(a.key.borrow().as_ref(), Some(&revised));
+        assert!(a.pending.borrow().is_none());
+        assert!(a.request.borrow().is_none());
+        assert!(a.job.borrow().is_none());
+
+        select(&alias);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while a.key.borrow().as_ref() != Some(&alias_key) {
+            ev.dispatch().unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(a.shown_selection.borrow().as_ref(), Some(&alias));
+        assert_eq!(a.backdrop_color(), Color::rgb(0x134d3a));
+        fs::remove_file(&alias).unwrap();
+        a.refresh();
+        assert_eq!(a.key.borrow().as_ref(), Some(&alias_key));
+        assert!(a.pending.borrow().is_none());
+        assert_eq!(a.backdrop_color(), Color::rgb(0x134d3a));
+
+        let other = dir.0.join("other.png");
+        image.fill(0xff4060a0);
+        assert!(image.save_png(&other));
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        a.refresh();
+        let retargeted = a.pending.borrow().clone().unwrap();
+        assert_ne!(retargeted, alias_key);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while a.key.borrow().as_ref() != Some(&retargeted) {
+            ev.dispatch().unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(a.shown_selection.borrow().as_ref(), Some(&alias));
+        assert_eq!(a.backdrop_color(), Color::rgb(0x263a60));
         a.set_surface_size(Size::new(96, 48));
         a.background.replace(Some(Background {
             kind: 1,

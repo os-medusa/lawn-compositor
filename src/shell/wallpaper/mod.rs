@@ -9,3 +9,5 @@ pub mod wallpaper;
 pub mod managed_heic_asset;
 
 mod appearance_transport;
+
+pub(super) mod wallpaper_revision;

@@ -1,6 +1,9 @@
-// Source WallpaperCache: one decode per path and device size, weak requests,
+// Source WallpaperCache: one decode per observed source revision and extent, weak requests,
 // native shared wallpaper pictures, MRU and expiry of unshown pictures.
-use super::{bar_backdrop::strip, wallpaper_cache_files::cached_or_decode};
+use super::{
+    bar_backdrop::strip, wallpaper_cache_files::cached_or_decode_key,
+    wallpaper_revision::PictureKey,
+};
 use crate::scene::wallpaper_picture::WallpaperPicture;
 use lawn_toolkit::{
     base::{
@@ -21,24 +24,6 @@ use std::{
 
 pub const MAX_CACHED_IMAGES: usize = 2;
 pub const EXPIRY: Duration = Duration::from_secs(60);
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Key {
-    path: PathBuf,
-    width: i32,
-    height: i32,
-}
-impl Key {
-    fn new(path: &Path, size: Size) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            width: size.width,
-            height: size.height,
-        }
-    }
-    fn size(&self) -> Size {
-        Size::new(self.width, self.height)
-    }
-}
 type Done = Box<dyn FnOnce(Bitmap<'static>)>;
 type PictureDone = Box<dyn FnOnce(Option<Rc<WallpaperPicture>>)>;
 enum RequestCallback {
@@ -75,9 +60,9 @@ pub struct WallpaperCache {
     this: Weak<Self>,
     ev: Rc<EventLoop>,
     directory: PathBuf,
-    in_flight: RefCell<BTreeMap<Key, InFlight>>,
-    pictures: RefCell<VecDeque<(Key, Rc<WallpaperPicture>)>>,
-    shown: RefCell<Vec<Key>>,
+    in_flight: RefCell<BTreeMap<PictureKey, InFlight>>,
+    pictures: RefCell<VecDeque<(PictureKey, Rc<WallpaperPicture>)>>,
+    shown: RefCell<Vec<PictureKey>>,
     expiry: Rc<Timer>,
     expiry_delay: Cell<Duration>,
     stopped: Cell<bool>,
@@ -113,7 +98,7 @@ impl WallpaperCache {
         });
         cache
     }
-    fn cached_key(&self, key: &Key) -> Option<Rc<WallpaperPicture>> {
+    fn cached_key(&self, key: &PictureKey) -> Option<Rc<WallpaperPicture>> {
         self.pictures
             .borrow()
             .iter()
@@ -121,7 +106,10 @@ impl WallpaperCache {
             .map(|(_, picture)| picture.clone())
     }
     pub fn cached(&self, path: &Path, size: Size) -> Option<Rc<WallpaperPicture>> {
-        self.cached_key(&Key::new(path, size))
+        if self.stopped.get() {
+            return None;
+        }
+        self.cached_key(&PictureKey::observe(path, size)?)
     }
     pub fn load_picture(
         &self,
@@ -134,7 +122,30 @@ impl WallpaperCache {
             done(None);
             return None;
         }
-        let key = Key::new(path, size);
+        let Some(key) = PictureKey::observe(path, size) else {
+            done(None);
+            return None;
+        };
+        let selected = path.to_path_buf();
+        let expected = key.clone();
+        self.load_picture_key(key, bar_rows, move |picture| {
+            done(if expected.matches_selection(&selected, size) {
+                picture
+            } else {
+                None
+            });
+        })
+    }
+    pub(super) fn load_picture_key(
+        &self,
+        key: PictureKey,
+        bar_rows: i32,
+        done: impl FnOnce(Option<Rc<WallpaperPicture>>) + 'static,
+    ) -> Option<RequestHandle> {
+        if self.stopped.get() || !key.is_current() {
+            done(None);
+            return None;
+        }
         let cached = {
             let mut pictures = self.pictures.borrow_mut();
             pictures
@@ -170,7 +181,29 @@ impl WallpaperCache {
             done(Bitmap::default());
             return None;
         }
-        let key = Key::new(path, size);
+        let Some(key) = PictureKey::observe(path, size) else {
+            done(Bitmap::default());
+            return None;
+        };
+        let selected = path.to_path_buf();
+        let expected = key.clone();
+        self.load_key(key, move |image| {
+            done(if expected.matches_selection(&selected, size) {
+                image
+            } else {
+                Bitmap::default()
+            });
+        })
+    }
+    pub(in crate::shell) fn load_key(
+        &self,
+        key: PictureKey,
+        done: impl FnOnce(Bitmap<'static>) + 'static,
+    ) -> Option<RequestHandle> {
+        if self.stopped.get() || !key.is_current() {
+            done(Bitmap::default());
+            return None;
+        }
         let cached = {
             let mut pictures = self.pictures.borrow_mut();
             pictures
@@ -190,20 +223,19 @@ impl WallpaperCache {
         }
         Some(self.request(key, 0, RequestCallback::Image(Box::new(done))))
     }
-    fn request(&self, key: Key, bar_rows: i32, callback: RequestCallback) -> RequestHandle {
+    fn request(&self, key: PictureKey, bar_rows: i32, callback: RequestCallback) -> RequestHandle {
         let request = Rc::new(Request {
             callback: RefCell::new(Some(callback)),
         });
         let mut in_flight = self.in_flight.borrow_mut();
         let work = in_flight.entry(key.clone()).or_insert_with(|| {
-            let path = key.path.clone();
-            let size = key.size();
+            let worker_key = key.clone();
             let directory = self.directory.clone();
             let weak = self.this.clone();
             let job = ThreadPool::global().run(
                 &self.ev,
                 move || {
-                    let image = cached_or_decode(&path, size, &directory);
+                    let image = cached_or_decode_key(&worker_key, &directory);
                     let bar_strip = if bar_rows > 0 {
                         strip(&image, bar_rows)
                     } else {
@@ -230,7 +262,7 @@ impl WallpaperCache {
         work.requests.push(Rc::downgrade(&request));
         RequestHandle::retain(request)
     }
-    fn finish(&self, key: &Key, decoded: Decoded) {
+    fn finish(&self, key: &PictureKey, decoded: Decoded) {
         let Some(mut work) = self.in_flight.borrow_mut().remove(key) else {
             return;
         };
@@ -241,18 +273,23 @@ impl WallpaperCache {
         };
         work.job.detach();
         // A decode after GPU upload leaves the original picture in memory.
-        let picture = self.cached_key(key).or_else(|| {
-            if decoded.image.is_null() {
-                return None;
-            }
-            let picture = WallpaperPicture::new(decoded.image.clone(), bar_strip, work.bar_rows);
-            self.pictures
-                .borrow_mut()
-                .push_front((key.clone(), picture.clone()));
-            self.trim_pictures();
-            self.schedule_expiry(true);
-            Some(picture)
-        });
+        let picture = if key.is_current() {
+            self.cached_key(key).or_else(|| {
+                if decoded.image.is_null() {
+                    return None;
+                }
+                let picture =
+                    WallpaperPicture::new(decoded.image.clone(), bar_strip, work.bar_rows);
+                self.pictures
+                    .borrow_mut()
+                    .push_front((key.clone(), picture.clone()));
+                self.trim_pictures();
+                self.schedule_expiry(true);
+                Some(picture)
+            })
+        } else {
+            None
+        };
         // Source callbacks run after removing the in-flight job, so even
         // synchronous reentrant requests see the resulting cached picture.
         for weak in work.requests {
@@ -260,9 +297,19 @@ impl WallpaperCache {
                 continue;
             };
             let callback = request.callback.borrow_mut().take();
+            // A previous callback may synchronously trigger a new source
+            // observation. Never hand an obsolete revision to a later one.
             match callback {
-                Some(RequestCallback::Picture(done)) => done(picture.clone()),
-                Some(RequestCallback::Image(done)) => done(decoded.image.clone()),
+                Some(RequestCallback::Picture(done)) => done(if key.is_current() {
+                    picture.clone()
+                } else {
+                    None
+                }),
+                Some(RequestCallback::Image(done)) => done(if key.is_current() {
+                    decoded.image.clone()
+                } else {
+                    Bitmap::default()
+                }),
                 None => {}
             }
         }
@@ -288,12 +335,17 @@ impl WallpaperCache {
         if self.stopped.get() {
             return;
         }
-        self.shown.replace(
-            pictures
-                .iter()
-                .map(|(path, size)| Key::new(path, *size))
-                .collect(),
-        );
+        let keys = pictures
+            .iter()
+            .filter_map(|(path, size)| PictureKey::observe(path, *size))
+            .collect();
+        self.set_shown_keys(keys);
+    }
+    pub(super) fn set_shown_keys(&self, pictures: Vec<PictureKey>) {
+        if self.stopped.get() {
+            return;
+        }
+        self.shown.replace(pictures);
         self.trim_pictures();
         self.schedule_expiry(false);
     }
@@ -488,6 +540,58 @@ mod tests {
         assert_eq!(a.borrow().as_ref().unwrap().bar_rows(), 6);
         assert_eq!(a.borrow().as_ref().unwrap().bar_strip().height(), 6);
         assert_eq!(cache.memory(), (2, 32 * 24 * 4 + 24 * 18 * 4));
+    }
+    #[test]
+    fn ordinary_obsolete_worker_result_never_populates_or_adopts_new_revision() {
+        let f = Fixture::new();
+        let cache = f.cache();
+        let selected = f.picture("A.png", 0xff204060);
+        let replacement = f.picture("B.png", 0xff805020);
+        let size = Size::new(32, 24);
+        let old_key = PictureKey::observe(&selected, size).unwrap();
+        let result = Rc::new(RefCell::new(None));
+        let _old = cache
+            .load_picture_key(old_key.clone(), 4, {
+                let result = result.clone();
+                move |picture| {
+                    result.replace(Some(picture));
+                }
+            })
+            .unwrap();
+        // No owner event dispatch before replacement. Whether the worker
+        // already decoded or has not begun, its old-key completion cannot
+        // be adopted or inserted under a new identity.
+        fs::rename(replacement, &selected).unwrap();
+        f.until(|| result.borrow().is_some());
+        assert!(result.borrow().as_ref().unwrap().is_none());
+        assert!(cache.cached_key(&old_key).is_none());
+        let new_key = PictureKey::observe(&selected, size).unwrap();
+        assert_ne!(new_key, old_key);
+        let new = Rc::new(RefCell::new(None));
+        let _current = cache
+            .load_picture_key(new_key.clone(), 4, {
+                let new = new.clone();
+                move |picture| {
+                    new.replace(picture);
+                }
+            })
+            .unwrap();
+        f.until(|| new.borrow().is_some());
+        let picture = new.borrow().clone().unwrap();
+        assert_eq!(picture.image().pixel(8, 8), 0xff805020);
+        assert!(Rc::ptr_eq(&picture, &cache.cached_key(&new_key).unwrap()));
+        assert!(cache.cached_key(&old_key).is_none());
+        let heard = Cell::new(false);
+        let heard = Rc::new(heard);
+        assert!(
+            cache
+                .load_picture(&selected, size, 4, {
+                    let heard = heard.clone();
+                    move |_| heard.set(true)
+                })
+                .is_none()
+        );
+        assert!(heard.get(), "equal observation uses the same memory key");
     }
     #[test]
     fn source_wallpaper_mru_shown_pins_and_single_shot_expiry() {

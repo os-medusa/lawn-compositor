@@ -1,4 +1,5 @@
 // Original WallpaperCache native disk format and actual Toolkit decoder.
+use super::wallpaper_revision::PictureKey;
 use lawn_toolkit::{
     base::{
         geometry::{Rect, Size},
@@ -20,39 +21,14 @@ use std::{
     time::SystemTime,
 };
 const MAGIC: [u8; 4] = *b"CFWP";
-pub const CACHE_VERSION: u32 = 1;
+pub const CACHE_VERSION: u32 = 2;
 pub const MAX_CACHED_FILES: usize = 4;
 const MAX_DECODE_SIDE: i32 = 16384;
 pub fn default_directory() -> PathBuf {
     paths::cache_home().join("cutefish/wallpapers")
 }
 pub fn cache_key(path: &Path, device_size: Size) -> Vec<u8> {
-    let Ok(resolved) = fs::canonicalize(path) else {
-        return vec![];
-    };
-    let Ok(info) = resolved.metadata() else {
-        return vec![];
-    };
-    if !info.is_file() {
-        return vec![];
-    }
-    let modified = info
-        .mtime()
-        .saturating_mul(1000)
-        .saturating_add(info.mtime_nsec() / 1_000_000);
-    let mut key = resolved.as_os_str().as_bytes().to_vec();
-    key.extend_from_slice(
-        format!(
-            "\n{}\n{}\n{}x{}\n{}",
-            info.size(),
-            modified,
-            device_size.width,
-            device_size.height,
-            CACHE_VERSION
-        )
-        .as_bytes(),
-    );
-    key
+    PictureKey::observe(path, device_size).map_or_else(Vec::new, |key| key.disk_key(CACHE_VERSION))
 }
 fn cache_file_path(directory: &Path, key: &[u8]) -> PathBuf {
     directory.join(CryptographicHash::hash_hex(key, Algorithm::Sha1))
@@ -250,20 +226,38 @@ fn write_cache_file(directory: &Path, path: &Path, key: &[u8], bitmap: &Bitmap<'
     trim_directory(directory);
 }
 pub fn cached_or_decode(path: &Path, device_size: Size, directory: &Path) -> Bitmap<'static> {
-    let key = cache_key(path, device_size);
-    if key.is_empty() || device_size.is_empty() || directory.as_os_str().is_empty() {
-        return decode(path, device_size);
+    let Some(key) = PictureKey::observe(path, device_size) else {
+        return Bitmap::default();
+    };
+    let image = cached_or_decode_key(&key, directory);
+    if key.matches_selection(path, device_size) {
+        image
+    } else {
+        Bitmap::default()
     }
-    let filename = cache_file_path(directory, &key);
-    let cached = read_cache_file(&filename, &key);
-    if !cached.is_null() {
-        return cached;
-    }
-    let image = decode(path, device_size);
-    if !image.is_null() {
+}
+/// The disk and in-flight request use the identical captured key. Validate
+/// the source before and after loading, and only schedule writes for bytes
+/// obtained while that revision was observed.
+pub(super) fn cached_or_decode_key(key: &PictureKey, directory: &Path) -> Bitmap<'static> {
+    let encoded = key.disk_key(CACHE_VERSION);
+    let filename = cache_file_path(directory, &encoded);
+    let Some((image, write)) = key.read_current(|path, size| {
+        if !directory.as_os_str().is_empty() {
+            let cached = read_cache_file(&filename, &encoded);
+            if !cached.is_null() {
+                return (cached, false);
+            }
+        }
+        (decode(path, size), !directory.as_os_str().is_empty())
+    }) else {
+        return Bitmap::default();
+    };
+    if write && !image.is_null() {
         let directory = directory.to_path_buf();
         let image = image.clone();
-        ThreadPool::global().post(move || write_cache_file(&directory, &filename, &key, &image));
+        ThreadPool::global()
+            .post(move || write_cache_file(&directory, &filename, &encoded, &image));
     }
     image
 }

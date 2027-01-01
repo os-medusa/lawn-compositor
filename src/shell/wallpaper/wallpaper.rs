@@ -8,6 +8,7 @@ use super::{
     },
     managed_heic_asset::Asset,
     wallpaper_cache::{RequestHandle, WallpaperCache},
+    wallpaper_revision::{PictureKey, SourceRevision},
 };
 use crate::{
     compositor::{
@@ -150,19 +151,12 @@ pub fn bar_rows_for(size: Size, device_size: Size) -> i32 {
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SampleKey {
-    path: PathBuf,
-    width: i32,
-    height: i32,
+    picture: PictureKey,
     rows: i32,
 }
 impl SampleKey {
-    fn new(path: &Path, size: Size, rows: i32) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            width: size.width,
-            height: size.height,
-            rows,
-        }
+    fn new(picture: PictureKey, rows: i32) -> Self {
+        Self { picture, rows }
     }
 }
 // Source CaptureNode renders only this output's wallpaper and named native desktop.
@@ -219,15 +213,13 @@ struct Screen {
     bar_rows: i32,
     generation: u64,
     active: bool,
-    pending_path: PathBuf,
-    pending_size: Size,
+    pending_key: Option<PictureKey>,
     request: Option<RequestHandle>,
     restrip: Option<RequestHandle>,
     pending_done: bool,
     pending_picture: Option<Rc<WallpaperPicture>>,
     sampling: Job,
-    shown_path: PathBuf,
-    shown_size: Size,
+    shown_key: Option<PictureKey>,
     showing_image: bool,
     showing_color: bool,
 }
@@ -257,15 +249,13 @@ impl Screen {
             bar_rows,
             generation: 0,
             active: true,
-            pending_path: PathBuf::new(),
-            pending_size: Size::default(),
+            pending_key: None,
             request: None,
             restrip: None,
             pending_done: false,
             pending_picture: None,
             sampling: Job::default(),
-            shown_path: PathBuf::new(),
-            shown_size: Size::default(),
+            shown_key: None,
             showing_image: false,
             showing_color: false,
         }
@@ -293,7 +283,7 @@ impl Screen {
         capture
     }
     fn swap_pending(&self) -> bool {
-        self.pending_path != self.shown_path || self.pending_size != self.shown_size
+        self.pending_key != self.shown_key
     }
 }
 
@@ -335,6 +325,9 @@ pub struct Wallpaper {
     appearance: RefCell<Option<Rc<AppearanceTransport>>>,
     selection: RefCell<Option<Background>>,
     background: RefCell<Option<Background>>,
+    background_revision: RefCell<Option<SourceRevision>>,
+    ordinary_watch: RefCell<Option<FileWatch>>,
+    ordinary_refresh_queued: Cell<bool>,
     managed_root: PathBuf,
     location_settings: PathBuf,
     phases: RefCell<Option<Phases>>,
@@ -404,6 +397,9 @@ impl Wallpaper {
             appearance: RefCell::default(),
             selection: RefCell::default(),
             background: RefCell::default(),
+            background_revision: RefCell::default(),
+            ordinary_watch: RefCell::default(),
+            ordinary_refresh_queued: Cell::new(false),
             managed_root: if managed_root.as_os_str().is_empty() {
                 data_home().join("backgrounds/cutefish/user/medusa-heic")
             } else {
@@ -441,6 +437,15 @@ impl Wallpaper {
     }
     pub fn background(&self) -> Background {
         self.background.borrow().clone().unwrap_or_default()
+    }
+    /// Existing visual consumers use the effective source observation
+    /// captured by this owner, not their own path-only cache identity.
+    pub(in crate::shell) fn picture_key(&self, extent: Size) -> Option<PictureKey> {
+        let background = self.background.borrow();
+        self.background_revision
+            .borrow()
+            .clone()
+            .and_then(|revision| PictureKey::new(revision, &background.as_ref()?.path, extent))
     }
     /// Persistent registered cover, never the time-dependent displayed still.
     pub fn selection(&self) -> Background {
@@ -645,10 +650,15 @@ impl Wallpaper {
         }
     }
     pub fn set_background(&self, background: Background) {
-        if self.stopped.get() || self.selection.borrow().as_ref() == Some(&background) {
+        if self.stopped.get() {
+            return;
+        }
+        if self.selection.borrow().as_ref() == Some(&background) {
+            self.refresh_ordinary_picture();
             return;
         }
         self.selection.replace(Some(background.clone()));
+        self.ordinary_watch.borrow_mut().take();
         self.phases.borrow_mut().take();
         if background.kind == 0
             && let Some(asset) = Asset::load(&background.path, &self.managed_root)
@@ -703,7 +713,52 @@ impl Wallpaper {
             self.refresh_phase(true);
             return;
         }
+        if background.kind == 0 && !background.path.as_os_str().is_empty() {
+            let weak = self.this.clone();
+            let selected = background.path.clone();
+            let watch = FileWatch::file(&self.ev, &background.path, move || {
+                if let Some(wallpaper) = weak.upgrade() {
+                    if wallpaper.selection().path == selected {
+                        wallpaper.refresh_ordinary_picture();
+                    }
+                }
+            })
+            .ok();
+            self.ordinary_watch.replace(watch);
+        }
         self.apply_phase(background, true);
+    }
+    /// Observe an ordinary selected name only at an owner event/request
+    /// boundary. Equal observations coalesce; replacement or unavailability
+    /// enters the existing generation-scoped visual reload path.
+    fn refresh_ordinary_picture(&self) {
+        if self.stopped.get() || self.sleeping.get() || self.phases.borrow().is_some() {
+            return;
+        }
+        let selected = self.selection.borrow().clone();
+        if let Some(background) = selected.filter(|background| background.kind == 0) {
+            self.apply_phase(background, false);
+        }
+    }
+    /// A stale synchronous cache callback must not re-enter reload. One
+    /// coalesced owner turn observes the latest selection. Keep the flag set
+    /// through that observation so another synchronous rejection cannot
+    /// create a self-sustaining queue; later watcher/demand events still work.
+    fn queue_ordinary_refresh(&self) {
+        if self.stopped.get()
+            || self.sleeping.get()
+            || self.phases.borrow().is_some()
+            || self.ordinary_refresh_queued.replace(true)
+        {
+            return;
+        }
+        let weak = self.this.clone();
+        self.ev.post(move |_| {
+            if let Some(wallpaper) = weak.upgrade() {
+                wallpaper.refresh_ordinary_picture();
+                wallpaper.ordinary_refresh_queued.set(false);
+            }
+        });
     }
     fn refresh_phase(&self, force: bool) {
         if self.stopped.get() || (self.sleeping.get() && !force) {
@@ -791,6 +846,7 @@ impl Wallpaper {
             }
         } else {
             self.refresh_phase(false);
+            self.refresh_ordinary_picture();
         }
     }
     pub fn set_theme(&self, theme: &Theme) {
@@ -801,13 +857,29 @@ impl Wallpaper {
         self.theme_changed();
     }
     fn apply_phase(&self, background: Background, force: bool) {
-        if !force && self.background.borrow().as_ref() == Some(&background) {
+        let revision = if background.kind == 0 {
+            SourceRevision::observe(&background.path)
+        } else {
+            None
+        };
+        if !force
+            && self.background.borrow().as_ref() == Some(&background)
+            && *self.background_revision.borrow() == revision
+        {
             return;
         }
-        self.background.replace(Some(background));
+        self.background.replace(Some(background.clone()));
+        self.background_revision.replace(revision.clone());
         let screens = self.screens.borrow().clone();
         for screen in screens {
             self.reload(&screen);
+            // Do not continue an outer publication superseded by a
+            // synchronous managed fallback or a reentrant observer.
+            if self.background.borrow().as_ref() != Some(&background)
+                || *self.background_revision.borrow() != revision
+            {
+                return;
+            }
         }
         if self.phases.borrow().is_some() {
             let selected = self.selection().path;
@@ -1028,10 +1100,8 @@ impl Wallpaper {
                 return;
             };
             if background.kind != 0 {
-                s.pending_path.clear();
-                s.pending_size = Size::default();
-                s.shown_path.clear();
-                s.shown_size = Size::default();
+                s.pending_key.take();
+                s.shown_key.take();
                 s.showing_image = false;
                 s.showing_color = true;
                 s.node.with(|node| {
@@ -1043,12 +1113,17 @@ impl Wallpaper {
                 if s.output.pixel_size.is_empty() {
                     return;
                 }
-                s.pending_path = background.path.clone();
-                s.pending_size = s.output.pixel_size;
+                s.pending_key = self.picture_key(s.output.pixel_size);
+                if s.pending_key.is_none() {
+                    s.pending_done = true;
+                }
                 (
                     s.generation,
-                    s.swap_pending()
-                        .then(|| (s.pending_path.clone(), s.pending_size, s.bar_rows)),
+                    if s.swap_pending() {
+                        s.pending_key.clone().map(|key| (key, s.bar_rows))
+                    } else {
+                        None
+                    },
                 )
             }
         };
@@ -1061,20 +1136,44 @@ impl Wallpaper {
             self.update_shown_pictures();
             return;
         }
-        if let Some((path, size, rows)) = request {
+        if screen.borrow().pending_key.is_none() && self.phases.borrow().is_some() {
+            let selection = self.selection();
+            if background.path != selection.path {
+                self.apply_phase(selection, false);
+                return;
+            }
+        }
+        if let Some((key, rows)) = request {
             self.update_shown_pictures();
             let weak = self.this.clone();
             let target = Rc::downgrade(screen);
-            let request = self.cache.load_picture(&path, size, rows, move |picture| {
+            let expected = key.clone();
+            let request = self.cache.load_picture_key(key, rows, move |picture| {
                 if let (Some(wallpaper), Some(screen)) = (weak.upgrade(), target.upgrade()) {
-                    if screen.borrow().generation != generation {
+                    if screen.borrow().generation != generation
+                        || screen.borrow().pending_key.as_ref() != Some(&expected)
+                    {
                         return;
                     }
                     let background = wallpaper.background();
                     let selection = wallpaper.selection();
+                    let current = expected.matches_selection(&background.path, expected.size());
+                    if !current && wallpaper.phases.borrow().is_none() {
+                        // A worker may observe a replacement before the
+                        // watch event arrives; keep the old shown key and
+                        // converge through the same owner observation.
+                        {
+                            let mut s = screen.borrow_mut();
+                            s.pending_done = true;
+                            s.pending_picture.take();
+                        }
+                        wallpaper.try_commit(&screen);
+                        wallpaper.queue_ordinary_refresh();
+                        return;
+                    }
+                    let picture = if current { picture } else { None };
                     if picture.is_none()
                         && wallpaper.phases.borrow().is_some()
-                        && screen.borrow().pending_path == background.path
                         && background.path != selection.path
                     {
                         wallpaper.apply_phase(selection, false);
@@ -1093,12 +1192,37 @@ impl Wallpaper {
             }
             return;
         }
+        self.update_shown_pictures();
         self.try_commit(screen);
     }
     fn try_commit(&self, screen: &Rc<RefCell<Screen>>) {
         let background = self.background.borrow().clone();
         let Some(background) = background.filter(|background| background.kind == 0) else {
             return;
+        };
+        // Sampling is asynchronous too. Revalidate the exact wanted
+        // revision before it becomes the shown picture, even when a new
+        // file event is queued but hasn't run yet.
+        let obsolete = {
+            let s = screen.borrow();
+            s.active
+                && s.swap_pending()
+                && s.pending_picture.is_some()
+                && s.pending_key.as_ref().is_some_and(|key| {
+                    !key.matches_selection(&background.path, s.output.pixel_size)
+                })
+        };
+        let managed_fallback = if obsolete {
+            screen.borrow_mut().pending_picture.take();
+            if self.phases.borrow().is_none() {
+                self.queue_ordinary_refresh();
+                None
+            } else {
+                let selection = self.selection();
+                (background.path != selection.path).then_some(selection)
+            }
+        } else {
+            None
         };
         let (swap, primary, key, picture, generation) = {
             let mut s = screen.borrow_mut();
@@ -1109,7 +1233,7 @@ impl Wallpaper {
             if swap && !s.pending_done {
                 return;
             }
-            if swap && s.pending_picture.is_none() {
+            if s.pending_key.is_none() || (swap && s.pending_picture.is_none()) {
                 if !s.showing_image {
                     s.showing_color = true;
                     s.node.with(|node| {
@@ -1117,10 +1241,15 @@ impl Wallpaper {
                     });
                     drop(s);
                     self.update_gradient();
+                } else {
+                    drop(s);
+                }
+                if let Some(selection) = managed_fallback {
+                    self.apply_phase(selection, false);
                 }
                 return;
             }
-            let key = SampleKey::new(&s.pending_path, s.pending_size, s.bar_rows);
+            let key = SampleKey::new(s.pending_key.clone().unwrap(), s.bar_rows);
             let picture = if swap {
                 s.pending_picture.clone()
             } else {
@@ -1181,15 +1310,14 @@ impl Wallpaper {
                 let picture = s.pending_picture.take();
                 s.node
                     .with(|node| WallpaperNode::set_picture(node, picture));
-                s.shown_path = s.pending_path.clone();
-                s.shown_size = s.pending_size;
+                s.shown_key = s.pending_key.clone();
             }
             s.showing_image = true;
             s.showing_color = false;
             if primary {
                 self.samples
                     .borrow()
-                    .get(&SampleKey::new(&s.shown_path, s.shown_size, s.bar_rows))
+                    .get(&SampleKey::new(s.shown_key.clone().unwrap(), s.bar_rows))
                     .copied()
             } else {
                 None
@@ -1207,13 +1335,13 @@ impl Wallpaper {
         picture: Rc<WallpaperPicture>,
         generation: u64,
     ) {
-        let (path, size, rows) = {
+        let (key, rows) = {
             let s = screen.borrow();
-            (s.pending_path.clone(), s.pending_size, s.bar_rows)
+            (s.pending_key.clone().unwrap(), s.bar_rows)
         };
         let weak = self.this.clone();
         let target = Rc::downgrade(screen);
-        let request = self.cache.load(&path, size, move |image| {
+        let request = self.cache.load_key(key, move |image| {
             if let (Some(wallpaper), Some(screen)) = (weak.upgrade(), target.upgrade()) {
                 if screen.borrow().generation != generation {
                     return;
@@ -1252,13 +1380,11 @@ impl Wallpaper {
         for screen in self.screens.borrow().iter() {
             let s = screen.borrow();
             if s.showing_image {
-                pictures.push((s.shown_path.clone(), s.shown_size));
+                pictures.extend(s.shown_key.clone());
             }
-            if !s.pending_path.as_os_str().is_empty() {
-                pictures.push((s.pending_path.clone(), s.pending_size));
-            }
+            pictures.extend(s.pending_key.clone());
         }
-        self.cache.set_shown(&pictures);
+        self.cache.set_shown_keys(pictures);
     }
     fn publish(&self, judged: bool, style: Style) {
         if judged == self.judged.get() && style == self.style.get() {
@@ -1316,6 +1442,7 @@ impl Wallpaper {
         self.follow_session(None);
         self.appearance.borrow_mut().take();
         self.settings_job.borrow_mut().cancel();
+        self.ordinary_watch.borrow_mut().take();
         self.phases.borrow_mut().take();
         self.manager.overview().set_wallpaper_nodes(vec![]);
         if let Some(observer) = self.observer.take() {
@@ -1346,5 +1473,117 @@ impl SessionObserver for Wallpaper {
 impl Drop for Wallpaper {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        compositor::fence_watch::SurfaceDispatcher, core::main_loop::MainLoop, input::seat::Seat,
+        scene::scene::Scene,
+    };
+    use lawn_toolkit::{
+        base::file,
+        ui::bitmap::{Bitmap, Format},
+    };
+    use std::{fs, thread, time::Instant};
+
+    #[test]
+    fn ordinary_synchronous_stale_callback_coalesces_one_owner_turn() {
+        let temp =
+            file::temporary_directory(&std::env::temp_dir(), "wallpaper-owner-turn-").unwrap();
+        let selected = temp.path().join("selected.png");
+        let replacement = temp.path().join("replacement.png");
+        let size = Size::new(144, 96);
+        let write = |path: &Path, color| {
+            let mut bitmap = Bitmap::new(size.width, size.height, Format::Argb32Premultiplied);
+            bitmap.fill(color);
+            assert!(bitmap.save_png(path));
+        };
+        write(&selected, 0xff204060);
+        write(&replacement, 0xff805020);
+        let old = SourceRevision::observe(&selected).unwrap();
+        let main = MainLoop::new().unwrap();
+        let ev = main.event_loop();
+        let scene = Scene::default();
+        let dispatcher = SurfaceDispatcher::with_surface_container(ev.clone(), scene.root());
+        let manager = WindowManager::new(dispatcher.clone(), ev.clone(), Some(Seat::new()));
+        dispatcher
+            .mutate(|tree| {
+                manager.set_output_bounds(tree, Rect::new(0, 0, size.width, size.height))
+            })
+            .unwrap();
+        let wallpaper = dispatcher
+            .mutate(|tree| {
+                Wallpaper::with_managed_settings(
+                    tree,
+                    ev,
+                    manager.clone(),
+                    temp.path().join("cache"),
+                    temp.path().join("services.conf"),
+                    temp.path().join("not-managed"),
+                    temp.path().join("location.conf"),
+                )
+            })
+            .unwrap();
+        let background = Background {
+            kind: 0,
+            path: selected.clone(),
+            color: UiColor::rgb(0x112233),
+        };
+        // Isolate the exact request boundary: the owner already observed the
+        // old source, but a rename occurs before its first screen request.
+        // Do not install a FileWatch in this fixture; native watch delivery
+        // is covered separately. The cache calls back synchronously here.
+        wallpaper.selection.replace(Some(background.clone()));
+        wallpaper.background.replace(Some(background));
+        wallpaper.background_revision.replace(Some(old.clone()));
+        let screen = wallpaper.screens.borrow()[0].clone();
+        fs::rename(&replacement, &selected).unwrap();
+        let new = SourceRevision::observe(&selected).unwrap();
+        assert_ne!(new, old);
+        let changes = Rc::new(Cell::new(0));
+        let _subscription = wallpaper.background_changed.connect({
+            let weak = Rc::downgrade(&wallpaper);
+            let changes = changes.clone();
+            move |_| {
+                let wallpaper = weak.upgrade().unwrap();
+                changes.set(changes.get() + 1);
+                assert!(wallpaper.ordinary_refresh_queued.get());
+                // A reentrant stale-rejection request during the queued
+                // observation must not arrange a fresh self-driven turn.
+                wallpaper.queue_ordinary_refresh();
+            }
+        });
+        for _ in 0..3 {
+            wallpaper.reload(&screen);
+            assert!(screen.borrow().pending_done);
+            assert!(screen.borrow().pending_picture.is_none());
+            assert!(wallpaper.ordinary_refresh_queued.get());
+            assert_eq!(wallpaper.background_revision.borrow().as_ref(), Some(&old));
+        }
+        assert_eq!(changes.get(), 0, "no synchronous recursive reload");
+        ev.dispatch().unwrap();
+        assert_eq!(changes.get(), 1);
+        assert_eq!(wallpaper.background_revision.borrow().as_ref(), Some(&new));
+        assert!(!wallpaper.ordinary_refresh_queued.get());
+        let expected = PictureKey::observe(&selected, size).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while screen.borrow().shown_key.as_ref() != Some(&expected) {
+            ev.dispatch().unwrap();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let picture = screen
+            .borrow()
+            .node
+            .with(|node| node.behavior::<WallpaperNode>().unwrap().picture())
+            .flatten()
+            .unwrap();
+        assert_eq!(picture.image().pixel(8, 8), 0xff805020);
+        assert_eq!(changes.get(), 1);
+        assert!(!wallpaper.ordinary_refresh_queued.get());
+        wallpaper.shutdown();
     }
 }
