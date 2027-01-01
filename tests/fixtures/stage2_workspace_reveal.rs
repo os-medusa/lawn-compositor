@@ -1,6 +1,9 @@
-//! Observe real XDG/SHM client storage across a nonanimated WM desk switch.
+//! Observe real XDG/SHM client storage across ordinary and animated WM desk switches.
 //! The native output uses actual software EGL and recording KMS, not scanout.
-use super::{EglTarget, NativeRuntimeFixture, Observation, Reason, SIZE, no_color_config, quiesce};
+use super::{
+    EglTarget, NativeRuntimeFixture, Observation, Reason, SIZE, dispatch_recorded_outputs,
+    no_color_config, quiesce,
+};
 use lawn_compositor::{
     backend::drm::scene_output_host::{SceneDrawCallbacks, SceneDrawSettings},
     compositor::{
@@ -9,7 +12,8 @@ use lawn_compositor::{
         output_scale::OutputScale,
         sub_surface::SurfaceId,
     },
-    core::main_loop::MainLoop,
+    core::{main_loop::MainLoop, shell_desks_runtime::ShellDesksRuntime},
+    decoration::decoration_theme::Theme,
     display::{
         display_manager::DisplayManager,
         native_scene_output::{SceneOutputBinding, SceneOutputContext},
@@ -19,7 +23,7 @@ use lawn_compositor::{
     render::{
         egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
     },
-    scene::scene::Scene,
+    scene::{desk_switch_node::DeskSwitchNode, scene::Scene},
     wayland::{
         protocols::{
             ProtocolState, wl_compositor::create_compositor_global, wl_shm::create_shm_global,
@@ -35,7 +39,7 @@ use lawn_compositor::{
 };
 use lawn_toolkit::base::geometry::{Rect, Size};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::File,
     io::Write,
     os::{fd::AsFd, unix::net::UnixStream},
@@ -335,6 +339,7 @@ impl Peer {
 }
 
 struct WorkspaceFixture<const N: usize> {
+    scene: Rc<Scene>,
     compositor: SurfaceDispatcher,
     wm: Rc<WindowManager>,
     server: Rc<Server<ProtocolState>>,
@@ -424,6 +429,7 @@ fn workspace_fixture<const N: usize>(
     output.flip(1, 1);
     quiesce(&outputs);
     WorkspaceFixture {
+        scene,
         compositor,
         wm,
         server,
@@ -461,6 +467,7 @@ fn native_workspace_reveal_copies_latest_deferred_shm_and_delivers_callbacks() {
         outputs,
         observed,
         _binding,
+        ..
     } = workspace_fixture(
         Output {
             name: "workspace-reveal".into(),
@@ -714,6 +721,7 @@ fn native_workspace_reveal_coalesces_two_scaled_hidden_clients_independently() {
         outputs,
         observed,
         _binding,
+        ..
     } = workspace_fixture(
         model,
         // Per window, local physical (4,8) outside and (7,7) inside
@@ -988,6 +996,457 @@ fn native_workspace_reveal_coalesces_two_scaled_hidden_clients_independently() {
     );
 
     for peer in hidden.into_iter().map(|(peer, _, _)| peer).chain([b]) {
+        peer.command(Command::Stop, &server, output);
+        peer.join.join().unwrap();
+    }
+    quiesce(&outputs);
+}
+
+#[test]
+fn native_animated_workspace_reveal_keeps_latest_snapshot_then_live_content() {
+    const MAGENTA: Bgra = [255, 0, 255, 255];
+    let model = Output {
+        name: "workspace-reveal-animation".into(),
+        display_id: "workspace-reveal-animation".into(),
+        pixel_size: SIZE,
+        ..Default::default()
+    };
+    let output_name = model.name.clone();
+    let WorkspaceFixture {
+        scene,
+        compositor,
+        wm,
+        server,
+        outputs,
+        observed,
+        _binding,
+    } = workspace_fixture(model, [(16, 18), (19, 17)]);
+    let output = &outputs[0];
+    // Exactly the production desk-overlay owner and all-purpose visibility
+    // predicate. The ordinary fixtures above remain nonanimated.
+    let theme = Rc::new(Theme::default());
+    let overlays = ShellDesksRuntime::attach(&wm, &scene.root().reference(), &theme).unwrap();
+    compositor
+        .mutate(|tree| tree.set_extra_visibility(Some(overlays.visibility_predicate())))
+        .unwrap();
+    quiesce(&outputs);
+    let desk_a = wm.desks().active_desk();
+    let target_index = wm.desks().desk_index(&desk_a);
+    let find = |title| {
+        wm.windows()
+            .into_iter()
+            .find(|w| w.title() == title)
+            .expect("mapped real XDG window")
+    };
+    let pixels = || *observed.pixels.borrow().last().unwrap();
+    let uploads = || compositor.read(|tree| tree.texture_upload_work());
+    let stats = || output.runtime.inspect(|d| d.statistics()).unwrap();
+    let poll = |peer: &Peer| peer.command(Command::Poll, &server, output);
+    let initial = Receipts {
+        releases: vec![0],
+        callbacks: vec![0],
+    };
+    let a = Peer::start(&server, "animated hidden A", RED);
+    a.receive(&server, output);
+    let wa = find("animated hidden A");
+    let aid = place(&compositor, &wa, bounds());
+    quiesce(&outputs);
+    assert_eq!(pixels(), [argb(RED); 2]);
+    assert_eq!(poll(&a), initial);
+    assert_eq!(wm.desks().desk_of(&wa).unwrap().id(), desk_a.id());
+
+    // First reach B without an animation and settle both initial client buffers.
+    let desk_b = wm
+        .desks()
+        .new_desk(DesksCreationRemovalSource::Keyboard, "animated visible B")
+        .unwrap();
+    compositor
+        .mutate(|tree| {
+            wm.desks()
+                .activate_desk(tree, &desk_b, DesksSwitchSource::DeskRestored)
+        })
+        .unwrap();
+    let b = Peer::start(&server, "animated visible B", BLUE);
+    b.receive(&server, output);
+    let wb = find("animated visible B");
+    let bid = place(&compositor, &wb, bounds());
+    quiesce(&outputs);
+    assert_eq!(pixels(), [argb(BLUE); 2]);
+    assert_eq!(poll(&b), initial);
+    assert_eq!(wm.desks().desk_of(&wb).unwrap().id(), desk_b.id());
+    assert_eq!(wm.desks().active_desk().id(), desk_b.id());
+    assert!(
+        compositor.read(|tree| { !tree.effectively_visible(aid) && tree.effectively_visible(bid) })
+    );
+    assert!(wm.desks().animation().is_none());
+    assert_eq!(uploads().pending, 0);
+    let baseline = uploads().copied_storage_transactions_accepted;
+
+    // The public injected outgoing capture callback is the available
+    // integration-test seam. It calls the genuine native capture owner on
+    // B's already-uploaded texture and paints the supplied covered content.
+    // No nested tree borrow or manual texture upload: the private
+    // CaptureRuntime multi-head/policy gates are not qualified here.
+    let shots = Rc::new(Cell::new(0));
+    let paints = Rc::new(Cell::new(0));
+    let capture_runtime = output.runtime.downgrade();
+    let shot_count = shots.clone();
+    let paint_count = paints.clone();
+    wm.desks().set_screenshotter(Some(Rc::new(move |paint| {
+        let texture = capture_runtime
+            .upgrade()
+            .unwrap()
+            .capture_transition(&mut |renderer| {
+                assert_eq!(renderer.state().output_context().output_id, output_name);
+                assert_eq!(
+                    renderer.state().output_context().logical_viewport,
+                    Rect::from(SIZE)
+                );
+                paint_count.set(paint_count.get() + 1);
+                paint(renderer);
+            })
+            .unwrap()
+            .expect("actual outgoing native EGL capture");
+        assert_eq!(texture.size(), SIZE);
+        shot_count.set(shot_count.get() + 1);
+        [(output_name.clone(), Some(texture))].into_iter().collect()
+    })));
+
+    #[derive(Clone, Copy, Debug)]
+    struct Phase {
+        active: bool,
+        taken: bool,
+        animating: bool,
+        tracking: bool,
+        desk: i32,
+    }
+    let phase_of = |switch: &lawn_compositor::scene::node::NodeRef| {
+        switch
+            .with(|node| {
+                let switch = node.behavior::<DeskSwitchNode>().unwrap();
+                Phase {
+                    active: switch.is_active(),
+                    taken: switch.ending_screenshot_taken(),
+                    animating: switch.is_animating(),
+                    tracking: switch.is_tracking(),
+                    desk: switch.most_visible_desk(),
+                }
+            })
+            .unwrap()
+    };
+    let phases = Rc::new(RefCell::new(Vec::new()));
+    let phase_log = phases.clone();
+    let switch_node = overlays.switch.clone();
+    // Passive read-only state sampled immediately after an actual successful
+    // pbuffer frame. Never inspect or mutate the hierarchy from the renderer.
+    observed.after_frame.replace(Some(Rc::new(move |index| {
+        phase_log.borrow_mut().push((index, phase_of(&switch_node)));
+    })));
+
+    // Exercise both native snapshots once, before either client has new damage.
+    // With an empty Mesa shader cache the first EGL capture can exceed the real
+    // screenshot timeout. Warm-up must still capture and settle cleanly, but
+    // only the *second* transition below qualifies animated reveal correctness.
+    // No extra client commit, forced wake, synthetic tick or timeout change.
+    let warm_first = observed.pixels.borrow().len();
+    let warm_stats = stats();
+    compositor
+        .mutate(|tree| {
+            wm.desks()
+                .activate_desk(tree, &desk_a, DesksSwitchSource::DeskSwitchShortcut)
+        })
+        .unwrap();
+    assert_eq!(
+        wm.desks().animation().unwrap().ending_desk_index(),
+        target_index
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    while wm.desks().animation().is_some() || phase_of(&overlays.switch).active {
+        dispatch_recorded_outputs(&outputs);
+        assert!(
+            Instant::now() < until,
+            "initial native capture did not settle"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    quiesce(&outputs);
+    {
+        let samples = phases.borrow();
+        let (index, captured) = samples
+            .first()
+            .copied()
+            .expect("first native warm-up frame");
+        assert_eq!(index, warm_first);
+        assert!(
+            captured.active && captured.taken,
+            "expected genuine target capture"
+        );
+        assert_eq!(observed.pixels.borrow()[index], [argb(BLUE); 2]);
+        assert!(!samples.last().unwrap().1.active);
+    }
+    assert_eq!((shots.get(), paints.get()), (1, 1));
+    assert_eq!(wm.desks().active_desk().id(), desk_a.id());
+    assert_eq!(pixels(), [argb(RED); 2], "clean target live after warm-up");
+    assert!(stats().kms_commits > warm_stats.kms_commits);
+    assert!(stats().unique_completions > warm_stats.unique_completions);
+    assert_eq!(uploads().pending, 0);
+    assert_eq!(uploads().copied_storage_transactions_accepted, baseline);
+    assert_eq!(poll(&a), initial);
+    assert_eq!(poll(&b), initial);
+
+    compositor
+        .mutate(|tree| {
+            wm.desks()
+                .activate_desk(tree, &desk_b, DesksSwitchSource::DeskRestored)
+        })
+        .unwrap();
+    quiesce(&outputs);
+    assert_eq!(wm.desks().active_desk().id(), desk_b.id());
+    assert!(wm.desks().animation().is_none() && !phase_of(&overlays.switch).active);
+    assert!(
+        compositor.read(|tree| !tree.effectively_visible(aid) && tree.effectively_visible(bid))
+    );
+    assert_eq!(
+        pixels(),
+        [argb(BLUE); 2],
+        "clean outgoing live after restore"
+    );
+    assert_eq!((shots.get(), paints.get()), (1, 1));
+    assert_eq!(uploads().pending, 0);
+    assert_eq!(uploads().copied_storage_transactions_accepted, baseline);
+    assert_eq!(poll(&a), initial);
+    assert_eq!(poll(&b), initial);
+
+    // Legal damage: first change the entire hidden backing, then its one
+    // pixel. Both updates must wait for reveal; the latest backing retains
+    // the new green outside the last physical damage rectangle.
+    for frame in [
+        Frame::full(1, GREEN),
+        Frame {
+            tag: 2,
+            background: GREEN,
+            patch: Some(YELLOW),
+            damage: patch_rect(),
+        },
+    ] {
+        a.command(Command::Commit(frame), &server, output);
+        quiesce(&outputs);
+        assert_eq!(uploads().copied_storage_transactions_accepted, baseline);
+        assert_eq!(uploads().pending, 1);
+        assert_eq!(
+            poll(&a),
+            Receipts {
+                releases: (0..frame.tag).collect(),
+                callbacks: vec![0],
+            }
+        );
+        compositor.read(|tree| {
+            assert!(tree.can_defer_texture_upload(aid));
+            assert_eq!(
+                tree.surface(aid).unwrap().committed_frame_callback_count(),
+                frame.tag as usize
+            );
+            assert_eq!(
+                tree.surface(aid).unwrap().in_flight_frame_callback_count(),
+                0
+            );
+        });
+    }
+    // B is an independent positive control and the actual outgoing
+    // snapshot. Its fresh storage is fully accepted before the shortcut.
+    let before_b = stats();
+    b.command(Command::Commit(Frame::full(1, MAGENTA)), &server, output);
+    quiesce(&outputs);
+    assert_eq!(pixels(), [argb(MAGENTA); 2]);
+    assert_eq!(
+        poll(&b),
+        Receipts {
+            releases: vec![0, 1],
+            callbacks: vec![0, 1],
+        }
+    );
+    assert_eq!(
+        poll(&a),
+        Receipts {
+            releases: vec![0, 1],
+            callbacks: vec![0],
+        }
+    );
+    assert_eq!(uploads().copied_storage_transactions_accepted, baseline + 1);
+    assert_eq!(uploads().pending, 1);
+    assert!(stats().unique_completions > before_b.unique_completions);
+
+    // Only the measured transition may satisfy the strict phase/pixel assertions.
+    phases.borrow_mut().clear();
+    let before_reveal = uploads();
+    let before_frame = stats();
+    let before_begins = observed.begins.get();
+    let old_frames = observed.pixels.borrow().len();
+    compositor
+        .mutate(|tree| {
+            wm.desks()
+                .activate_desk(tree, &desk_a, DesksSwitchSource::DeskSwitchShortcut)
+        })
+        .unwrap();
+    // Real DeskAnimation prepares the target behind the retained outgoing
+    // strip without drawing, uploading target storage, or issuing KMS yet.
+    assert_eq!(wm.desks().active_desk().id(), desk_a.id());
+    assert_eq!(
+        wm.desks().animation().unwrap().ending_desk_index(),
+        target_index
+    );
+    let launched = phase_of(&overlays.switch);
+    assert!(launched.active && !launched.taken && !launched.animating);
+    compositor.read(|tree| {
+        assert!(tree.effectively_visible(aid) && !tree.effectively_visible(bid));
+        // The synchronous outgoing snapshot did not advance either target
+        // callback: only the subsequent ordinary native draw may do so.
+        assert_eq!(
+            tree.surface(aid).unwrap().committed_frame_callback_count(),
+            2
+        );
+        assert_eq!(
+            tree.surface(aid).unwrap().in_flight_frame_callback_count(),
+            0
+        );
+    });
+    assert_eq!(shots.get(), 2);
+    assert_eq!(paints.get(), 2);
+    assert_eq!(observed.begins.get(), before_begins);
+    assert_eq!(observed.pixels.borrow().len(), old_frames);
+    assert_eq!(stats().kms_commits, before_frame.kms_commits);
+    assert_eq!(stats().unique_completions, before_frame.unique_completions);
+    assert_eq!(uploads().pending, 1);
+    assert_eq!(
+        uploads().copied_storage_transactions_accepted,
+        before_reveal.copied_storage_transactions_accepted
+    );
+
+    // Only the native frame clock and actual posted animation callbacks
+    // advance the live desk switch. Retire matching recording KMS cookies
+    // as in the ordinary tests; no new client commit, forced repaint,
+    // synthetic animation-clock advance or finish_now.
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut observed_capture = false;
+    loop {
+        dispatch_recorded_outputs(&outputs);
+        if !observed_capture
+            && phases
+                .borrow()
+                .iter()
+                .any(|(_, phase)| phase.active && phase.taken)
+        {
+            observed_capture = true;
+            // The normal renderer's texture preparation must accept the
+            // latest deferred backing before DeskSwitchNode's target shot.
+            assert_eq!(
+                uploads().copied_storage_transactions_accepted,
+                before_reveal.copied_storage_transactions_accepted + 1
+            );
+            assert_eq!(uploads().pending, 0);
+        }
+        if wm.desks().animation().is_none() && !phase_of(&overlays.switch).active {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "real native desk animation did not settle"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        observed_capture,
+        "normal native frame must take the target shot"
+    );
+    quiesce(&outputs);
+    let phases = phases.borrow();
+    let frames = observed.pixels.borrow();
+    let (first_index, first) = phases
+        .first()
+        .copied()
+        .expect("actual first animation frame");
+    assert_eq!(first_index, old_frames);
+    assert!(first.active && first.taken && !first.animating && !first.tracking);
+    assert_eq!(
+        frames[first_index],
+        [argb(MAGENTA); 2],
+        "retained outgoing snapshot covers the activated live desk before motion"
+    );
+    let moving = phases
+        .iter()
+        .position(|(_, phase)| phase.active && phase.taken && phase.animating)
+        .expect("actual animated native frame, not screenshot-timeout fallback");
+    let first_live = phases
+        .iter()
+        .enumerate()
+        .skip(moving + 1)
+        .find(|(_, (_, phase))| !phase.active)
+        .map(|(index, _)| index)
+        .expect("actual first live native frame after animation");
+    let (settled_index, settled) = phases[first_live - 1];
+    assert!(settled.active && settled.taken && !settled.animating && !settled.tracking);
+    assert_eq!(settled.desk, target_index);
+    let expected = [argb(GREEN), argb(YELLOW)];
+    // While still active the DeskSwitchNode's retained strip covers the
+    // live workspace. At its settled position these probes are the actual
+    // ending snapshot, not a later live repaint hiding a stale capture.
+    assert_eq!(frames[settled_index], expected, "settled target snapshot");
+    assert_eq!(
+        frames[phases[first_live].0], expected,
+        "first inactive live frame"
+    );
+    assert_eq!(*frames.last().unwrap(), expected);
+    drop(frames);
+    drop(phases);
+    let after_frame = stats();
+    assert!(
+        after_frame.kms_commits > before_frame.kms_commits
+            && after_frame.unique_completions > before_frame.unique_completions
+    );
+    assert!(wm.desks().animation().is_none());
+    assert!(!wa.is_desk_hidden() && wb.is_desk_hidden());
+    assert_eq!(
+        uploads().copied_storage_transactions_accepted,
+        before_reveal.copied_storage_transactions_accepted + 1
+    );
+    assert_eq!(uploads().pending, 0);
+    // During the visible effect a frame callback can be delivered at Drawn;
+    // no requirement that it waits for live reveal or physical presentation.
+    let expected_a = Receipts {
+        releases: vec![0, 1, 2],
+        callbacks: vec![0, 1, 2],
+    };
+    let expected_b = Receipts {
+        releases: vec![0, 1],
+        callbacks: vec![0, 1],
+    };
+    assert_eq!(poll(&a), expected_a);
+    assert_eq!(poll(&b), expected_b);
+    compositor.read(|tree| {
+        assert_eq!(
+            tree.surface(aid).unwrap().committed_frame_callback_count(),
+            0
+        );
+        assert_eq!(
+            tree.surface(aid).unwrap().in_flight_frame_callback_count(),
+            0
+        );
+    });
+    let settled_work = uploads();
+    quiesce(&outputs);
+    assert_eq!(poll(&a), expected_a);
+    assert_eq!(poll(&b), expected_b);
+    assert_eq!(
+        uploads(),
+        settled_work,
+        "no duplicate texture/callback debt after reveal"
+    );
+    assert_eq!(shots.get(), 2);
+    assert_eq!(paints.get(), 2);
+
+    observed.after_frame.replace(None);
+    wm.desks().set_screenshotter(None);
+    for peer in [a, b] {
         peer.command(Command::Stop, &server, output);
         peer.join.join().unwrap();
     }

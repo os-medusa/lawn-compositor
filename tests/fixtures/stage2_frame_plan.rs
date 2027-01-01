@@ -28,7 +28,7 @@ use lawn_compositor::{
         egl_renderer::EglRenderer,
         output_render_context::OutputRenderContext,
         renderer::{Color, Renderer},
-        texture::PixelFormat,
+        texture::{PixelFormat, Texture},
     },
     scene::{node_behavior::ColorNode, scene::Scene},
 };
@@ -48,6 +48,8 @@ struct Observation<const N: usize = 2> {
     // Exact device-space sample pixels from every completed software frame.
     pixels: RefCell<Vec<[u32; N]>>,
     callbacks: Cell<u64>,
+    // Optional test observation tied to a successfully finished real frame.
+    after_frame: RefCell<Option<Rc<dyn Fn(usize)>>>,
 }
 
 // This storage denotes an accepted *recording* KMS frame. The EGL pbuffer is
@@ -61,6 +63,18 @@ struct EglTarget<const N: usize = 2> {
     samples: [(i32, i32); N],
 }
 impl<const N: usize> CompositedTarget for EglTarget<N> {
+    fn capture_transition(
+        &mut self,
+        renderer: &mut EglRenderer,
+        context: OutputRenderContext,
+        paint: &mut dyn FnMut(&mut EglRenderer),
+    ) -> Option<Box<dyn Texture>> {
+        // Same actual native offscreen path as the existing CountingTarget.
+        renderer
+            .capture_transition_texture(self.target.clone(), context, paint)
+            .map(|texture| texture as Box<dyn Texture>)
+    }
+
     fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
         let context = renderer.state().output_context().clone();
         let ok = renderer.begin_frame(self.target.clone());
@@ -97,12 +111,18 @@ impl<const N: usize> CompositedTarget for EglTarget<N> {
             return (false, None);
         }
         self.observed.final_tokens.borrow_mut().push(final_token);
-        let mut frames = self.observed.pixels.borrow_mut();
-        frames.push(pixels);
+        let count = {
+            let mut frames = self.observed.pixels.borrow_mut();
+            frames.push(pixels);
+            frames.len()
+        };
+        if let Some(observe) = self.observed.after_frame.borrow().as_ref() {
+            observe(count - 1);
+        }
         (
             true,
             Some(CompositedBuffer {
-                primary: composed(55 + frames.len() as u32),
+                primary: composed(55 + count as u32),
                 storage: Box::new(LocalEglStorage),
             }),
         )
@@ -123,27 +143,32 @@ fn shm(bgra: [u8; 4]) -> Rc<dyn SurfaceBuffer> {
 }
 
 // Dispatch actual event-loop work, then acknowledge only exact outstanding
-// recording KMS cookies. Allow warm-up/reentrant source posts to settle; no
-// deadline/watts/physical performance conclusion is drawn from this loop.
+// recording KMS cookies. No synthetic animation frames or clock advances.
+fn dispatch_recorded_outputs(outputs: &[NativeRuntimeFixture]) {
+    for output in outputs {
+        output.main.event_loop().dispatch().unwrap();
+        if let Some(frame) = output
+            .runtime
+            .inspect(|driver| driver.frames().pending_frame())
+            .unwrap()
+        {
+            let sequence = output
+                .runtime
+                .inspect(|driver| driver.statistics().last_kernel_sequence)
+                .unwrap()
+                + 1;
+            output.flip(frame, sequence);
+        }
+        assert!(output.runtime.take_error().is_none());
+    }
+}
+
+// Allow warm-up/reentrant source posts to settle; no deadline/watts/physical
+// performance conclusion is drawn from this loop.
 fn quiesce(outputs: &[NativeRuntimeFixture]) {
     let mut quiet = 0;
     for _ in 0..500 {
-        for output in outputs {
-            output.main.event_loop().dispatch().unwrap();
-            if let Some(frame) = output
-                .runtime
-                .inspect(|driver| driver.frames().pending_frame())
-                .unwrap()
-            {
-                let sequence = output
-                    .runtime
-                    .inspect(|driver| driver.statistics().last_kernel_sequence)
-                    .unwrap()
-                    + 1;
-                output.flip(frame, sequence);
-            }
-            assert!(output.runtime.take_error().is_none());
-        }
+        dispatch_recorded_outputs(outputs);
         if outputs.iter().all(|output| {
             output.runtime.wakeup_armed().is_none() && output.runtime.timeout_armed().is_none()
         }) {
