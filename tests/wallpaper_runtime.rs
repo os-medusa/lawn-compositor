@@ -222,3 +222,294 @@ fn native_wallpaper_follows_applied_outputs_and_invalidates_internal_desktop_sou
     });
     assert!(owner.wallpaper.nodes().is_empty());
 }
+
+#[test]
+fn native_wallpaper_runtime_retains_single_image_across_visual_overlay_recreation() {
+    use lawn_compositor::{
+        core::shell_layers::ShellLayers,
+        render::{
+            egl_context::EglContext,
+            egl_render_target::EglRenderTarget,
+            egl_renderer::EglRenderer,
+            gl_texture::{GlTexture, TextureCount},
+            output_render_context::OutputRenderContext,
+            renderer::{Color as RenderColor, Renderer},
+            texture::PixelFormat,
+        },
+        scene::node_behavior::ColorNode,
+        session::secure_container::SecureContainer,
+    };
+    use lawn_toolkit::ui::bitmap::{Bitmap, Format};
+    use std::cell::RefCell;
+
+    const SIZE: Size = Size::new(192, 160);
+    const WALL: u32 = 0xff204060;
+    const RED: u32 = 0xffff0000;
+    const GREEN: u32 = 0xff00ff00;
+    const BLUE: u32 = 0xff0000ff;
+    const YELLOW: u32 = 0xffffff00;
+
+    // All appearance input is supplied by this fixture; no user wallpaper,
+    // ambient settings service, actual login, or authentication UI is used.
+    let tmp = Temp::new();
+    let path = tmp.0.join("synthetic-wallpaper.png");
+    let mut image = Bitmap::new(SIZE.width, SIZE.height, Format::Argb32Premultiplied);
+    image.fill(WALL);
+    assert!(image.save_png(&path));
+    drop(image);
+    let services = tmp.0.join("services.conf");
+    fs::write(
+        &services,
+        format!(
+            "[Appearance]\nBackgroundType=0\nWallpaper={}\nBackgroundColor=#112233\n",
+            path.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let main = MainLoop::new().unwrap();
+    let event_loop = main.event_loop();
+    let scene = Scene::default();
+    scene.set_size(SIZE);
+    let layers = ShellLayers::new(&scene).unwrap();
+    let tree = layers
+        .surfaces
+        .with(|node| SurfaceDispatcher::with_surface_container(event_loop.clone(), node))
+        .unwrap();
+    let seat = Seat::new();
+    let windows = WindowManager::new(tree.clone(), event_loop.clone(), Some(seat.clone()));
+    let input = InputManager::new(seat, tree.clone(), event_loop.clone());
+    let display = Rc::new(DisplayManager::default());
+    let theme = Rc::new(Theme::default());
+    // The original protected visual subtree is used solely as a scene
+    // overlay. The isolated controller remains Active throughout this test;
+    // no lock, authorization, presentation or input gate is exercised.
+    let secure =
+        SecureContainer::with_settings(layers.secure.clone(), event_loop, services.clone());
+    let session = SessionController::new(Some(secure.clone()), None, SessionState::Active);
+    tree.mutate(|t| windows.set_display_manager(t, Some(&display)))
+        .unwrap();
+    let owner = WallpaperRuntime::attach(WallpaperDependencies {
+        event_loop,
+        compositor: tree.clone(),
+        windows: windows.clone(),
+        display: display.clone(),
+        session: session.clone(),
+        theme: theme.clone(),
+        appearance_bus: None,
+        cache_directory: tmp.0.join("cache"),
+        services_settings: services,
+        shell_settings: tmp.0.join("shell.conf"),
+        managed_root: tmp.0.join("heic"),
+        location_settings: tmp.0.join("wallpaper.conf"),
+    })
+    .unwrap();
+
+    let mut models = [Output {
+        name: "wallpaper-continuity".into(),
+        model: "wallpaper-continuity-fixture".into(),
+        pixel_size: SIZE,
+        physical_size_mm: Size::new(192, 160),
+        refresh_milli_hz: 60_000,
+        preferred: true,
+        ..Default::default()
+    }];
+    tree.mutate(|t| {
+        windows.set_output_bounds(t, Rect::from(SIZE));
+        assert!(initialize_virtual(
+            &display,
+            &mut models,
+            "wallpaper-continuity-test",
+            &[],
+            t,
+            &input
+        ));
+    })
+    .unwrap();
+    let applied = display.applied().expect("applied synthetic display");
+    assert_eq!(applied.logical_displays.len(), 1);
+    let logical = &applied.logical_displays[0];
+    assert_eq!(logical.bounds, Rect::from(SIZE));
+    assert_eq!(logical.scale, OutputScale::default());
+    assert_eq!(logical.destinations.len(), 1);
+    let desktop_name = logical.wayland_name.clone();
+    let secure_name = logical.destinations[0].value().to_owned();
+    // The actual WallpaperRuntime has already installed its shared loader.
+    // Configure the visual output geometry through the existing controller.
+    session.set_display_configuration(&applied);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(owner.wallpaper.is_ready()
+        && owner.wallpaper.is_judged()
+        && secure.is_wallpaper_ready())
+    {
+        main.event_loop().dispatch().unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "synthetic desktop and visual overlay are not ready"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let desktop = owner.wallpaper.node(&desktop_name).unwrap();
+    let picture = desktop
+        .with(|node| node.behavior::<WallpaperNode>().unwrap().picture())
+        .flatten()
+        .expect("actual desktop wallpaper picture");
+    assert_eq!(picture.size(), SIZE);
+    assert!(!picture.image().is_null(), "initial real decoded PNG");
+    let check_shared_picture = || {
+        assert_eq!(owner.wallpaper.node(&desktop_name).unwrap(), desktop);
+        let current = desktop
+            .with(|node| node.behavior::<WallpaperNode>().unwrap().picture())
+            .flatten()
+            .unwrap();
+        assert!(Rc::ptr_eq(&picture, &current));
+        let shared = secure
+            .wallpaper_picture(&secure_name)
+            .expect("existing shared loader, not the standalone wallpaper");
+        assert!(Rc::ptr_eq(&picture, &shared));
+        let cached = owner.wallpaper.cache().cached(&path, SIZE).unwrap();
+        assert!(Rc::ptr_eq(&picture, &cached));
+        assert_eq!(session.state(), SessionState::Active);
+    };
+    check_shared_picture();
+
+    let color = |argb: u32| RenderColor {
+        r: ((argb >> 16) & 0xff) as f32 / 255.,
+        g: ((argb >> 8) & 0xff) as f32 / 255.,
+        b: (argb & 0xff) as f32 / 255.,
+        a: 1.,
+    };
+    tree.mutate(|_| {
+        let node = ColorNode::create(color(RED), "synthetic ordinary foreground");
+        node.set_geometry(Rect::new(64, 112, 32, 32));
+        layers
+            .surfaces
+            .with(|parent| parent.add_child(node).unwrap())
+            .unwrap();
+    })
+    .unwrap();
+    let visual_overlay = secure.auth_container();
+    let insert_marker = |argb| {
+        tree.mutate(|_| {
+            let marker = ColorNode::create(color(argb), "inert visual test marker");
+            marker.set_geometry(Rect::new(16, 112, 16, 16));
+            visual_overlay
+                .with(|parent| parent.add_child(marker).unwrap())
+                .unwrap()
+        })
+        .unwrap()
+    };
+    let mut marker = insert_marker(GREEN);
+    let mut marker_color = GREEN;
+
+    // Same renderer and EGL context for every full offscreen scene capture.
+    // We measure pixels and retained live resource identity, not redraw,
+    // physical presentation or animation throughput.
+    let context = EglContext::create_surfaceless(8).unwrap();
+    let target = Rc::new(RefCell::new(
+        EglRenderTarget::create_pbuffer(&context, SIZE).unwrap(),
+    ));
+    let mut renderer = EglRenderer::new(context.clone());
+    renderer.set_output_context(OutputRenderContext {
+        logical_viewport: Rect::from(SIZE),
+        native_target_size: SIZE,
+        scale: 1.,
+        output_id: desktop_name.clone(),
+        ..Default::default()
+    });
+    assert!(renderer.begin_frame(target));
+    let live_count = |label: &'static str| -> TextureCount {
+        GlTexture::usage()
+            .by_label
+            .into_iter()
+            .find(|(name, _)| *name == Some(label))
+            .map_or_else(TextureCount::default, |(_, count)| count)
+    };
+    let before = live_count("wallpaper");
+    let before_lock = live_count("lock wallpaper");
+    let capture_pixels = |renderer: &mut EglRenderer| {
+        let frame = renderer.capture_frame(|r| scene.render(r));
+        assert_eq!(frame.size(), SIZE);
+        // All probes are below the ordinary wallpaper's 96 logical px
+        // gradient, including the opaque ordinary and visual marker patches.
+        [
+            frame.pixel(8, 144),
+            frame.pixel(80, 128),
+            frame.pixel(24, 120),
+        ]
+    };
+    assert_eq!(capture_pixels(&mut renderer), [WALL, RED, WALL]);
+    check_shared_picture();
+
+    // A successful actual paint consumes the decoded CPU bitmap. Only after
+    // that paint inspect the retained texture via its existing cache method:
+    // this cannot manually create a new wallpaper texture from a null image.
+    assert!(picture.image().is_null());
+    let texture = picture
+        .texture(&mut renderer)
+        .expect("retained wallpaper texture");
+    let gl = texture
+        .downcast_ref::<GlTexture>()
+        .expect("real GL texture");
+    assert_eq!(texture.format(), PixelFormat::Bgrx8888);
+    assert_eq!(texture.metadata().label.get(), Some("wallpaper"));
+    assert_eq!(texture.size(), SIZE);
+    assert!(Rc::ptr_eq(gl.context(), &context));
+    let texture_name = gl.name();
+    let retained = live_count("wallpaper");
+    assert_eq!(retained.textures, before.textures + 1);
+    assert!(retained.bytes > before.bytes);
+    assert_eq!(live_count("lock wallpaper"), before_lock);
+
+    let check_retained = |renderer: &mut EglRenderer| {
+        check_shared_picture();
+        assert!(picture.image().is_null());
+        let current = picture
+            .texture(renderer)
+            .expect("same retained native texture");
+        assert!(Rc::ptr_eq(&current, &texture));
+        let gl = current.downcast_ref::<GlTexture>().unwrap();
+        assert_eq!(gl.name(), texture_name);
+        assert_eq!(current.format(), PixelFormat::Bgrx8888);
+        assert_eq!(current.metadata().label.get(), Some("wallpaper"));
+        assert_eq!(live_count("wallpaper"), retained);
+        assert_eq!(live_count("lock wallpaper"), before_lock);
+    };
+
+    for replacement in [BLUE, YELLOW] {
+        tree.mutate(|_| {
+            secure.set_covered(true, false);
+            secure.set_blocked(true);
+        })
+        .unwrap();
+        assert_eq!(
+            capture_pixels(&mut renderer),
+            [WALL, WALL, marker_color],
+            "ordinary patch covered by the same wallpaper, inert visual marker visible"
+        );
+        check_retained(&mut renderer);
+        tree.mutate(|_| {
+            let removed = visual_overlay
+                .with(|parent| parent.remove_child(&marker))
+                .flatten()
+                .unwrap();
+            drop(removed);
+        })
+        .unwrap();
+        assert!(!marker.is_alive(), "old visual marker is gone");
+        marker = insert_marker(replacement);
+        marker_color = replacement;
+        assert_eq!(capture_pixels(&mut renderer), [WALL, WALL, replacement]);
+        check_retained(&mut renderer);
+        tree.mutate(|_| {
+            secure.set_covered(false, false);
+            secure.set_blocked(false);
+        })
+        .unwrap();
+        assert_eq!(capture_pixels(&mut renderer), [WALL, RED, WALL]);
+        check_retained(&mut renderer);
+    }
+    renderer.cancel_frame();
+    owner.shutdown();
+}
