@@ -1,0 +1,75 @@
+name: Disposable Lawn Shell virtual DRM qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [validation/lawn-shell-vm-smoke]
+# The compositor package comes only from this repository's exact successful
+# internal main validation. Public Shell/Toolkit source needs no token.
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: lawn-shell-virtual-smoke
+  cancel-in-progress: false
+jobs:
+  shell-virtual-session:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Require exact reviewed test checkout and source-only scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show -s --format='Harness %H %T' HEAD
+          for script in ci/shell-vm-*.sh; do bash -n "$script"; done
+          python3 -I ci/shell-vm-serial.py --self-test
+      - name: Obtain only the pinned successful internal main package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=384f24991a75d17f6428cd6e7796ddfe544499a7
+          run_id=52961575669
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id")
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$sha" \
+            '.head_repository.full_name == $repo and .head_sha == $sha and .head_branch == "main" and .status == "completed" and .conclusion == "success" and .path == ".github/workflows/validate.yml" and (.event == "push" or .event == "workflow_dispatch")' <<<"$run"
+          artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18329835491")
+          jq -e --arg name "lawn-session-stage-$sha" \
+            '.name == $name and .expired == false and (.workflow_run.id == 52961575669) and .digest == "sha256:bb24428cdf5b82b00bc0298e0e41427082b4a5537f7fbd8e1844fc3c50d8816a"' <<<"$artifact"
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "lawn-session-stage-$sha" --dir vm-input
+          (cd vm-input && sha256sum -c SHA256SUMS)
+      - name: Install hosted Sway/VM tools and the pinned Shell SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 --version
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y \
+            qemu-system-x86 qemu-utils genisoimage python3-yaml \
+            sway wayland-utils wayland-protocols mesa-vulkan-drivers \
+            build-essential binutils pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core fontconfig \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libudev-dev libgl-dev libegl-dev libvulkan1 libssl-dev libzstd-dev
+      - name: Build one exact Shell ELF, qualify control and boot the native test guest
+        shell: bash
+        run: bash ci/shell-vm-host.sh "$GITHUB_WORKSPACE/vm-input" "$GITHUB_WORKSPACE/shell-vm-evidence"
+      - name: Keep evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lawn-shell-vm-evidence-${{ github.sha }}
+          path: shell-vm-evidence/
+          retention-days: 7
+          if-no-files-found: warn
