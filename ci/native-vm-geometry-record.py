@@ -215,6 +215,57 @@ def summary(reports):
             "cases": reports}
 
 
+# Earlier complete 1280x800 FAIL in artifact 18396737604 (QEMU 8.2.2,
+# Ubuntu 24.04). The pinned disk hash is checked independently by the host.
+# CPU flags may differ under the old runner/QEMU and are part of that factor.
+PREVIOUS_QEMU_ENV = {
+    "kernel": "6.12.123+deb13-amd64",
+    "packages_sha256": "d5e2ac9b6139ce1a00c3a68770a44a0fd840e659b24f1f843a86bb1e5cac27d6",
+    "cpu_flags_sha256": "460be4c9d12a87d8fad6a43f670e4e0e81588f273ca4aa123918a47f8afd7161",
+}
+
+
+QEMU_CONTROL_IMAGE = "4fdebd4ab7a53cbda68137f4831551c8d64b0560ec406506bce3d4ecd515b75353ded910e9eb051144d2ef2b4e74d05221c2e6eb5c5b29dcdc9e30ffb88d9ab4"
+QEMU_CONTROL_PACKAGE = "qemu-system-x86=1:10.2.1+ds-1ubuntu3.4"
+
+
+def qemu_control_host(text):
+    lines = text.splitlines()
+    try:
+        os_id = single([x for x in lines if x.startswith("ID=")], "runner OS")
+        os_version = single([x for x in lines if x.startswith("VERSION_ID=")], "runner release")
+        package = single([x for x in lines if x.startswith("qemu-system-x86=")], "QEMU package")
+        emulator = single([x for x in lines if x.startswith("QEMU emulator version ")], "QEMU version")
+    except ValueError:
+        return False
+    return (os_id == "ID=ubuntu" and bool(re.fullmatch(r'VERSION_ID=(?:26[.]04|"26[.]04")', os_version))
+            and package == QEMU_CONTROL_PACKAGE
+            and bool(re.match(r"^QEMU emulator version 10[.]2[.]1(?: |$)", emulator)))
+
+
+def qemu_control_image(manifest):
+    return manifest == f"{QEMU_CONTROL_IMAGE}  debian-13-generic-amd64.qcow2\n"
+
+
+def qemu_continuation(case, runner, image_manifest):
+    env = case["environment"]
+    same_guest = (valid_environment(env) and env["kernel"] == PREVIOUS_QEMU_ENV["kernel"]
+                  and env["packages_sha256"] == PREVIOUS_QEMU_ENV["packages_sha256"])
+    host_verified = qemu_control_host(runner)
+    image_verified = qemu_control_image(image_manifest)
+    comparable = (host_verified and image_verified and same_guest and case["requested"] == "1280x800" and case["mode_confirmed"]
+                  and case["observed"] == "1280x800" and valid_launcher(case["launcher"])
+                  and case["qemu_status"] == 0 and case["outcome"] in ("PASS", "FAIL"))
+    return {"comparison": "COMPLETE" if comparable else "INCOMPLETE",
+            "previous_artifact": 18396737604, "previous_outcome": "FAIL",
+            "previous_environment": PREVIOUS_QEMU_ENV, "same_guest_kernel_packages": same_guest,
+            "old_runner_qemu_verified": host_verified, "same_image_manifest_verified": image_verified,
+            "cpu_flags_changed": (env["cpu_flags_sha256"] != PREVIOUS_QEMU_ENV["cpu_flags_sha256"])
+                                 if valid_environment(env) else None,
+            "ordinary_vm_qualification_pass": comparable and case["outcome"] == "PASS",
+            "shell_qualified": False, "case": case}
+
+
 def emit(prefix, value):
     print(prefix + json.dumps(value, sort_keys=True), flush=True)
 
@@ -248,7 +299,16 @@ def main():
         report = summary([json.loads(Path(p).read_text()) for p in args[1:]])
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0 if report["ordinary_vm_qualification_pass"] else 1
-    raise ValueError("usage: environment | guest MODE STATUS WAYLAND_INFO LAUNCHER_LOG | host MODE STATUS SERIAL | summary CASE1 CASE2")
+    if len(args) == 2 and args[0] == "qemu-host":
+        return 0 if qemu_control_host(Path(args[1]).read_text()) else 1
+    if len(args) == 2 and args[0] == "qemu-image":
+        return 0 if qemu_control_image(Path(args[1]).read_text()) else 1
+    if len(args) == 4 and args[0] == "qemu-continuation":
+        report = qemu_continuation(json.loads(Path(args[1]).read_text()),
+                                   Path(args[2]).read_text(), Path(args[3]).read_text())
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["ordinary_vm_qualification_pass"] else 1
+    raise ValueError("usage: environment | guest MODE STATUS WAYLAND_INFO LAUNCHER_LOG | host MODE STATUS SERIAL | summary CASE1 CASE2 | qemu-host RUNNER | qemu-image MANIFEST | qemu-continuation CASE RUNNER MANIFEST")
 
 
 if __name__ == "__main__":

@@ -161,6 +161,40 @@ class HostTests(unittest.TestCase):
             path.write_bytes(b"x" * (record.MAX_LAUNCHER_BYTES+1))
             self.assertIsNone(record.read_launcher(path))
 
+    def test_qemu_continuation_exact_guest_and_no_shell_claim(self):
+        env = {"kernel":"6.12.123+deb13-amd64",
+               "packages_sha256":"d5e2ac9b6139ce1a00c3a68770a44a0fd840e659b24f1f843a86bb1e5cac27d6",
+               "cpu_flags_sha256":"c"*64}
+        e = "LAWN_GEOMETRY_ENV " + json.dumps(env)
+        record_ok = record.classify("\n".join([e,*OLD[:-1],LAUNCHER,result(expected="1280x800",observed="1280x800"),OLD[-1]]),"1280x800",0)
+        host = 'ID=ubuntu\nVERSION_ID="26.04"\nQEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4)\nqemu-system-x86=1:10.2.1+ds-1ubuntu3.4\n'
+        image = "4fdebd4ab7a53cbda68137f4831551c8d64b0560ec406506bce3d4ecd515b75353ded910e9eb051144d2ef2b4e74d05221c2e6eb5c5b29dcdc9e30ffb88d9ab4  debian-13-generic-amd64.qcow2\n"
+        def report_case(case=record_ok, runner=host, manifest=image):
+            return record.qemu_continuation(case, runner, manifest)
+        report = report_case()
+        self.assertEqual(report["comparison"],"COMPLETE")
+        self.assertTrue(report["ordinary_vm_qualification_pass"])
+        self.assertTrue(report["cpu_flags_changed"])
+        self.assertEqual(report["previous_outcome"],"FAIL")
+        self.assertFalse(report["shell_qualified"])
+        changed = dict(record_ok,environment=dict(env,kernel="6.12.124+deb13-amd64"))
+        self.assertEqual(report_case(changed)["comparison"],"INCOMPLETE")
+        changed = dict(record_ok,environment=dict(env,packages_sha256="d"*64))
+        self.assertFalse(report_case(changed)["ordinary_vm_qualification_pass"])
+        missing = dict(record_ok,launcher=None)
+        self.assertFalse(report_case(missing)["ordinary_vm_qualification_pass"])
+        failed = dict(record_ok,outcome="FAIL",probe_status=1)
+        self.assertEqual(report_case(failed)["comparison"],"COMPLETE")
+        self.assertFalse(report_case(failed)["ordinary_vm_qualification_pass"])
+        unchanged = dict(record_ok,environment=dict(env,cpu_flags_sha256="460be4c9d12a87d8fad6a43f670e4e0e81588f273ca4aa123918a47f8afd7161"))
+        self.assertFalse(report_case(unchanged)["cpu_flags_changed"])
+        self.assertFalse(report_case(dict(record_ok,qemu_status=124))["ordinary_vm_qualification_pass"])
+
+        for other in (host.replace("26.04","24.04"), host.replace("10.2.1","10.2.2"), host.replace("1ubuntu3.4","1ubuntu3.5"), host + "VERSION_ID=24.04\n", host + "qemu-system-x86=other\n", ""):
+            self.assertFalse(report_case(runner=other)["ordinary_vm_qualification_pass"])
+        for other in (image.replace("4fde","5fde"), image.replace("qcow2","raw"), ""):
+            self.assertFalse(report_case(manifest=other)["ordinary_vm_qualification_pass"])
+
     def test_timeout_or_crash_are_not_pass(self):
         log="\n".join([ENV,*OLD[:-1],LAUNCHER,result(),OLD[-1]])
         self.assertNotEqual(record.classify(log,"800x600",124)["outcome"],"PASS")

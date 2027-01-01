@@ -2,7 +2,7 @@ name: Ordinary client native VM geometry comparison
 on:
   workflow_dispatch:
   push:
-    branches: [validation/lawn-native-geometry-comparison]
+    branches: [validation/lawn-native-geometry-comparison, validation/lawn-native-qemu-host-comparison]
 permissions:
   contents: read
   actions: read
@@ -11,8 +11,10 @@ concurrency:
   cancel-in-progress: false
 jobs:
   ordinary-geometry:
-    # Match the failed Shell VM host runner; compare both modes in this job.
-    runs-on: ubuntu-24.04
+    # The existing two-mode test keeps its original Ubuntu 24.04 runner.
+    # The one-case continuation uses the old successful route (actual
+    # Ubuntu 26.04/QEMU 10.2.1 package verified before starting a guest).
+    runs-on: ${{ github.ref_name == 'validation/lawn-native-qemu-host-comparison' && 'ubuntu-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -51,7 +53,19 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45 install --no-install-recommends -y qemu-system-x86 qemu-utils genisoimage python3-yaml
       - name: Compare independent ordinary-client results in fresh virtual DRM guests
         shell: bash
-        run: bash ci/native-vm-geometry-comparison.sh "$GITHUB_WORKSPACE/vm-input" "$GITHUB_WORKSPACE/native-geometry-evidence"
+        env:
+          COMPARISON_PROFILE: ${{ github.ref_name == 'validation/lawn-native-qemu-host-comparison' && 'qemu-continuation' || 'geometry' }}
+        run: |
+          set -euo pipefail
+          case "$COMPARISON_PROFILE" in
+            geometry)
+              bash ci/native-vm-geometry-comparison.sh "$GITHUB_WORKSPACE/vm-input" "$GITHUB_WORKSPACE/native-geometry-evidence"
+              ;;
+            qemu-continuation)
+              bash ci/native-vm-geometry-comparison.sh "$GITHUB_WORKSPACE/vm-input" "$GITHUB_WORKSPACE/native-geometry-evidence" --qemu-continuation
+              ;;
+            *) exit 2 ;;
+          esac
       - name: Retain both case traces and comparison, not VM disks
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

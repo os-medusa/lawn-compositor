@@ -60,3 +60,43 @@ never proves this comparison. The workflow is successful only if both complete,
 comparable ordinary qualifications pass. This diagnostic is one trial per
 mode; a difference is evidence for further isolation, not a proven cause.
 Neither success nor failure qualifies physical hardware or the Shell.
+
+## Completed comparison and one-case QEMU-host continuation
+
+[Comparison run 53127368584](https://github.com/os-medusa/lawn-compositor/actions/runs/53127368584/job/164515924139)
+completed both modes independently in Ubuntu 24.04/QEMU 8.2.2, with one
+identical image, kernel 6.12.123, package inventory and emulated CPU flags.
+Both actual modes failed the original ordinary-client probe (status 1),
+with llvmpipe SIGSEGVs and four compositor generations/recovery budget
+exhaustion in each complete launcher log. Geometry 800×600 alone therefore
+cannot explain this failure. The [exact evidence ZIP](https://github.com/os-medusa/lawn-compositor/actions/runs/53127368584/artifacts/18396737604)
+has SHA-256 `3b22e5b327f432776b9a78390691399df06dfebf84e9c7d81fa82a8af9b7c67c`.
+The prior FAIL is retained regardless of the next outcome.
+
+A separate explicit push to `validation/lawn-native-qemu-host-comparison`
+selects one ordinary 1280×800 case in the **same** comparison harness
+(`--qemu-continuation`). The old successful runner route is `ubuntu-latest`;
+actual Ubuntu 26.04 and QEMU 10.2.1 / package
+`1:10.2.1+ds-1ubuntu3.4` are required and recorded before guest launch.
+The one-case lane preserves 4096MiB, four CPUs, `-cpu max`, TCG, virtual
+device/EDID, immutable stage bytes, the same original guest setup and
+ordinary probe. It never builds Shell.
+
+The official Debian `latest` URL is used only as a locator: the script
+requires the exact manifest line from the authenticated previous artifact
+and checks the downloaded image bytes against it:
+
+`4fdebd4ab7a53cbda68137f4831551c8d64b0560ec406506bce3d4ecd515b75353ded910e9eb051144d2ef2b4e74d05221c2e6eb5c5b29dcdc9e30ffb88d9ab4  debian-13-generic-amd64.qcow2`
+
+As of preparation (January 1, 2027), that official manifest still matches.
+If the original image or QEMU package is no longer available, or the kernel
+or installed-package hash does not match the earlier comparison, this lane
+fails closed; no replacement fixture is credited. Emulated CPU flags are
+recorded and compared but not required to be equal, because the runner/QEMU
+group under investigation determines them.
+
+A complete ordinary PASS here would show that the unchanged guest disk,
+kernel, packages and 1280×800 geometry do not by themselves force failure;
+runner/QEMU/virtual CPU behavior becomes the primary factor to isolate.
+A complete FAIL keeps other hypotheses in play. Neither result proves the
+root cause or qualifies Lawn Shell, physical GPU, or production desktop.

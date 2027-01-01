@@ -3,10 +3,28 @@
 # one exact image and unchanged stable stage on this one hosted runner.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-[[ $# == 2 && -z ${LAWN_SHELL_INPUT:-} ]]
+[[ -z ${LAWN_SHELL_INPUT:-} ]]
+profile=${3:-geometry}
+[[ ($# == 2 && $profile == geometry) || ($# == 3 && $profile == --qemu-continuation) ]]
+modes=(800x600 1280x800)
+if [[ $profile == --qemu-continuation ]]; then
+    modes=(1280x800)
+fi
 input=$(realpath -e "$1")
 mkdir -p "$2"
 evidence=$(realpath -e "$2")
+# This records the actual host runtime and rejects an unsolicited runner
+# or QEMU package from the one-case control. No secrets or host guest data.
+{
+    grep -E '^(ID|VERSION_ID)=' /etc/os-release
+    printf 'ImageOS=%s\nImageVersion=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+    qemu-system-x86_64 --version
+    dpkg-query -W -f='qemu-system-x86=${Version}\n' qemu-system-x86
+    printf 'profile=%s\n' "$profile"
+} | tee "$evidence/runner.txt"
+if [[ $profile == --qemu-continuation ]]; then
+    python3 -I "$root/ci/native-vm-geometry-record.py" qemu-host "$evidence/runner.txt"
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 sha=384f24991a75d17f6428cd6e7796ddfe544499a7
@@ -19,11 +37,16 @@ git -C "$work/stable" checkout --detach FETCH_HEAD
 [[ -z $(git -C "$work/stable" status --porcelain) ]]
 python3 "$work/stable/ci/verify-vm-archive.py" --verify-provenance "$input" "$sha"
 (cd "$input" && sha256sum -c SHA256SUMS)
+if [[ $profile == --qemu-continuation ]]; then
+    (cd "$input" && printf '%s  %s\n' \
+        b3b1e591ead5b95ce0b4d11a9bd9d7bfe59a758a0101a6494fd747fc332f3756 lawn-stage.tar.gz \
+        7e24a160b2d872fd41dcdc5dae49073573f90fac83c8d65a129a9c9711ce9d19 source.json | sha256sum -c -)
+fi
 {
     printf 'source=%s\ntree=%s\n' "$sha" "$tree"
     cat "$input/SHA256SUMS" "$input/source.json"
     qemu-system-x86_64 --version
-    echo 'same runner, CPU max, 4 CPUs, 4096MiB, one verified base image, two fresh overlays, serial 800x600 then 1280x800'
+    printf 'profile=%s CPU max, 4 CPUs, 4096MiB, one verified base image, fresh overlay per mode: %s\n' "$profile" "${modes[*]}"
     echo 'TCG virtual DRM only; ordinary compositor client, NO Shell'
 } > "$evidence/inputs.txt"
 # Exactly one image download: both fresh qcow2 overlays share these bytes.
@@ -32,12 +55,18 @@ image=debian-13-generic-amd64.qcow2
 curl --proto '=https' --tlsv1.2 --fail --location --retry 3 "$base/SHA512SUMS" -o "$work/SHA512SUMS"
 awk -v image="$image" '$2==image && length($1)==128 {print $1"  "$2}' "$work/SHA512SUMS" > "$work/image.sha512"
 test "$(wc -l < "$work/image.sha512")" = 1
+if [[ $profile == --qemu-continuation ]]; then
+    # Exact image.sha512 from authenticated previous artifact 18396737604.
+    # latest is only a locator, never permission to run replacement bytes.
+    cp "$work/image.sha512" "$evidence/requested-image.sha512"
+    python3 -I "$root/ci/native-vm-geometry-record.py" qemu-image "$work/image.sha512"
+fi
 curl --proto '=https' --tlsv1.2 --fail --location --retry 3 "$base/$image" -o "$work/$image"
 (cd "$work" && sha512sum -c image.sha512)
 cp "$work/image.sha512" "$evidence/image.sha512"
 genisoimage -quiet -output "$work/package.iso" -volid LAWNPKG -joliet -rock "$input/lawn-stage.tar.gz" "$input/SHA256SUMS" "$input/source.json"
 
-for mode in 800x600 1280x800; do
+for mode in "${modes[@]}"; do
     case_dir="$work/$mode"
     logs="$evidence/$mode"
     mkdir "$case_dir" "$logs"
@@ -125,4 +154,8 @@ PY
     # second guest. No PASS from the other mode can conceal this outcome.
     python3 -I "$root/ci/native-vm-geometry-record.py" host "$mode" "$status" "$logs/serial.log" | tee "$logs/result.json"
 done
-python3 -I "$root/ci/native-vm-geometry-record.py" summary "$evidence/800x600/result.json" "$evidence/1280x800/result.json" | tee "$evidence/comparison.json"
+if [[ $profile == --qemu-continuation ]]; then
+    python3 -I "$root/ci/native-vm-geometry-record.py" qemu-continuation "$evidence/1280x800/result.json" "$evidence/runner.txt" "$evidence/image.sha512" | tee "$evidence/qemu-continuation.json"
+else
+    python3 -I "$root/ci/native-vm-geometry-record.py" summary "$evidence/800x600/result.json" "$evidence/1280x800/result.json" | tee "$evidence/comparison.json"
+fi
