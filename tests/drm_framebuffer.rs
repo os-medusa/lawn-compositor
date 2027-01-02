@@ -3817,16 +3817,19 @@ fn profile_tracks_exact_output_transactions_without_observing_protected_frames()
         // zero epoch of a/b. Inject one valid DRM stamp and a second that
         // predates its own submission. Dispatching both is not presentation.
         let mut c = OutputFixture::new(true, true);
+        c.enable();
+        c.flip(1, 1); // the blocking modeset owns scanout, not a pending draw
         let clock = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         let stamp = clock.tv_sec * NS_SECOND + clock.tv_nsec / 1000 * 1000;
         c.now.set(stamp);
         c.host.drawn_at = Some(stamp);
-        c.enable();
-        c.flip(1, 1);
+        c.request();
+        c.draw_due(); // normal nonblocking commit owns the pending draw sample
+        c.flip(2, 2);
         c.host.drawn_at = None;
         c.request();
         c.draw_due();
-        c.send_with_stamp(c.driver.token_for_frame(2).unwrap(), 2, stamp);
+        c.send_with_stamp(c.driver.token_for_frame(3).unwrap(), 3, stamp);
         return;
     }
 
@@ -3907,19 +3910,19 @@ fn profile_tracks_exact_output_transactions_without_observing_protected_frames()
     let first = presented[0];
     let c = first["args"]["output"].as_str().unwrap();
     assert!(c != a && c != b);
-    assert_eq!(first["args"]["frame"], "1");
+    assert_eq!(first["args"]["frame"], "2");
     assert_eq!(
         first["args"]["cookie"].as_str(),
-        issued.get(&(c, "1")).copied()
+        issued.get(&(c, "2")).copied()
     );
-    assert!(issued.contains_key(&(c, "2"))); // rejected stamp still retired normally
+    assert!(issued.contains_key(&(c, "3"))); // rejected stamp still retired normally
     let renderer = named("renderer.draw_complete");
     assert_eq!(renderer["args"]["output"], c);
-    assert_eq!(renderer["args"]["frame"], "1");
+    assert_eq!(renderer["args"]["frame"], "2");
     assert_eq!(renderer["ts"], first["ts"]); // both injected stamps were identical
     assert!(!events.iter().any(|e| e["name"] == "gpu.draw_complete"));
 
-    assert_eq!(issued.len(), 8);
+    assert_eq!(issued.len(), 9);
     assert!(issued.contains_key(&(a, "6"))); // ordinary capture resumes after unlock
     assert_eq!(issued, dispatched);
 }
