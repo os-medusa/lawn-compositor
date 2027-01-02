@@ -305,6 +305,48 @@ impl GlobalDispatch<manager::LawnDockPreviewManagerV1, GlobalData> for ProtocolS
         init.init(n, d.id);
     }
 }
+// A Shell data scope does not grant access to client buffers. Keep its objects
+// distinct from the legacy preview implementation, including during teardown.
+struct NoPreview;
+
+impl ProtocolState {
+    pub(in crate::wayland::protocols) fn bind_unavailable_preview(
+        id: New<manager::LawnDockPreviewManagerV1>,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        init.init(id, NoPreview);
+    }
+}
+
+impl Dispatch<manager::LawnDockPreviewManagerV1, NoPreview> for ProtocolState {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &manager::LawnDockPreviewManagerV1,
+        request: manager::Request,
+        _: &NoPreview,
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        if let manager::Request::Show { id, .. } = request {
+            init.init(id, NoPreview).closed();
+        }
+    }
+}
+
+impl Dispatch<preview::LawnDockPreviewV1, NoPreview> for ProtocolState {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &preview::LawnDockPreviewV1,
+        _: preview::Request,
+        _: &NoPreview,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
+
 impl Dispatch<manager::LawnDockPreviewManagerV1, u64> for ProtocolState {
     fn request(
         s: &mut Self,

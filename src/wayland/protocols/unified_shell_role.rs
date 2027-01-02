@@ -550,8 +550,9 @@ impl Dispatch<dock::LawnDockRoleV1, ()> for ProtocolState {
             dock::Request::GetToplevelList { id } => {
                 state.bind_scoped_dock_list(client, &resource.id(), id, init);
             }
-            dock::Request::GetPreviewManager { .. } => {
-                resource.post_error(0u32, "unavailable passive Shell service");
+            dock::Request::GetPreviewManager { id } => {
+                // Construct an unavailable reader; a missing optional feature must not disconnect Shell.
+                Self::bind_unavailable_preview(id, init);
             }
         }
     }
