@@ -47,6 +47,21 @@ qualified integration slice without changing startup or package selection.
   together; the existing output receipt retains the host reader claims
   until the exact GPU fence and sample receipts retire. There is no
   synthetic buffer-release event.
+- Native allocation/ownership boundary: `BlikNativePoolCoordinator`
+  consumes the existing authorized native DRM loan and uses GBM only for
+  allocations on that same file, without EGL. It chooses a homogeneous
+  explicit modifier from the exact primary-plane intersection, requires
+  IN_FENCE_FD and the selected CRTC, checks actual BO metadata and uses
+  the existing `DrmFramebufferImporter::for_buffer`. The existing
+  `scanout_slot_ledger` and strong native pool registry are shared with
+  legacy Vulkan; no second DRM event/commit implementation. The actual
+  Blik issuing receipt and independent `SubmittedFrame` storage guard
+  own separate GPU/display claims. All-head reaping and retired-pool
+  retention prevent another output from reusing unretired storage.
+  A frame must match the exact device/extent and a current reservation;
+  unknown issue/export/completion withdraws the owner. The resulting
+  `FrameFinish` is an ordinary candidate only, not a commit or secure
+  presentation grant. The pool is still not selected by native startup.
 - The slice does not grant any presentation/secure authority. Missing
   effects, invalid source/geometry or unsupported states latch failure
   for the whole recording; a later clear cannot conceal that failure.
@@ -68,12 +83,13 @@ qualified integration slice without changing startup or package selection.
    backdrop, shadows, animation and private capture. Move uploads into
    bounded asynchronous frame preparation (current full immutable SHM
    creation can wait and does not implement partial updates).
-3. Reuse the existing native output frame ledger and KMS framebuffer
-   importer with a Blik-backed allocation pool. Require exact FB/BO
-   ownership, real atomic admission, separate GPU and display retirement,
-   native readiness scheduling, topology/seat/device-loss handling and the
-   existing secure/lock/capture constraints. Do not add a duplicate
-   compositor or a second independent KMS owner.
+3. The native Blik-backed primary pool now uses the shared slot ledger,
+   frame storage guard and same-file GBM framebuffer importer. Connect it
+   to the existing `NativeFrameRenderer` / `CompositedTarget` / native
+   display-owner routes with exact native output/session/frame identities.
+   Prove actual atomic admission, readiness scheduling, topology/seat loss,
+   device-loss, and existing secure/lock/capture constraints. No duplicate
+   compositor, renderer fallback, or second independent KMS owner.
 4. Validate native installed desktop on the actual hardware, including
    concurrent clients, common modifiers and multiple outputs, and compare
    frame timing/allocation pressure with GLES. No fabricated fallback or
@@ -145,3 +161,24 @@ simultaneous FOREIGN acquisitions or active Wayland server/KMS tests.
 No new renderer selection is enabled. Native KMS output ownership and
 retirement, full scene/effect and input producer qualification remain
 activation gates.
+
+
+### Primary pool observation (render-only qualification)
+
+`backend::drm::blik_native_pool::tests::real_pool_render_and_simulated_existing_kms_retirement`
+allocates four real GBM BOs with SCANOUT+RENDERING flags on the accessible
+Radeon render node, imports them through the actual Blik implementation,
+renders three GPU frames over two pool objects, waits actual release files
+and compares 36,864 output pixel positions. Only FB registration IDs
+and KMS accepted/replacing/dark events are simulated; they feed the
+existing SubmittedFrame/OutputFrames ownership ledger. The test proves
+GPU retirement alone cannot recycle a displayed buffer; dropping the
+candidate before GPU retirement cannot recycle it either. A stale
+recording cannot issue after pool retirement and an incorrect target
+extent rejects before entering the issuing ledger.
+
+The real native constructor is compiled and uses the existing
+DrmFramebufferImporter and the libseat loan. No actual framebuffer
+registration or atomic KMS operation on the running user's primary device
+is performed by this qualification. Hardware scanout, existing native
+host startup and secure activation remain separate.

@@ -7,6 +7,7 @@
 
 use super::{
     composited_buffer::CompositedBuffer,
+    native_pool_registry::PoolRegistry,
     scene_output_host::{CompositedTarget, DrawCompletion, FrameFinish, FrameReadiness},
     vulkan_scanout::{GpuCompletionWatch, ScanoutError, VulkanScanoutPool},
 };
@@ -38,48 +39,6 @@ impl std::fmt::Display for VulkanRouteFault {
             Self::NativeSubmission(error) => write!(f, "Vulkan native submission failed: {error}"),
             Self::NativeHandoff(error) => write!(f, "Vulkan native handoff failed: {error}"),
         }
-    }
-}
-
-/// Strong pool ownership outlives individual output targets. A completed
-/// issuing command on an idle head must be reaped before another head needs
-/// the same exclusive FOREIGN storage. Retired pools stay in this list until
-/// real GPU proof, independent of whether a KMS storage claim survives.
-struct PoolRegistry<T> {
-    pools: RefCell<Vec<Rc<T>>>,
-}
-impl<T> Default for PoolRegistry<T> {
-    fn default() -> Self {
-        Self {
-            pools: RefCell::default(),
-        }
-    }
-}
-impl<T> PoolRegistry<T> {
-    fn add(&self, pool: Rc<T>) -> bool {
-        let mut pools = self.pools.borrow_mut();
-        if pools.iter().any(|other| Rc::ptr_eq(other, &pool)) {
-            return false;
-        }
-        pools.push(pool);
-        true
-    }
-    fn snapshot(&self) -> Vec<Rc<T>> {
-        self.pools.borrow().clone()
-    }
-    fn prune(&self, retired_and_drained: impl Fn(&T) -> bool) {
-        // Drop actual pool resources outside the RefCell borrow. The
-        // retained snapshots also keep in-flight callbacks reentry-safe.
-        let mut removed = Vec::new();
-        self.pools.borrow_mut().retain(|pool| {
-            if retired_and_drained(pool) {
-                removed.push(pool.clone());
-                false
-            } else {
-                true
-            }
-        });
-        drop(removed);
     }
 }
 

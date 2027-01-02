@@ -29,7 +29,7 @@ use lawn_toolkit::{
     },
     ui::{bitmap::Bitmap, path::Path},
 };
-use std::{io, rc::Rc};
+use std::{io, rc::Rc, sync::Arc};
 
 // Bound retained primitive/texture owners just like the existing Vulkan
 // recorder. Blik independently checks its own generated GPU workloads.
@@ -70,6 +70,19 @@ pub struct BlikSceneRecorder {
 pub struct BlikRecordedFrame {
     pub(super) list: DisplayList,
     pub(super) samples: FrameSamples,
+    device: Arc<blik_runtime::context::Device>,
+    context: OutputRenderContext,
+}
+impl BlikRecordedFrame {
+    pub(crate) fn validate_for(&self, factory: &TextureFactory, size: Size) -> io::Result<()> {
+        if !Arc::ptr_eq(&self.device, factory.device()) || self.context.native_target_size != size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Blik recorded frame has another device or extent",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl BlikSceneRecorder {
@@ -158,14 +171,22 @@ impl BlikSceneRecorder {
         if !self.state.rounded_clips().is_empty() {
             self.fail("unbalanced Blik clips");
         }
-        self.context = None;
+        let context = self
+            .context
+            .take()
+            .ok_or_else(|| io::Error::other("Blik recording missing output context"))?;
         if self.state.presentation_submission.is_some() || self.state.auth_ui_painted {
             self.fail("native presentation/secure UI not qualified");
         }
         if let Some(reason) = self.failure.take() {
             return Err(io::Error::other(reason));
         }
-        Ok(BlikRecordedFrame { list, samples })
+        Ok(BlikRecordedFrame {
+            list,
+            samples,
+            device: self.factory.device().clone(),
+            context,
+        })
     }
 
     fn fail(&mut self, reason: &'static str) {

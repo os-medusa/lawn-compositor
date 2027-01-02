@@ -1051,11 +1051,7 @@ fn color_range() -> vk::ImageSubresourceRange {
         .level_count(1)
         .layer_count(1)
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ImageOrigin {
-    NewlyAllocated,
-    Foreign,
-}
+pub use super::foreign_storage::ImageOrigin;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageUse {
     Sampled,

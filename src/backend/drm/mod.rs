@@ -35,6 +35,12 @@ pub mod scanout_controller;
 pub mod scene_output_host;
 pub mod submitted_frame;
 
+#[cfg(feature = "blik")]
+pub mod blik_native_pool;
+#[cfg(feature = "vulkan")]
+mod native_pool_registry;
+#[cfg(feature = "vulkan")]
+mod scanout_slot_ledger;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_composited_target;
 #[cfg(feature = "vulkan")]

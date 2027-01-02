@@ -20,6 +20,14 @@ use std::{
     rc::Rc,
 };
 
+/// Whether a native output image is fresh or has returned from a
+/// positively retired external display owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageOrigin {
+    NewlyAllocated,
+    Foreign,
+}
+
 /// Exact kernel object identity; this is NOT proof that distinct DMA-BUF
 /// objects from arbitrary exporters cannot alias physical storage.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

@@ -142,6 +142,16 @@ impl BlikOutputRenderer {
         self.renderer.texture_factory()
     }
 
+    pub(crate) fn native_owner_live(&self) -> bool {
+        !self.drm.device().is_lost() && !self.foreign_claims.is_withdrawn()
+    }
+    pub(crate) fn withdraw_native_owner(&self) {
+        self.foreign_claims.withdraw();
+    }
+    pub(crate) fn drain(&mut self) -> io::Result<()> {
+        self.renderer.drain().map_err(io::Error::other)
+    }
+
     /// Scene recorder on this exact output/texture owner, sharing the
     /// existing native foreign storage arbiter.
     pub fn scene_recorder(&self) -> BlikSceneRecorder {
@@ -293,6 +303,7 @@ impl BlikOutputImage {
         if owner.foreign_claims.is_withdrawn() {
             return Err(invalid("Blik foreign graphics owner withdrawn"));
         }
+        recorded.validate_for(&owner.texture_factory(), self.attrs.size())?;
         if recorded.samples.is_empty() {
             return unsafe { self.submit(owner, &recorded.list, producer_release) };
         }
@@ -439,6 +450,7 @@ impl BlikReleasedOutput {
         if owner.foreign_claims.is_withdrawn() {
             return Err(invalid("Blik foreign graphics owner withdrawn"));
         }
+        recorded.validate_for(&owner.texture_factory(), self.attrs.size())?;
         if recorded.samples.is_empty() {
             return unsafe { self.submit(owner, &recorded.list, consumer_release) };
         }
