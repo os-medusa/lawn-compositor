@@ -317,8 +317,10 @@ impl Dispatch<panel::LawnPanelRoleV1, ()> for ProtocolState {
                     );
                 }
             }
-            panel::Request::GetStatusHost { .. } => {
-                resource.post_error(0u32, "unavailable passive Shell service");
+            panel::Request::GetStatusHost { id } => {
+                let child = init.init(id, ());
+                let role = state.panel_appearance_role(&resource.id());
+                state.bind_passive_status_host(client, role, &child);
             }
         }
     }

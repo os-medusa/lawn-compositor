@@ -1,6 +1,10 @@
 //! Trusted external Panel consumer. Producer protocol and surface ownership
 //! remain untouched. No app-id, namespace or caller-provided surface IDs.
-use super::{ProtocolState, layer_shell::LayerSurface};
+use super::{
+    ProtocolState,
+    layer_shell::{LayerSurface, PassiveShellAssociation},
+    wl_output::OutputId,
+};
 use crate::{
     compositor::{fence_watch::SurfaceDispatcher, sub_surface::SurfaceId},
     session::{
@@ -70,6 +74,17 @@ impl StatusHostRegistry {
             && epoch.is_none_or(|v| v == self.session.transition_epoch())
             && self.gate.is_supervised_shell(client, ShellComponent::Panel)
     }
+    /// The canonical registry's actual WM/session and the original accepted
+    /// Panel role must agree. A Unified connection alone is not a status SDK
+    /// client or permission to place compositor-owned status items.
+    fn scoped_output(&self, role: &PassiveShellAssociation, client: &Client) -> Option<OutputId> {
+        if self.stopped.get() {
+            return None;
+        }
+        let (output, windows) = role.panel_appearance_context(client, &self.session)?;
+        Rc::ptr_eq(&windows, &self.items.manager()?).then_some(output)
+    }
+
     pub fn follow_appearance(
         self: &Rc<Self>,
         owner: &Rc<crate::core::wallpaper_runtime::WallpaperRuntime>,
@@ -88,7 +103,12 @@ impl StatusHostRegistry {
         let Some(host) = self.active.borrow().upgrade().filter(|host| host.allowed()) else {
             return;
         };
-        let Some(name) = host.layer.upgrade().and_then(|l| l.status_host_output()) else {
+        // The scoped passive metadata reader never changes producer
+        // appearance, configure extent, bar ownership or layout.
+        let Some((layer, _, _)) = host.scope.legacy() else {
+            return;
+        };
+        let Some(name) = layer.upgrade().and_then(|l| l.status_host_output()) else {
             return;
         };
         if let Some((_, appearance)) = self
@@ -169,13 +189,63 @@ struct Row {
     rect: Rect,
     highlighted: bool,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostAccess {
+    Legacy,
+    Passive,
+}
+impl HostAccess {
+    fn permits_area(self) -> bool {
+        self == Self::Legacy
+    }
+
+    fn project(self, id: u32, desired_width: i32, rect: Rect, highlighted: bool) -> Row {
+        let rect = if self.permits_area() {
+            rect
+        } else {
+            Rect::default()
+        };
+        Row {
+            id,
+            desired_width,
+            rect,
+            highlighted: !rect.is_empty() && highlighted,
+        }
+    }
+}
+
+enum HostScope {
+    Legacy {
+        layer: Weak<LayerSurface>,
+        root: SurfaceId,
+        epoch: u64,
+    },
+    Passive {
+        role: Weak<PassiveShellAssociation>,
+        output: OutputId,
+    },
+}
+impl HostScope {
+    fn access(&self) -> HostAccess {
+        match self {
+            Self::Legacy { .. } => HostAccess::Legacy,
+            Self::Passive { .. } => HostAccess::Passive,
+        }
+    }
+
+    fn legacy(&self) -> Option<(&Weak<LayerSurface>, SurfaceId, u64)> {
+        match self {
+            Self::Legacy { layer, root, epoch } => Some((layer, *root, *epoch)),
+            Self::Passive { .. } => None,
+        }
+    }
+}
+
 pub struct StatusHost {
     this: Weak<Self>,
     registry: Weak<StatusHostRegistry>,
-    layer: Weak<LayerSurface>,
+    scope: HostScope,
     resource: WlWeak<host::LawnStatusHostV1>,
-    root: SurfaceId,
-    epoch: u64,
     retired: Cell<bool>,
     has_area: Cell<bool>,
     ids: RefCell<BTreeMap<SurfaceId, u32>>,
@@ -191,13 +261,43 @@ impl StatusHost {
         root: SurfaceId,
         resource: &host::LawnStatusHostV1,
     ) -> Rc<Self> {
+        Self::new_with_scope(
+            registry,
+            HostScope::Legacy {
+                layer: Rc::downgrade(layer),
+                root,
+                epoch: registry.session.transition_epoch(),
+            },
+            resource,
+        )
+    }
+
+    fn new_passive(
+        registry: &Rc<StatusHostRegistry>,
+        role: &Rc<PassiveShellAssociation>,
+        output: OutputId,
+        resource: &host::LawnStatusHostV1,
+    ) -> Rc<Self> {
+        Self::new_with_scope(
+            registry,
+            HostScope::Passive {
+                role: Rc::downgrade(role),
+                output,
+            },
+            resource,
+        )
+    }
+
+    fn new_with_scope(
+        registry: &Rc<StatusHostRegistry>,
+        scope: HostScope,
+        resource: &host::LawnStatusHostV1,
+    ) -> Rc<Self> {
         let this = Rc::new_cyclic(|this| Self {
             this: this.clone(),
             registry: Rc::downgrade(registry),
-            layer: Rc::downgrade(layer),
+            scope,
             resource: resource.downgrade(),
-            root,
-            epoch: registry.session.transition_epoch(),
             retired: Cell::new(false),
             has_area: Cell::new(false),
             ids: Default::default(),
@@ -223,27 +323,53 @@ impl StatusHost {
                 }
             }));
         let weak = Rc::downgrade(&this);
-        this.subscriptions
-            .borrow_mut()
-            .push(layer.status_host_invalidated.connect(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    this.revoke();
-                }
-            }));
+        let retired = move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.revoke();
+            }
+        };
+        let retirement = match &this.scope {
+            HostScope::Legacy { layer, .. } => layer
+                .upgrade()
+                .map(|layer| layer.status_host_invalidated.connect(retired)),
+            HostScope::Passive { role, .. } => {
+                role.upgrade().map(|role| role.on_role_retired(retired))
+            }
+        };
+        if let Some(retirement) = retirement {
+            this.subscriptions.borrow_mut().push(retirement);
+        } else {
+            this.revoke();
+        }
         this
     }
+
     fn allowed(&self) -> bool {
-        !self.retired.get()
-            && self
-                .layer
-                .upgrade()
-                .and_then(|layer| layer.status_host_shell())
-                .is_some_and(|shell| shell.root_surface() == Some(self.root))
-            && self
-                .registry
-                .upgrade()
-                .zip(self.resource.upgrade().ok().and_then(|r| r.client()))
-                .is_some_and(|(registry, client)| registry.allowed(&client, Some(self.epoch)))
+        if self.retired.get() {
+            return false;
+        }
+        let Some((registry, client)) = self
+            .registry
+            .upgrade()
+            .zip(self.resource.upgrade().ok().and_then(|r| r.client()))
+        else {
+            return false;
+        };
+        match &self.scope {
+            HostScope::Legacy { layer, root, epoch } => {
+                layer
+                    .upgrade()
+                    .and_then(|layer| layer.status_host_shell())
+                    .is_some_and(|shell| shell.root_surface() == Some(*root))
+                    && registry.allowed(&client, Some(*epoch))
+            }
+            HostScope::Passive { role, output } => {
+                registry.active.borrow().ptr_eq(&self.this)
+                    && role
+                        .upgrade()
+                        .is_some_and(|role| registry.scoped_output(&role, &client) == Some(*output))
+            }
+        }
     }
     fn flush(&self, resource: &host::LawnStatusHostV1) {
         if let Some((server, client)) = self
@@ -263,8 +389,9 @@ impl StatusHost {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        if registry.items.external_host_surface() != Some(self.root)
-            || self.has_area.get() && registry.items.external_bar_surface() != Some(self.root)
+        if let Some((_, root, _)) = self.scope.legacy()
+            && (registry.items.external_host_surface() != Some(root)
+                || self.has_area.get() && registry.items.external_bar_surface() != Some(root))
         {
             self.revoke();
             return;
@@ -294,18 +421,24 @@ impl StatusHost {
                 ids.insert(surface, id);
                 id
             };
-            let rect = if self.has_area.get() && item.is_placed() && item.is_shown() {
+            let rect = if self.scope.access().permits_area()
+                && self.has_area.get()
+                && item.is_placed()
+                && item.is_shown()
+            {
                 let p = item.position();
                 Rect::new(p.x, p.y, item.width(), registry.items.height())
             } else {
                 Rect::default()
             };
-            rows.push(Row {
+            // Passive consumers receive the owner's actual current desired
+            // width, even zero before producer configuration. No fake slots.
+            rows.push(self.scope.access().project(
                 id,
-                desired_width: item.width(),
+                item.width(),
                 rect,
-                highlighted: !rect.is_empty() && item.is_highlighted(),
-            });
+                self.scope.access().permits_area() && item.is_highlighted(),
+            ));
         }
         drop(ids);
         if self.last.borrow().as_ref() == Some(&rows) {
@@ -340,16 +473,19 @@ impl StatusHost {
     /// can receive a fresh attempt revision. Invalid areas, dead connections
     /// and ordinary destruction do not schedule retries.
     fn revoke_admission(&self) {
+        let Some((layer, root, old_epoch)) = self.scope.legacy() else {
+            self.revoke();
+            return;
+        };
         let rebind = self.registry.upgrade().and_then(|registry| {
             let epoch = registry.session.transition_epoch();
             let client = self.resource.upgrade().ok()?.client()?;
-            (epoch != self.epoch
+            (epoch != old_epoch
                 && registry.allowed(&client, Some(epoch))
-                && self
-                    .layer
+                && layer
                     .upgrade()
                     .and_then(|layer| layer.status_host_shell())
-                    .is_some_and(|shell| shell.root_surface() == Some(self.root)))
+                    .is_some_and(|shell| shell.root_surface() == Some(root)))
             .then_some(client)
         });
         self.retire(rebind);
@@ -368,11 +504,17 @@ impl StatusHost {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        let weak = Rc::downgrade(&registry);
         let owner = self.this.clone();
-        let root = self.root;
-        let layer = self.layer.clone();
-        let old_epoch = self.epoch;
+        let Some((layer, root, old_epoch)) = self.scope.legacy() else {
+            // A passive reader never owned the native bar. Release only
+            // this exact metadata lease; no status scene or producer writes.
+            if registry.active.borrow().ptr_eq(&owner) {
+                registry.active.replace(Weak::new());
+            }
+            return;
+        };
+        let weak = Rc::downgrade(&registry);
+        let layer = layer.clone();
         // Retain exclusive ownership through deferred teardown. A stale
         // destroy cannot clear a new lease for the same live layer surface.
         registry.dispatcher.mutate_when_idle(move |t| {
@@ -506,6 +648,45 @@ impl Dispatch<manager::LawnStatusHostManagerV1, GlobalData> for ProtocolState {
         }
     }
 }
+impl ProtocolState {
+    /// Bind only the current accepted, exact Panel role to the existing
+    /// sole status metadata owner. Never call prepare_external_host here:
+    /// that would set a native bar and configure producer surfaces.
+    pub(super) fn bind_passive_status_host(
+        &mut self,
+        client: &Client,
+        role: Option<Rc<PassiveShellAssociation>>,
+        resource: &host::LawnStatusHostV1,
+    ) {
+        let Some((registry, role)) = self.status_host_global.clone().zip(role) else {
+            resource.revoked();
+            return;
+        };
+        let Some(output) = registry.scoped_output(&role, client) else {
+            resource.revoked();
+            return;
+        };
+        if !registry.active.borrow().ptr_eq(&Weak::new())
+            || !resource
+                .client()
+                .is_some_and(|actual| actual.id() == client.id())
+        {
+            resource.revoked();
+            return;
+        }
+        let binding = StatusHost::new_passive(&registry, &role, output, resource);
+        if binding.retired.get() {
+            return;
+        }
+        registry.active.replace(Rc::downgrade(&binding));
+        self.status_host_bindings
+            .insert(resource.id(), binding.clone());
+        // Only actual current producer rows; no producer configure,
+        // appearance change, placement or fake visible item geometry.
+        binding.snapshot();
+    }
+}
+
 impl Dispatch<host::LawnStatusHostV1, ()> for ProtocolState {
     fn request(
         state: &mut Self,
@@ -526,6 +707,12 @@ impl Dispatch<host::LawnStatusHostV1, ()> for ProtocolState {
             height,
         } = request
         {
+            // An accepted passive Panel has no area, input or native
+            // placement authority. Keep the legacy action route separate.
+            let Some((layer, _, _)) = binding.scope.legacy() else {
+                binding.revoke();
+                return;
+            };
             if !binding.allowed() {
                 binding.revoke_admission();
                 return;
@@ -533,7 +720,7 @@ impl Dispatch<host::LawnStatusHostV1, ()> for ProtocolState {
             let Some((registry, shell)) = binding
                 .registry
                 .upgrade()
-                .zip(binding.layer.upgrade().and_then(|l| l.status_host_shell()))
+                .zip(layer.upgrade().and_then(|l| l.status_host_shell()))
             else {
                 binding.revoke();
                 return;
@@ -568,6 +755,40 @@ impl Dispatch<host::LawnStatusHostV1, ()> for ProtocolState {
         if let Some(binding) = state.status_host_bindings.remove(&resource.id()) {
             binding.revoke();
         }
+    }
+}
+
+#[cfg(test)]
+mod passive_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn passive_projection_keeps_real_width_but_never_placement_or_highlight() {
+        let placed = Rect::new(8, 1, 32, 24);
+        let passive = HostAccess::Passive.project(1, 32, placed, true);
+        assert_eq!(passive.id, 1);
+        assert_eq!(passive.desired_width, 32);
+        assert_eq!(passive.rect, Rect::default());
+        assert!(!passive.highlighted);
+        let unknown_width = HostAccess::Passive.project(2, 0, placed, true);
+        assert_eq!(unknown_width.desired_width, 0);
+        assert_eq!(unknown_width.rect, Rect::default());
+        assert!(!unknown_width.highlighted);
+    }
+
+    #[test]
+    fn legacy_area_projection_stays_separate_from_passive_metadata() {
+        let placed = Rect::new(8, 1, 32, 24);
+        assert!(HostAccess::Legacy.permits_area());
+        assert!(!HostAccess::Passive.permits_area());
+        let legacy = HostAccess::Legacy.project(1, 32, placed, true);
+        assert_eq!(legacy.rect, placed);
+        assert!(legacy.highlighted);
+        assert!(
+            !HostAccess::Legacy
+                .project(1, 32, Rect::default(), true)
+                .highlighted
+        );
     }
 }
 
