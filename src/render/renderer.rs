@@ -318,6 +318,64 @@ impl RenderState {
         let bottom_right = origin + last / self.raster_scale;
         RectF::from_edges(top_left.x, top_left.y, bottom_right.x, bottom_right.y)
     }
+    pub(crate) fn align_texture_draw(
+        &self,
+        size: Size,
+        target: RectF,
+        mapping: &AffineTransform,
+    ) -> (RectF, AffineTransform) {
+        // Source egl_renderer_draw::align_texture_draw: same texel geometry
+        // for client-buffer mapping at fractional output scales.
+        let scale = self.raster_scale();
+        let mut aligned = target;
+        let mut texel = mapping.clone();
+        if scale > 0. && !target.is_empty() {
+            let point = |p| {
+                let uv = mapping.map(p);
+                PointF::new(uv.x * f64::from(size.width), uv.y * f64::from(size.height))
+            };
+            let source = point(PointF::new(0., 0.));
+            let horizontal = point(PointF::new(1., 0.)) - source;
+            let vertical = point(PointF::new(0., 1.)) - source;
+            let sw = horizontal.x.hypot(horizontal.y);
+            let sh = vertical.x.hypot(vertical.y);
+            let dw = (target.width() * scale).round();
+            let dh = (target.height() * scale).round();
+            let equal = |a: f64, b: f64| (a - b).abs() < 0.001;
+            let near = |a: f64, b: f64| equal(a, a.round()) && (a - b).abs() < 1.001;
+            if sw > 0.
+                && sh > 0.
+                && near(sw, dw)
+                && near(sh, dh)
+                && equal(source.x, source.x.round())
+                && equal(source.y, source.y.round())
+            {
+                if !equal(sw, dw) || !equal(sh, dh) {
+                    texel = AffineTransform::from_scale(dw / sw, dh / sh) * mapping.clone();
+                }
+                let top = self.pixel_aligned(target.top_left());
+                return (RectF::new(top.x, top.y, dw / scale, dh / scale), texel);
+            }
+            if mapping.m12() == 0.
+                && mapping.m21() == 0.
+                && target.width() > 0.
+                && target.height() > 0.
+            {
+                let outer = self.pixels_around(target);
+                let to_target = AffineTransform::new(
+                    outer.width() / target.width(),
+                    0.,
+                    0.,
+                    outer.height() / target.height(),
+                    (outer.x() - target.x()) / target.width(),
+                    (outer.y() - target.y()) / target.height(),
+                );
+                texel = to_target * mapping.clone();
+                aligned = outer;
+            }
+        }
+        (aligned, texel)
+    }
     pub fn pixels_around(&self, logical: RectF) -> RectF {
         const EPSILON: f64 = 0.01;
         let origin = self.origin();

@@ -288,6 +288,47 @@ impl BlikSceneRecorder {
         }
     }
 
+    // For axis-aligned hard primitives, match the existing source raster
+    // convention by selecting the exact integer cells covered at pixel centers.
+    // The existing Vulkan path rounds NDC to f32 before raster quantization;
+    // preserve that step and its bottom-inclusive horizontal tie rule.
+    fn covered_rect(&mut self, logical: RectF) -> Option<BlikRect> {
+        let context = self.context.as_ref()?;
+        let size = context.native_target_size;
+        let a = Self::device_point(context, logical.top_left());
+        let b = Self::device_point(context, logical.bottom_right());
+        let width = f64::from(size.width);
+        let height = f64::from(size.height);
+        let grid = 2f64.powi(
+            self.factory
+                .device()
+                .raster_subpixel_precision_bits()
+                .clamp(4, 24) as i32,
+        );
+        let snap = |v: f64, extent: f64| {
+            let ndc = (2. * v / extent - 1.) as f32;
+            let physical = (f64::from(ndc) + 1.) * extent * 0.5;
+            (physical * grid).round() / grid
+        };
+        if [(a.x, width), (a.y, height), (b.x, width), (b.y, height)]
+            .iter()
+            .any(|(v, extent)| !((2. * v / extent - 1.) as f32).is_finite())
+        {
+            self.fail("nonfinite Blik raster edge");
+            return None;
+        }
+        let x0 = (snap(a.x.min(b.x), width) - 0.5).ceil().clamp(0., width);
+        let x1 = (snap(a.x.max(b.x), width) - 0.5).ceil().clamp(0., width);
+        let y0 = ((snap(a.y.min(b.y), height) - 0.5).floor() + 1.).clamp(0., height);
+        let y1 = ((snap(a.y.max(b.y), height) - 0.5).floor() + 1.).clamp(0., height);
+        let rect = BlikRect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
+        if rect.validate().is_err() {
+            self.fail("invalid Blik raster geometry");
+            return None;
+        }
+        Some(rect)
+    }
+
     fn device_rect(&mut self, logical: RectF) -> Option<BlikRect> {
         let context = self.context.as_ref()?;
         let a = Self::device_point(context, logical.top_left());
@@ -398,16 +439,23 @@ impl BlikSceneRecorder {
             PointF::new(p.x * w, p.y * h)
         };
         let [s0, s1, s2, s3] = [texel(0., 0.), texel(1., 0.), texel(0., 1.), texel(1., 1.)];
-        if [s0, s1, s2, s3].iter().any(|p| {
-            !p.x.is_finite() || !p.y.is_finite() || p.x < 0. || p.y < 0. || p.x > w || p.y > h
-        }) {
+        if [s0, s1, s2, s3]
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite())
+        {
             self.fail("invalid Blik texture crop");
             return;
         }
-        let Some(_) = self.device_rect(target) else {
+        let Some(coverage) = self.covered_rect(target) else {
             return;
         };
-        let Some(clip) = self.device_clip() else {
+        if coverage.is_empty() {
+            return;
+        }
+        let Some(clip) = self
+            .device_clip()
+            .and_then(|clip| clip.intersection(coverage))
+        else {
             return;
         };
         let context = self.context.as_ref().unwrap();
@@ -425,11 +473,25 @@ impl BlikSceneRecorder {
         let d = (dy.y * sx.x - dx.y * sy.x) / det;
         let tx = d0.x - a * s0.x - b * s0.y;
         let ty = d0.y - c * s0.x - d * s0.y;
+        // The geometry may extend to enclosing integer pixel cells, but
+        // sampling remains the original affine plane. Pad is the full-image
+        // sampler's edge behavior, including an expanded crop outside [0,1].
+        let determinant = a * d - b * c;
+        let inverse = |x: f64, y: f64| {
+            let x = x - tx;
+            let y = y - ty;
+            PointF::new((d * x - b * y) / determinant, (a * y - c * x) / determinant)
+        };
+        let first = inverse(f64::from(clip.x), f64::from(clip.y));
+        let last = inverse(
+            f64::from(clip.x) + f64::from(clip.width),
+            f64::from(clip.y) + f64::from(clip.height),
+        );
         let texel_bounds = BlikRect::new(
-            s0.x.min(s3.x) as f32,
-            s0.y.min(s3.y) as f32,
-            (s0.x - s3.x).abs() as f32,
-            (s0.y - s3.y).abs() as f32,
+            first.x.min(last.x) as f32,
+            first.y.min(last.y) as f32,
+            (first.x - last.x).abs() as f32,
+            (first.y - last.y).abs() as f32,
         );
         let sprite = ImageBrushSprite::new(
             gpu,
@@ -548,9 +610,12 @@ impl Renderer for BlikSceneRecorder {
         if !self.valid() || rect.is_empty() {
             return;
         }
-        let Some(bounds) = self.device_rect(rect) else {
+        let Some(bounds) = self.covered_rect(rect) else {
             return;
         };
+        if bounds.is_empty() {
+            return;
+        }
         let Some(clip) = self.device_clip() else {
             return;
         };
@@ -580,7 +645,10 @@ impl Renderer for BlikSceneRecorder {
         alpha: f32,
         mapping: &AffineTransform,
     ) {
-        self.record_texture(texture, RectF::from(target), alpha, mapping);
+        let (target, mapping) =
+            self.state
+                .align_texture_draw(texture.size(), RectF::from(target), mapping);
+        self.record_texture(texture, target, alpha, &mapping);
     }
     fn draw_texture_mapped_rects(
         &mut self,
@@ -589,7 +657,10 @@ impl Renderer for BlikSceneRecorder {
         alpha: f32,
     ) {
         for rect in rects {
-            self.record_texture(texture, rect.target, alpha, &rect.mapping);
+            let (target, mapping) =
+                self.state
+                    .align_texture_draw(texture.size(), rect.target, &rect.mapping);
+            self.record_texture(texture, target, alpha, &mapping);
         }
     }
     fn draw_texture_transformed(
@@ -912,56 +983,156 @@ mod geometry_tests {
                     ..Default::default()
                 };
                 for mapping in &mappings {
-                    legacy.set_output_context(context.clone());
-                    assert!(legacy.begin_frame(target.clone()));
-                    recorder.begin(context.clone()).unwrap();
-                    let a = recorder
-                        .create_owned_texture(source, &pixels, 16, PixelFormat::Rgba8888)
-                        .unwrap();
-                    let b = legacy
-                        .create_owned_texture(source, &pixels, 16, PixelFormat::Rgba8888)
-                        .unwrap();
-                    let mapped = MappedRect {
-                        target: RectF::new(-10., 22., 8., 8.),
-                        mapping: mapping.clone(),
-                    };
-                    for (renderer, texture) in [
-                        (&mut recorder as &mut dyn Renderer, a.as_ref()),
-                        (&mut legacy as &mut dyn Renderer, b.as_ref()),
+                    for geometry in [
+                        RectF::new(-10., 22., 8., 8.),
+                        RectF::new(-10.5, 22.5, 7., 7.),
+                        RectF::new(-10.25, 22.375, 4.3, 4.6),
+                        RectF::new(-12.5, 19.5, 4.5, 3.5),
+                        RectF::new(-9.5 + 0.001, 20.5 - 0.001, 4., 4.),
+                        RectF::new(-9.5 - 0.001, 20.5 + 0.001, 4., 4.),
                     ] {
-                        renderer.clear(black);
-                        renderer.fill_rect(Rect::new(-12, 20, 2, 2), white);
-                        renderer.draw_texture_mapped_rects(
-                            texture,
-                            std::slice::from_ref(&mapped),
-                            1.,
-                        );
-                    }
-                    let list = recorder.finish().unwrap();
-                    let actual = blik.render_display_list(&list, &atlas).unwrap();
-                    let expected = legacy.finish_frame_readback().unwrap();
-                    for y in 0..18 {
-                        for x in 0..24 {
-                            let [a, r, g, b] = expected.pixel(x, y).to_be_bytes();
-                            let offset = (y * 24 + x) as usize * 4;
-                            for (channel, (p, q)) in actual[offset..offset + 4]
-                                .iter()
-                                .copied()
-                                .zip([r, g, b, a])
-                                .enumerate()
-                            {
-                                let diff = p.abs_diff(q);
-                                max_diff = max_diff.max(diff);
-                                assert!(
-                                    diff <= 1,
-                                    "scale {scale}, rotation {transform}, {mapping:?}, {x},{y} channel {channel}: {p} vs {q}"
-                                );
+                        legacy.set_output_context(context.clone());
+                        assert!(legacy.begin_frame(target.clone()));
+                        recorder.begin(context.clone()).unwrap();
+                        let a = recorder
+                            .create_owned_texture(source, &pixels, 16, PixelFormat::Rgba8888)
+                            .unwrap();
+                        let b = legacy
+                            .create_owned_texture(source, &pixels, 16, PixelFormat::Rgba8888)
+                            .unwrap();
+                        let mapped = MappedRect {
+                            target: geometry,
+                            mapping: mapping.clone(),
+                        };
+                        for (renderer, texture) in [
+                            (&mut recorder as &mut dyn Renderer, a.as_ref()),
+                            (&mut legacy as &mut dyn Renderer, b.as_ref()),
+                        ] {
+                            renderer.clear(black);
+                            renderer.fill_rect(Rect::new(-12, 20, 2, 2), white);
+                            renderer.fill_rect_f(geometry, white);
+                            renderer.draw_texture_f(texture, RectF::new(-7.5, 24.5, 4., 4.), 1.);
+
+                            renderer.draw_texture_mapped_rects(
+                                texture,
+                                std::slice::from_ref(&mapped),
+                                1.,
+                            );
+                        }
+                        let list = recorder.finish().unwrap();
+                        let actual = blik.render_display_list(&list, &atlas).unwrap();
+                        let expected = legacy.finish_frame_readback().unwrap();
+                        for y in 0..18 {
+                            for x in 0..24 {
+                                let [a, r, g, b] = expected.pixel(x, y).to_be_bytes();
+                                let offset = (y * 24 + x) as usize * 4;
+                                for (channel, (p, q)) in actual[offset..offset + 4]
+                                    .iter()
+                                    .copied()
+                                    .zip([r, g, b, a])
+                                    .enumerate()
+                                {
+                                    let diff = p.abs_diff(q);
+                                    max_diff = max_diff.max(diff);
+                                    assert!(
+                                        diff <= 1,
+                                        "scale {scale}, rotation {transform}, {geometry:?}, {mapping:?}, {x},{y} channel {channel}: {p} vs {q}"
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        println!("48 offscreen comparisons, 20736 pixels, max channel delta {max_diff}");
+        println!("288 offscreen comparisons, 124416 pixels, max channel delta {max_diff}");
+    }
+    #[test]
+    #[ignore = "requires Vulkan ICD; offscreen only"]
+    fn fractional_hard_fill_matches_source_sample_center_ties() {
+        let size = Size::new(24, 18);
+        let mut blik = OffscreenRenderer::new(24, 18).unwrap();
+        let atlas = blik.create_atlas(1, 1, 1).unwrap();
+        let mut recorder = BlikSceneRecorder::new(blik.texture_factory());
+        let device = VulkanDevice::open_offscreen().unwrap();
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut legacy = VulkanRenderer::new(device).unwrap();
+        let white = Color {
+            r: 1.,
+            g: 1.,
+            b: 1.,
+            a: 1.,
+        };
+        let black = Color {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        };
+        let grid = 2f64.powi(
+            blik.texture_factory()
+                .device()
+                .raster_subpixel_precision_bits()
+                .clamp(4, 24) as i32,
+        );
+        let mut frames = 0;
+        for scale in [1., 1.5] {
+            for transform in 0..4 {
+                let (w, h) = if transform % 2 == 0 {
+                    (24., 18.)
+                } else {
+                    (18., 24.)
+                };
+                let context = OutputRenderContext {
+                    logical_viewport: Rect::new(-12, 20, (w / scale) as i32, (h / scale) as i32),
+                    native_target_size: size,
+                    native_content_rect: Rect::from(size),
+                    scale,
+                    transform,
+                    ..Default::default()
+                };
+                for offset in [-1.1, -0.51, -0.49, 0., 0.49, 0.51, 1.1] {
+                    for extent in [0.25, 1., 4.5, 9.] {
+                        let delta = offset / grid;
+                        let rect = RectF::new(
+                            -12. + (2.5 + delta) / scale,
+                            20. + (1.5 - delta) / scale,
+                            extent / scale,
+                            (extent + 0.5) / scale,
+                        );
+                        legacy.set_output_context(context.clone());
+                        assert!(legacy.begin_frame(target.clone()));
+                        recorder.begin(context.clone()).unwrap();
+                        for renderer in [
+                            &mut recorder as &mut dyn Renderer,
+                            &mut legacy as &mut dyn Renderer,
+                        ] {
+                            renderer.clear(black);
+                            renderer.fill_rect_f(rect, white);
+                        }
+                        let actual = blik
+                            .render_display_list(&recorder.finish().unwrap(), &atlas)
+                            .unwrap();
+                        let expected = legacy.finish_frame_readback().unwrap();
+                        for y in 0..18 {
+                            for x in 0..24 {
+                                let [a, r, g, b] = expected.pixel(x, y).to_be_bytes();
+                                let start = (y * 24 + x) as usize * 4;
+                                assert_eq!(
+                                    &actual[start..start + 4],
+                                    &[r, g, b, a],
+                                    "scale {scale}, transform {transform}, offset {offset}, extent {extent}, {x},{y}"
+                                );
+                            }
+                        }
+                        frames += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "{frames} hard-edge frames, {} exact pixels",
+            frames * 24 * 18
+        );
     }
 }

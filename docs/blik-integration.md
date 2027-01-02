@@ -229,3 +229,25 @@ The generic brush tests and Linux adapter tests passed (5 and 13).
 This is not general fractional physical-edge fidelity: sample-center
 ties, rounded/excluded clips, arbitrary geometry, letterboxed native
 content and non-exact viewport extents remain unqualified.
+
+### Fractional hard-edged raster and mapped texture alignment
+
+Blik core `aa374ca590918de7490b9a8fd138eedf9e84715e` exposes the
+physical rasterizer's subpixel precision, without exporting a queue
+or imposing a compositor policy. Linux adapter `3723daaf264ba09dbb51011797225ba2e73dd40a`
+includes it. Lawn selects the covered integer pixel cells for
+axis-aligned hard primitives from the existing f32 NDC and raster-grid
+convention, including the source's bottom-inclusive horizontal tie.
+An expanded/clipped image brush retains the original affine UV plane
+and whole-image Pad filtering. Mapped target alignment is shared with
+the existing Vulkan renderer via RenderState.
+
+On Radeon, 224 independent solid-edge frames (96,768 pixels) matched
+byte-for-byte at both scales and all rotations, including near-half
+subpixel ties, tiny and fractional extents. A further 288 textured
+frames (124,416 pixels) used cropped/reflected/rotated mappings, exact
+and fractional targets, and partial offscreen coverage; maximum tested
+channel difference was one 8-bit quantization step. Existing sample
+and output lifetime tests still pass. This does not qualify general
+rotated/sheared geometry, rounded clip AA, native extent rounding or
+the scene's nested effect passes.
