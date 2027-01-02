@@ -182,3 +182,25 @@ DrmFramebufferImporter and the libseat loan. No actual framebuffer
 registration or atomic KMS operation on the running user's primary device
 is performed by this qualification. Hardware scanout, existing native
 host startup and secure activation remain separate.
+
+### Typed ordinary native host boundary
+
+`BlikSceneRecorder` implements the existing `NativeFrameRenderer` and
+`BlikNativeCompositedTarget` implements the existing
+`CompositedTarget<BlikSceneRecorder>`. The ordinary native attempt may
+refine the local scheduler token to the actual global OutputFrameBinding
+token *before* painting; a later change of token, geometry or color fails
+the recording. Ordinary attribution uses the shared RenderState viewport
+helper; the existing SceneOutputDrawHost and SubmittedFrame remain the
+only native acceptance/presentation owners. The adapter returns actual
+completion/readiness, releases cancelled recording slots, and reports
+actual pending acquire dependencies for a native retry rather than
+guessing GPU completion. A missing effect or failed native issue is
+terminal for this proposed route.
+
+Secure candidate finish explicitly rejects/cancels before GPU submission.
+It is not a substitute lock cover, credential UI or secure-fence proof.
+The real GBM render-node test exercises the typed ordinary native
+entrypoint and this rejection while keeping all KMS events simulated.
+This does not mean the full SceneOutputDrawHost session/startup, native
+physical presentation, or arbitrary client protocol has been qualified.

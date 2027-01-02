@@ -247,6 +247,28 @@ impl RenderState {
     pub(super) fn pop_rounded_clip_checked(&mut self) -> bool {
         self.rounded_clips.pop().is_some()
     }
+    /// Shared ordinary presentation attribution, using the same viewport
+    /// test regardless of the actual native graphics backend.
+    pub(super) fn record_presentation_for_output(
+        &mut self,
+        size: Size,
+        content: Option<&Rc<PresentationContent>>,
+        rect: Rect,
+    ) {
+        let mut viewport = self.output_context.logical_viewport;
+        if viewport.is_empty() {
+            let scale = self.raster_scale;
+            viewport = Rect::from(Size::new(
+                (f64::from(size.width) / scale).ceil() as i32,
+                (f64::from(size.height) / scale).ceil() as i32,
+            ));
+        }
+        if rect.intersects(viewport) {
+            if let Some(submission) = &mut self.presentation_submission {
+                submission.add(content, false);
+            }
+        }
+    }
     pub fn draws_into(&self, logical: Rect) -> bool {
         self.paint_clip.is_none_or(|clip| clip.intersects(logical))
     }
@@ -615,20 +637,9 @@ pub trait Renderer {
     }
 
     fn record_presentation(&mut self, content: Option<&Rc<PresentationContent>>, rect: Rect) {
-        let mut viewport = self.state().output_context.logical_viewport;
-        if viewport.is_empty() {
-            let size = self.viewport_size();
-            let scale = self.state().raster_scale;
-            viewport = Rect::from(Size::new(
-                (f64::from(size.width) / scale).ceil() as i32,
-                (f64::from(size.height) / scale).ceil() as i32,
-            ));
-        }
-        if rect.intersects(viewport) {
-            if let Some(submission) = &mut self.state_mut().presentation_submission {
-                submission.add(content, false);
-            }
-        }
+        let size = self.viewport_size();
+        self.state_mut()
+            .record_presentation_for_output(size, content, rect);
     }
 }
 

@@ -16,13 +16,16 @@ use super::{
     renderer_bo::{GbmAllocationLayout, RendererBo},
     scanout_controller::PlaneContent,
     scanout_slot_ledger::{Ledger, Phase, Ticket},
-    scene_output_host::{DrawCompletion, FrameFinish, FrameReadiness},
+    scene_output_host::{
+        CompositedTarget, DrawCompletion, FrameFinish, FrameReadiness, NativeFrameRenderer,
+    },
     submitted_frame::CompositedFrameStorage,
 };
 use crate::render::{
     blik_output::{BlikOutputImage, BlikOutputRenderer, BlikOutputSubmission, BlikReleasedOutput},
     blik_scene::{BlikRecordedFrame, BlikSceneRecorder},
     dmabuf::DmaBufFormats,
+    renderer::Renderer,
     scanout::ScanoutDeviceId,
     sync_fence::{FenceStatus, SyncFence},
     vulkan_sync_fd::preflight_owned_reservation,
@@ -610,6 +613,159 @@ impl BlikNativeRecordingSlot {
     }
 }
 
+/// Typed adapter for the existing SceneOutputDrawHost. Only ordinary
+/// candidate rendering is admitted; full native startup and secure UI
+/// remain intentionally gated pending scene/effect/producer parity.
+pub struct BlikNativeCompositedTarget {
+    pool: Rc<BlikNativePool>,
+    recording: Option<BlikNativeRecordingSlot>,
+    fatal: Option<String>,
+}
+impl BlikNativeCompositedTarget {
+    pub fn new(pool: Rc<BlikNativePool>) -> Self {
+        Self {
+            pool,
+            recording: None,
+            fatal: None,
+        }
+    }
+    fn terminal(&mut self, reason: impl Into<String>) {
+        self.fatal.get_or_insert_with(|| reason.into());
+        drop(self.recording.take());
+        if let Some(owner) = self.pool.owner.upgrade() {
+            owner.withdraw();
+        }
+    }
+    fn rejected() -> FrameFinish {
+        FrameFinish {
+            swapped: false,
+            buffer: None,
+            completion: DrawCompletion::default(),
+        }
+    }
+}
+impl Drop for BlikNativeCompositedTarget {
+    fn drop(&mut self) {
+        self.pool.retire();
+    }
+}
+impl CompositedTarget<BlikSceneRecorder> for BlikNativeCompositedTarget {
+    fn begin(&mut self, renderer: &mut BlikSceneRecorder) -> bool {
+        // The existing host may have cancelled the recording after a failed
+        // prepare/direct route. Drop that exact unsubmitted slot before retry.
+        drop(self.recording.take());
+        if self.fatal.is_some() {
+            return false;
+        }
+        if renderer.in_frame() {
+            renderer.cancel_recording();
+        }
+        let slot = match self.pool.acquire() {
+            Ok(Some(slot)) => slot,
+            Ok(None) => return false,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(error) => {
+                self.terminal(error.to_string());
+                return false;
+            }
+        };
+        let context = renderer.state().output_context().clone();
+        if let Err(error) = renderer.begin_native(context) {
+            drop(slot);
+            self.terminal(error.to_string());
+            return false;
+        }
+        self.recording = Some(slot);
+        true
+    }
+    fn finish(&mut self, renderer: &mut BlikSceneRecorder) -> (bool, Option<CompositedBuffer>) {
+        let finish = self.finish_with_completion(renderer);
+        (finish.swapped, finish.buffer)
+    }
+    fn finish_with_completion(&mut self, renderer: &mut BlikSceneRecorder) -> FrameFinish {
+        let Some(slot) = self.recording.take() else {
+            renderer.cancel_recording();
+            return Self::rejected();
+        };
+        if renderer.frame_failed() {
+            let reason = renderer
+                .frame_failure_reason()
+                .unwrap_or("Blik native frame failed");
+            renderer.cancel_recording();
+            drop(slot);
+            if !renderer.retryable_failure() {
+                self.terminal(reason);
+            }
+            return Self::rejected();
+        }
+        let mut frame = match renderer.finish_recorded() {
+            Ok(frame) => frame,
+            Err(error) => {
+                drop(slot);
+                if !renderer.retryable_failure() {
+                    self.terminal(error.to_string());
+                }
+                return Self::rejected();
+            }
+        };
+        // Readiness failure BEFORE start_issue is a real cancellation, not
+        // an uncertain GPU submission. Transfer the actual dependency to
+        // the shared output scheduler; do not loop on a fabricated fence.
+        if let Err(error) = frame.revalidate_samples() {
+            let pending = frame.take_pending_samples();
+            if error.kind() == io::ErrorKind::WouldBlock && !pending.is_empty() {
+                renderer.add_pending_acquires(pending);
+            } else {
+                self.terminal(error.to_string());
+            }
+            drop(frame);
+            drop(slot);
+            return Self::rejected();
+        }
+        match slot.submit(frame) {
+            Ok(finish) => finish,
+            Err(error) => {
+                self.terminal(error.to_string());
+                Self::rejected()
+            }
+        }
+    }
+    fn finish_secure_with_completion(&mut self, renderer: &mut BlikSceneRecorder) -> FrameFinish {
+        // Refuse secure candidate issuance until trusted complete auth
+        // rendering and exact secure-fence proof are implemented. Do not
+        // publish an ordinary frame as a secure cover or credentials.
+        renderer.cancel_recording();
+        self.terminal("Blik secure scanout not qualified");
+        Self::rejected()
+    }
+    fn fatal_error(&self) -> Option<String> {
+        self.fatal.clone().or_else(|| {
+            let unavailable = match self.pool.owner.upgrade() {
+                None => true,
+                Some(owner) => {
+                    owner.withdrawn.get()
+                        || !owner.seat.session_active()
+                        || owner
+                            .renderer
+                            .try_borrow()
+                            .is_ok_and(|renderer| !renderer.native_owner_live())
+                }
+            };
+            unavailable.then(|| "Blik native output owner withdrawn".into())
+        })
+    }
+    fn readiness(&self) -> FrameReadiness {
+        let mut readiness = self
+            .pool
+            .owner
+            .upgrade()
+            .map(|owner| owner.readiness())
+            .unwrap_or_default();
+        readiness.blocked_on_kms = self.pool.blocked_on_display();
+        readiness
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,6 +1000,81 @@ mod tests {
         assert!(owner.pools.snapshot().is_empty());
         println!(
             "real 4-BO GBM pool, 3 GPU frames, 36864 verified pixels; simulated KMS retire/reject/disable only"
+        );
+
+        // Exercise the actual NativeFrameRenderer/CompositedTarget entry
+        // point used by SceneOutputDrawHost. The synthetic token is only
+        // for this render-node qualification, not an accepted KMS commit.
+        let typed_pool = owner
+            .allocate_pool(
+                &formats,
+                13,
+                size,
+                Fourcc::Argb8888 as u32,
+                true,
+                2,
+                register,
+            )
+            .unwrap();
+        let mut typed_target = BlikNativeCompositedTarget::new(typed_pool.clone());
+        recorder.set_output_context(OutputRenderContext {
+            frame: 77,
+            ..context.clone()
+        });
+        assert!(typed_target.begin(&mut recorder));
+        recorder.state_mut().presentation_submission = Some(PresentationSubmission::default());
+        // Mirror the existing binding's legitimate local->global token
+        // refinement before actual scene painting.
+        recorder.set_output_context(OutputRenderContext {
+            frame: 5001,
+            ..context.clone()
+        });
+        recorder.clear(red);
+        let finish = typed_target.finish_with_completion(&mut recorder);
+        assert!(finish.swapped && finish.buffer.is_some());
+        assert!(
+            recorder
+                .state_mut()
+                .presentation_submission
+                .take()
+                .is_some()
+        );
+        assert!(finish.completion.drawn_fence.wait(5000));
+        owner.reap_completed().unwrap();
+        drop(finish.buffer); // rejected ordinary candidate
+        assert!(typed_pool.slots.iter().all(|s| s.ledger.borrow().free()));
+        assert!(typed_target.fatal_error().is_none());
+
+        // Once painting started, later token reattribution is never
+        // admitted. Recording finishes with error and no native submit.
+        recorder
+            .begin_native(OutputRenderContext {
+                frame: 79,
+                ..context.clone()
+            })
+            .unwrap();
+        recorder.clear(red);
+        recorder.set_output_context(OutputRenderContext {
+            frame: 8000,
+            ..context.clone()
+        });
+        assert!(recorder.finish_recorded().is_err());
+
+        // Secure path MUST reject before issuing a GPU frame, even if the
+        // ordinary recording would otherwise have completed successfully.
+        recorder.set_output_context(OutputRenderContext {
+            frame: 78,
+            ..context.clone()
+        });
+        assert!(typed_target.begin(&mut recorder));
+        recorder.clear(blue);
+        let denied = typed_target.finish_secure_with_completion(&mut recorder);
+        assert!(!denied.swapped && denied.buffer.is_none());
+        assert!(typed_target.fatal_error().is_some());
+        assert!(typed_pool.slots.iter().all(|s| s.ledger.borrow().free()));
+        assert!(!owner.live());
+        println!(
+            "typed NativeFrameRenderer + CompositedTarget real ordinary render, secure path rejected before GPU submit"
         );
     }
 }

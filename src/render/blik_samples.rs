@@ -98,16 +98,29 @@ impl Reader {
 /// The actual host must additionally prove distinct backing across unknown
 /// exporter/GEM aliases; this restricted trusted import does not admit
 /// arbitrary client-supplied provenance.
-fn prove_sample(attrs: &DmaBufAttributes, acquire: &SyncFence) -> io::Result<()> {
-    // As in the existing Vulkan native renderer, require positive acquire
-    // and reservation completion before issuing graphics. No arbitrary
-    // client-supplied pending or never-signaling wait is sent to the queue.
+fn prove_sample(
+    attrs: &DmaBufAttributes,
+    acquire: &SyncFence,
+    pending: &mut Vec<SyncFence>,
+) -> io::Result<()> {
+    // Positive proof required before issue, same as existing Vulkan path.
     let reservation =
         reservation_dependencies(attrs, ReservationAccess::Write).map_err(io::Error::other)?;
-    if acquire.status() != FenceStatus::Signaled || reservation.status() != FenceStatus::Signaled {
+    let mut ready = true;
+    for fence in [acquire, &reservation] {
+        match fence.status() {
+            FenceStatus::Signaled => (),
+            FenceStatus::Failed => return Err(invalid("failed Blik sample dependency")),
+            FenceStatus::Pending => {
+                pending.push(fence.duplicate());
+                ready = false;
+            }
+        }
+    }
+    if !ready {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "unproved Blik sample dependencies",
+            "pending Blik sample dependencies",
         ));
     }
     Ok(())
@@ -167,6 +180,7 @@ impl Drop for FrameSample {
 #[derive(Default)]
 pub(super) struct FrameSamples {
     entries: Vec<FrameSample>,
+    pending: Vec<SyncFence>,
 }
 impl FrameSamples {
     pub fn is_empty(&self) -> bool {
@@ -222,12 +236,12 @@ impl FrameSamples {
                 .iter()
                 .any(|r| Rc::ptr_eq(&r.sample, sample))
             {
-                prove_sample(attrs, sample.acquire())?;
+                prove_sample(attrs, sample.acquire(), &mut self.pending)?;
                 existing.readers.push(Reader::new(sample));
             }
             return Ok(());
         }
-        prove_sample(attrs, sample.acquire())?;
+        prove_sample(attrs, sample.acquire(), &mut self.pending)?;
         let claim = claims.acquire(binding.key).map_err(io::Error::other)?;
         let state = std::mem::replace(&mut *binding.state.borrow_mut(), BindingState::InUse);
         // SAFETY: exact trusted import, positive acquire AND reservation
@@ -289,17 +303,30 @@ impl FrameSamples {
         self.entries.retain(|entry| entry.used);
     }
 
-    /// Revalidate every live attachment immediately before actual submission.
-    /// No prepared owner leaves this collection on error, allowing rollback.
-    pub fn take_for_submit(&mut self) -> io::Result<Vec<PreparedDmaBufSample>> {
+    pub fn take_pending(&mut self) -> Vec<SyncFence> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Exact same source reservations immediately before issue; on
+    /// WouldBlock the unsubmitted owners remain cancelable.
+    pub fn revalidate(&mut self) -> io::Result<()> {
         for entry in &self.entries {
             if entry.prepared.is_none() || entry.attempted || entry.binding.claims.is_withdrawn() {
-                return Err(invalid("Blik sample already submitted"));
+                return Err(invalid("Blik sample already submitted or withdrawn"));
             }
             for reader in &entry.readers {
-                prove_sample(reader.sample.attributes(), reader.sample.acquire())?;
+                prove_sample(
+                    reader.sample.attributes(),
+                    reader.sample.acquire(),
+                    &mut self.pending,
+                )?;
             }
         }
+        Ok(())
+    }
+
+    pub fn take_for_submit(&mut self) -> io::Result<Vec<PreparedDmaBufSample>> {
+        self.revalidate()?;
         Ok(self
             .entries
             .iter_mut()

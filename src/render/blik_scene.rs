@@ -8,6 +8,7 @@
 use super::{
     blik_samples::{BlikImportedTexture, FrameSamples},
     color_description::ColorDescription,
+    color_transform::ColorTransform,
     foreign_storage::ForeignStorageClaims,
     glass::{BackdropItem, GlassParams},
     output_render_context::OutputRenderContext,
@@ -63,6 +64,10 @@ pub struct BlikSceneRecorder {
     failure: Option<&'static str>,
     foreign_claims: Option<Rc<ForeignStorageClaims>>,
     samples: FrameSamples,
+    native_ordinary: bool,
+    paint_started: bool,
+    pending_acquires: Vec<SyncFence>,
+    retryable_failure: bool,
 }
 
 /// A complete scene recording and its exact moved input owners. Dropping
@@ -74,6 +79,13 @@ pub struct BlikRecordedFrame {
     context: OutputRenderContext,
 }
 impl BlikRecordedFrame {
+    pub(crate) fn revalidate_samples(&mut self) -> io::Result<()> {
+        self.samples.revalidate()
+    }
+    pub(crate) fn take_pending_samples(&mut self) -> Vec<SyncFence> {
+        self.samples.take_pending()
+    }
+
     pub(crate) fn validate_for(&self, factory: &TextureFactory, size: Size) -> io::Result<()> {
         if !Arc::ptr_eq(&self.device, factory.device()) || self.context.native_target_size != size {
             return Err(io::Error::new(
@@ -95,6 +107,10 @@ impl BlikSceneRecorder {
             failure: None,
             foreign_claims: None,
             samples: FrameSamples::default(),
+            native_ordinary: false,
+            paint_started: false,
+            pending_acquires: Vec::new(),
+            retryable_failure: false,
         }
     }
 
@@ -110,6 +126,16 @@ impl BlikSceneRecorder {
     /// Full-frame qualification only; no physical presentation token.
     /// Start with exact unrotated SDR output geometry at integral scale.
     pub fn begin(&mut self, context: OutputRenderContext) -> io::Result<()> {
+        self.begin_mode(context, false)
+    }
+
+    /// Called only by the typed ordinary native target. Secure frames
+    /// are rejected independently by that target until full auth parity.
+    pub(crate) fn begin_native(&mut self, context: OutputRenderContext) -> io::Result<()> {
+        self.begin_mode(context, true)
+    }
+
+    fn begin_mode(&mut self, context: OutputRenderContext, native: bool) -> io::Result<()> {
         use super::color_description::OutputColorMode;
         if self.list.is_some() {
             return Err(io::Error::other("Blik frame already recording"));
@@ -117,7 +143,7 @@ impl BlikSceneRecorder {
         let size = context.native_target_size;
         let scale = context.scale;
         let viewport = context.logical_viewport;
-        if context.frame != 0
+        if (!native && context.frame != 0)
             || context.transform != 0
             || context.has_hdr_content
             || context.color_mode != OutputColorMode::Sdr
@@ -143,6 +169,10 @@ impl BlikSceneRecorder {
         self.context = Some(context);
         self.samples = FrameSamples::default();
         self.failure = None;
+        self.native_ordinary = native;
+        self.paint_started = false;
+        self.pending_acquires.clear();
+        self.retryable_failure = false;
         self.list = Some(DisplayList::new(BlikColor::TRANSPARENT));
         Ok(())
     }
@@ -175,7 +205,9 @@ impl BlikSceneRecorder {
             .context
             .take()
             .ok_or_else(|| io::Error::other("Blik recording missing output context"))?;
-        if self.state.presentation_submission.is_some() || self.state.auth_ui_painted {
+        if (!self.native_ordinary && self.state.presentation_submission.is_some())
+            || self.state.auth_ui_painted
+        {
             self.fail("native presentation/secure UI not qualified");
         }
         if let Some(reason) = self.failure.take() {
@@ -189,8 +221,34 @@ impl BlikSceneRecorder {
         })
     }
 
+    pub(crate) fn frame_failure_reason(&self) -> Option<&'static str> {
+        self.failure
+    }
+    pub(crate) fn retryable_failure(&self) -> bool {
+        self.retryable_failure
+    }
+    pub(crate) fn add_pending_acquires(&mut self, pending: Vec<SyncFence>) {
+        if !pending.is_empty() {
+            self.pending_acquires.extend(pending);
+            self.fail_pending("pending native sample at preflight");
+        }
+    }
+    pub(crate) fn cancel_recording(&mut self) {
+        self.list = None;
+        self.context = None;
+        self.samples = FrameSamples::default();
+        self.state.paint_clip = None;
+        self.state.replace_rounded_clips(Vec::new());
+    }
+
     fn fail(&mut self, reason: &'static str) {
         self.failure.get_or_insert(reason);
+    }
+    fn fail_pending(&mut self, reason: &'static str) {
+        if self.failure.is_none() {
+            self.retryable_failure = true;
+            self.failure = Some(reason);
+        }
     }
 
     fn valid(&mut self) -> bool {
@@ -346,6 +404,7 @@ impl BlikSceneRecorder {
             self.fail("Blik recording draw budget");
             return;
         }
+        self.paint_started = true;
         self.list.as_mut().unwrap().push_texture(sprite);
         if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
             self.samples.mark_drawn(imported);
@@ -388,6 +447,30 @@ impl Renderer for BlikSceneRecorder {
     fn state_mut(&mut self) -> &mut RenderState {
         &mut self.state
     }
+    fn set_output_context(&mut self, context: OutputRenderContext) {
+        if let Some(previous) = self.context.as_ref() {
+            if self.native_ordinary && previous != &context {
+                // SceneOutputDrawHost starts on the local scheduler
+                // generation; OutputFrameBinding then refines it to the
+                // global attempt token before applied content is painted.
+                // Admit only that exact token-only refinement, before any
+                // draws/sample preparation. No geometry/color change or
+                // later token replacement can inherit this recording.
+                let mut expected = previous.clone();
+                expected.frame = context.frame;
+                if expected == context
+                    && context.frame != 0
+                    && !self.paint_started
+                    && self.samples.is_empty()
+                {
+                    self.context = Some(context.clone());
+                } else {
+                    self.fail("Blik output geometry/color/token changed during recording");
+                }
+            }
+        }
+        self.state.set_output_context(context);
+    }
     fn viewport_size(&self) -> Size {
         self.context
             .as_ref()
@@ -408,6 +491,7 @@ impl Renderer for BlikSceneRecorder {
             // Clear is a whole-target overwrite; previously recorded color
             // draws are no longer visible. Unsupported earlier draws still
             // latch failure and cannot be hidden by clear.
+            self.paint_started = true;
             self.list = Some(DisplayList::new(color));
             self.samples = FrameSamples::default();
         }
@@ -432,6 +516,7 @@ impl Renderer for BlikSceneRecorder {
             self.fail("Blik recording draw budget");
             return;
         }
+        self.paint_started = true;
         self.list
             .as_mut()
             .unwrap()
@@ -571,11 +656,17 @@ impl Renderer for BlikSceneRecorder {
         self.fail("backdrop material not qualified");
     }
     fn wait_fence(&mut self, fence: &SyncFence) -> bool {
-        if fence.status() == FenceStatus::Signaled {
-            true
-        } else {
-            self.fail("unqualified sample dependency");
-            false
+        match fence.status() {
+            FenceStatus::Signaled => true,
+            FenceStatus::Failed => {
+                self.fail("failed sample dependency");
+                false
+            }
+            FenceStatus::Pending => {
+                self.pending_acquires.push(fence.duplicate());
+                self.fail_pending("pending sample dependency");
+                false
+            }
         }
     }
     fn retain_gpu_sample(
@@ -589,18 +680,31 @@ impl Renderer for BlikSceneRecorder {
             self.fail("no native sample owner");
             return false;
         };
-        if self.samples.retain(&self.factory, claims, sample).is_err() {
-            self.fail("unqualified or unavailable trusted Blik sample");
+        if let Err(error) = self.samples.retain(&self.factory, claims, sample) {
+            let pending = self.samples.take_pending();
+            if error.kind() == io::ErrorKind::WouldBlock && !pending.is_empty() {
+                self.pending_acquires.extend(pending);
+                self.fail_pending("pending Blik sample dependency");
+            } else {
+                self.fail("unqualified or unavailable trusted Blik sample");
+            }
             return false;
         }
         true
     }
     fn record_presentation(
         &mut self,
-        _: Option<&Rc<super::presentation::PresentationContent>>,
-        _: Rect,
+        content: Option<&Rc<super::presentation::PresentationContent>>,
+        rect: Rect,
     ) {
-        // This recorder never grants physical presentation credit.
+        // Qualification recordings grant no authority. Native ordinary
+        // attempts use the existing host's token and shared attribution.
+        if self.native_ordinary && self.state.output_context().frame != 0 {
+            self.paint_started = true;
+            let size = self.viewport_size();
+            self.state
+                .record_presentation_for_output(size, content, rect);
+        }
     }
     fn can_reuse_texture(&self, texture: &dyn Texture) -> bool {
         texture
@@ -643,5 +747,61 @@ impl TextureUploader for BlikSceneRecorder {
         // not silently mutate an in-flight frame. Partial uploads need
         // the same versioned transfer contract before native activation.
         false
+    }
+}
+
+impl crate::backend::drm::scene_output_host::NativeFrameRenderer for BlikSceneRecorder {
+    fn frame_failed(&self) -> bool {
+        self.failure.is_some()
+            || self.factory.device().is_lost()
+            || self
+                .foreign_claims
+                .as_ref()
+                .is_some_and(|claims| claims.is_withdrawn())
+    }
+    fn in_frame(&self) -> bool {
+        self.list.is_some()
+    }
+    fn cancel_frame(&mut self) {
+        self.cancel_recording();
+    }
+    fn invalidate_frame(&mut self) {
+        // Blik currently always clears/repaints the full target, no
+        // retained damage base that can grant stale partial contents.
+        if self.state.paint_clip.is_some()
+            && self.list.as_ref().is_some_and(|l| !l.draws.is_empty())
+        {
+            self.fail("cannot widen an already clipped Blik recording");
+        }
+        self.state.paint_clip = None;
+    }
+    fn tint_frame(&mut self, transform: ColorTransform) {
+        if !transform.is_identity() {
+            self.fail("software color tint not qualified");
+        }
+    }
+    fn uses_native_readiness() -> bool {
+        true
+    }
+    fn take_pending_acquires(&mut self) -> Vec<SyncFence> {
+        std::mem::take(&mut self.pending_acquires)
+    }
+    fn fatal_error(&self) -> Option<String> {
+        if self.factory.device().is_lost()
+            || self
+                .foreign_claims
+                .as_ref()
+                .is_some_and(|claims| claims.is_withdrawn())
+        {
+            return Some("Blik native graphics owner withdrawn".into());
+        }
+        if self.native_ordinary && !self.retryable_failure {
+            return self.failure.map(str::to_owned);
+        }
+        None
+    }
+    fn before_target_finish(&mut self) -> crate::backend::drm::scene_output_host::DrawCompletion {
+        // Actual proof comes from the issuing target, never an inferred mark.
+        Default::default()
     }
 }
