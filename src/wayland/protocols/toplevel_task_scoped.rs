@@ -165,27 +165,29 @@ impl TaskRuntime {
 }
 
 impl ProtocolState {
-    /// No global is installed in this slice. A canonical typed factory gets
-    /// the singular already-live list on its exact accepted role.
+    /// No new list is created here. A stale factory or missing current list
+    /// yields an unavailable manager, never a live or complete empty roster.
     pub(in crate::wayland::protocols) fn bind_scoped_dock_task_manager(
         &mut self,
         client: &Client,
-        role_id: &ObjectId,
+        role_id: Option<&ObjectId>,
         new: New<manager::LawnToplevelTaskManagerV1>,
         init: &mut DataInit<'_, Self>,
     ) {
-        let candidate = self.dock_inventory_role(role_id).and_then(|role| {
-            let mut owners = self
-                .foreign_toplevel_lists
-                .values()
-                .filter_map(Weak::upgrade)
-                .filter(|owner| owner.scoped_role_current(client, &role));
-            let owner = owners.next()?;
-            if owners.next().is_some() || owner.current_scoped_list(client, &role).is_none() {
-                return None;
-            }
-            Some((owner, role))
-        });
+        let candidate = role_id
+            .and_then(|id| self.dock_inventory_role(id))
+            .and_then(|role| {
+                let mut owners = self
+                    .foreign_toplevel_lists
+                    .values()
+                    .filter_map(Weak::upgrade)
+                    .filter(|owner| owner.scoped_role_current(client, &role));
+                let owner = owners.next()?;
+                if owners.next().is_some() || owner.current_scoped_list(client, &role).is_none() {
+                    return None;
+                }
+                Some((owner, role))
+            });
         let owner_id = candidate.as_ref().map_or(0, |(owner, _)| owner.id);
         let resource = init.init(new, ScopedManagerData(owner_id));
         if !candidate.is_some_and(|(owner, role)| {

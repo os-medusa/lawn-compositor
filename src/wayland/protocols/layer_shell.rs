@@ -10,6 +10,7 @@ use super::{
     unified_shell_role::{
         self, DataScope, HostScope, ManagerBinding, PassiveHostAvailability, RoleWire,
         protocol::{
+            lawn_shell_dock_task_factory_v1::LawnShellDockTaskFactoryV1,
             lawn_shell_panel_observation_factory_v1::LawnShellPanelObservationFactoryV1,
             lawn_shell_role_manager_v1::LawnShellRoleManagerV1,
         },
@@ -323,7 +324,7 @@ struct PassiveGlobals {
     server: Weak<Server<ProtocolState>>,
     state: Arc<PassiveHostAvailability>,
     publisher: DisplayConfigPublisherObservation,
-    globals: [GlobalId; 3],
+    globals: [GlobalId; 4],
     prepare: (Weak<EventLoop>, u64),
     terminal: Rc<Signal<PassiveAvailabilityLoss>>,
 }
@@ -610,6 +611,10 @@ impl PassiveShellSession {
             server.handle().create_global::<ProtocolState,
                 shell_geometry_observer::protocol::lawn_shell_geometry_observer_v1::LawnShellGeometryObserverV1,
                 _>(1, shell_geometry_observer::GlobalData(state.clone())),
+            server.handle().create_global::<ProtocolState, LawnShellDockTaskFactoryV1, _>(
+                unified_shell_role::DOCK_ROSTER_VERSION,
+                unified_shell_role::GlobalData(state.clone()),
+            ),
             server.handle().create_global::<ProtocolState, LawnShellPanelObservationFactoryV1, _>(
                 unified_shell_role::OPTIONAL_PANEL_OBSERVATION_VERSION,
                 unified_shell_role::GlobalData(state.clone()),

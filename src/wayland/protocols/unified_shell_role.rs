@@ -44,7 +44,7 @@ pub mod protocol {
 use super::{
     ProtocolState, layer_shell::PassiveAvailabilityLoss, shell_surface_policy::SurfaceProfile,
 };
-use crate::wayland::privileged_client::{PrivilegeGate, UnifiedHostObservation};
+use crate::wayland::privileged_client::UnifiedHostObservation;
 use protocol::{
     lawn_dock_role_v1 as dock, lawn_panel_role_v1 as panel,
     lawn_shell_dock_task_factory_v1 as task_factory,
@@ -402,7 +402,23 @@ pub(super) fn optional_panel_observation(version: u32) -> bool {
     version == OPTIONAL_PANEL_OBSERVATION_VERSION
 }
 
-struct PanelObservationFactoryBinding(Option<Arc<PassiveHostAvailability>>);
+/// A factory binding is valid only for the registration that advertised it.
+struct ObservationFactoryBinding(Option<Arc<PassiveHostAvailability>>);
+
+impl ObservationFactoryBinding {
+    fn new(state: &ProtocolState, data: &GlobalData, client: &Client) -> Self {
+        Self(
+            (data.0.matches(client) && state.passive_availability_current(&data.0))
+                .then(|| data.0.clone()),
+        )
+    }
+
+    fn current(&self, state: &ProtocolState, client: &Client) -> bool {
+        self.0.as_ref().is_some_and(|original| {
+            original.matches(client) && state.passive_availability_current(original)
+        })
+    }
+}
 
 impl GlobalDispatch<panel_factory::LawnShellPanelObservationFactoryV1, GlobalData>
     for ProtocolState
@@ -421,13 +437,11 @@ impl GlobalDispatch<panel_factory::LawnShellPanelObservationFactoryV1, GlobalDat
     ) {
         // No data or role effect at bind. A retired registration cannot be
         // exchanged for a successor, even when the client identity repeats.
-        let original = (data.0.matches(client) && state.passive_availability_current(&data.0))
-            .then(|| data.0.clone());
-        init.init(new, PanelObservationFactoryBinding(original));
+        init.init(new, ObservationFactoryBinding::new(state, data, client));
     }
 }
 
-impl Dispatch<panel_factory::LawnShellPanelObservationFactoryV1, PanelObservationFactoryBinding>
+impl Dispatch<panel_factory::LawnShellPanelObservationFactoryV1, ObservationFactoryBinding>
     for ProtocolState
 {
     fn request(
@@ -435,7 +449,7 @@ impl Dispatch<panel_factory::LawnShellPanelObservationFactoryV1, PanelObservatio
         client: &Client,
         factory: &panel_factory::LawnShellPanelObservationFactoryV1,
         request: panel_factory::Request,
-        binding: &PanelObservationFactoryBinding,
+        binding: &ObservationFactoryBinding,
         _: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
@@ -444,9 +458,7 @@ impl Dispatch<panel_factory::LawnShellPanelObservationFactoryV1, PanelObservatio
         // request is only an inert unavailable child, never an observation.
         let role_for = |role: &panel::LawnPanelRoleV1| {
             (optional_panel_observation(factory.version())
-                && binding.0.as_ref().is_some_and(|original| {
-                    original.matches(client) && state.passive_availability_current(original)
-                })
+                && binding.current(state, client)
                 && role.client().is_some_and(|owner| owner.id() == client.id()))
             .then(|| state.panel_appearance_role(&role.id()))
             .flatten()
@@ -549,50 +561,46 @@ impl Dispatch<dock::LawnDockRoleV1, ()> for ProtocolState {
     }
 }
 
-// The version-3 typed factory exists independently of the legacy task
-// global. No global is registered in this slice; binding alone would give
-// neither data nor role permission.
-pub(super) struct TaskFactoryData(PrivilegeGate);
-struct TaskFactoryBinding(Option<UnifiedHostObservation>);
+// Keep the legacy task global separate. A new scoped manager extends only
+// the original accepted Dock's existing list and has read-only dispatch.
+pub(super) const DOCK_ROSTER_VERSION: u32 = 3;
 
-impl GlobalDispatch<task_factory::LawnShellDockTaskFactoryV1, TaskFactoryData> for ProtocolState {
-    fn can_view(client: Client, data: &TaskFactoryData) -> bool {
-        data.0.is_supervised_unified_host(&client)
+impl GlobalDispatch<task_factory::LawnShellDockTaskFactoryV1, GlobalData> for ProtocolState {
+    fn can_view(client: Client, data: &GlobalData) -> bool {
+        data.0.matches(&client)
     }
     fn bind(
-        _: &mut Self,
+        state: &mut Self,
         _: &DisplayHandle,
         client: &Client,
         new: New<task_factory::LawnShellDockTaskFactoryV1>,
-        data: &TaskFactoryData,
+        data: &GlobalData,
         init: &mut DataInit<'_, Self>,
     ) {
-        let host = data.0.observe_supervised_unified_host(client);
-        init.init(new, TaskFactoryBinding(host));
+        init.init(new, ObservationFactoryBinding::new(state, data, client));
     }
 }
 
-impl Dispatch<task_factory::LawnShellDockTaskFactoryV1, TaskFactoryBinding> for ProtocolState {
+impl Dispatch<task_factory::LawnShellDockTaskFactoryV1, ObservationFactoryBinding>
+    for ProtocolState
+{
     fn request(
         state: &mut Self,
         client: &Client,
         resource: &task_factory::LawnShellDockTaskFactoryV1,
         request: task_factory::Request,
-        binding: &TaskFactoryBinding,
+        binding: &ObservationFactoryBinding,
         _: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
         match request {
             task_factory::Request::Destroy => {}
             task_factory::Request::GetTaskManager { role, id } => {
-                if resource.version() != 3
-                    || !binding.0.as_ref().is_some_and(|host| host.matches(client))
-                    || !role.client().is_some_and(|owner| owner.id() == client.id())
-                {
-                    resource.post_error(0u32, "unavailable scoped Dock task factory");
-                    return;
-                }
-                state.bind_scoped_dock_task_manager(client, &role.id(), id, init);
+                let role_id = (resource.version() == DOCK_ROSTER_VERSION
+                    && binding.current(state, client)
+                    && role.client().is_some_and(|owner| owner.id() == client.id()))
+                .then(|| role.id());
+                state.bind_scoped_dock_task_manager(client, role_id.as_ref(), id, init);
             }
         }
     }
