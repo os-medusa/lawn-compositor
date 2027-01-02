@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="cutefish_panel_appearance_v1">
   <copyright>SPDX-License-Identifier: BSD-3-Clause</copyright>
-  <interface name="cutefish_panel_appearance_v1" version="1">
+  <interface name="cutefish_panel_appearance_v1" version="2">
     <description summary="trusted shell appearance snapshots">
       Only the compositor-supervised Panel connection may use this interface.
       Each group of state events followed by done is a complete replacement
@@ -29,6 +29,14 @@
     <event name="done">
       <arg name="revision_hi" type="uint"/>
       <arg name="revision_lo" type="uint"/>
+    </event>
+    <event name="unavailable" since="2">
+      <description summary="terminal scoped observation unavailable">
+        Discard any pending and previously complete snapshot. No further
+        observation events will be sent on this child. The child is inert;
+        only destroy has an effect. This is not an empty successful snapshot
+        or a request to retry. Ordinary legacy global bindings remain v1.
+      </description>
     </event>
   </interface>
 </protocol>

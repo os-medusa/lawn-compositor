@@ -276,6 +276,7 @@ impl wayland_client::Dispatch<cw::CutefishGlobalMenuV1, ()> for ReadPeer {
             cw::Event::ActivationRequested { .. } => {
                 panic!("fixture only observes flat menu leaves");
             }
+            cw::Event::Unavailable => panic!("legacy v1 received v2 event"),
         }
     }
 }

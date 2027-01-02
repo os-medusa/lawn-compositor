@@ -8,7 +8,10 @@ use super::{
     shell_geometry_observer::{self, Placement, Publisher, PublisherBinding, Targets},
     unified_shell_role::{
         self, HostScope, ManagerBinding, PassiveHostAvailability, RoleWire,
-        protocol::lawn_shell_role_manager_v1::LawnShellRoleManagerV1,
+        protocol::{
+            lawn_shell_panel_observation_factory_v1::LawnShellPanelObservationFactoryV1,
+            lawn_shell_role_manager_v1::LawnShellRoleManagerV1,
+        },
     },
     wl_compositor::SurfaceResources,
     wl_output::{OutputId, OutputRegistry},
@@ -285,14 +288,14 @@ impl PassiveAvailabilityTerminal {
     }
 }
 
-/// Both pre-existing passive globals belong to the same actual verified
+/// Passive observation globals belong to the same actual verified
 /// host and publisher registration. The prepare hook observes terminal loss
 /// on the existing owner turn, including before the first geometry request.
 struct PassiveGlobals {
     server: Weak<Server<ProtocolState>>,
     state: Arc<PassiveHostAvailability>,
     publisher: DisplayConfigPublisherObservation,
-    globals: [GlobalId; 2],
+    globals: [GlobalId; 3],
     prepare: (Weak<EventLoop>, u64),
     terminal: Rc<Signal<PassiveAvailabilityLoss>>,
 }
@@ -316,7 +319,7 @@ impl Drop for PassiveGlobals {
 }
 
 /// Held by the original verified supervisor lease, never by a child
-/// request. Retiring the owner or this exact lease removes both globals.
+/// request. Retiring the owner or this exact lease removes all its globals.
 pub(crate) struct PassiveAvailabilityLease {
     owner: Weak<PassiveShellSession>,
     state: Arc<PassiveHostAvailability>,
@@ -552,7 +555,7 @@ impl PassiveShellSession {
         }
 
         let state = Arc::new(PassiveHostAvailability::new(host));
-        // Both creates are infallible on this owner turn. Only the exact
+        // These creates are infallible on this owner turn. Only the exact
         // original host can see them; binds additionally require this
         // registration to have been installed in the same session owner.
         let globals = [
@@ -563,6 +566,10 @@ impl PassiveShellSession {
             server.handle().create_global::<ProtocolState,
                 shell_geometry_observer::protocol::lawn_shell_geometry_observer_v1::LawnShellGeometryObserverV1,
                 _>(1, shell_geometry_observer::GlobalData(state.clone())),
+            server.handle().create_global::<ProtocolState, LawnShellPanelObservationFactoryV1, _>(
+                unified_shell_role::OPTIONAL_PANEL_OBSERVATION_VERSION,
+                unified_shell_role::GlobalData(state.clone()),
+            ),
         ];
         let weak = Rc::downgrade(self);
         let observed = Arc::downgrade(&state);

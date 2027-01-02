@@ -105,4 +105,25 @@
       <arg name="id" type="new_id" interface="lawn_toplevel_task_manager_v1"/>
     </request>
   </interface>
+
+  <interface name="lawn_shell_panel_observation_factory_v1" version="2">
+    <description summary="typed optional Panel observations">
+      Restricted to the same original verified unified host registration.
+      Only the current accepted Panel association on that connection may
+      receive the existing read-only appearance and global-menu observations.
+      Binding has no data or role effect. Version 1 has no constructors.
+      Version 2 constructs the existing version-2 children; an unavailable
+      observation is terminal and inert, not an empty successful snapshot.
+      No operation, input, activation or presentation authority is granted.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="get_appearance" since="2">
+      <arg name="role" type="object" interface="lawn_panel_role_v1"/>
+      <arg name="id" type="new_id" interface="cutefish_panel_appearance_v1"/>
+    </request>
+    <request name="get_global_menu" since="2">
+      <arg name="role" type="object" interface="lawn_panel_role_v1"/>
+      <arg name="id" type="new_id" interface="cutefish_global_menu_v1"/>
+    </request>
+  </interface>
 </protocol>

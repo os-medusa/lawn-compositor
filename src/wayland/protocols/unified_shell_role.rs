@@ -45,7 +45,9 @@ use super::{ProtocolState, layer_shell::PassiveAvailabilityLoss};
 use crate::wayland::privileged_client::{PrivilegeGate, ShellComponent, UnifiedHostObservation};
 use protocol::{
     lawn_dock_role_v1 as dock, lawn_panel_role_v1 as panel,
-    lawn_shell_dock_task_factory_v1 as task_factory, lawn_shell_role_manager_v1 as manager,
+    lawn_shell_dock_task_factory_v1 as task_factory,
+    lawn_shell_panel_observation_factory_v1 as panel_factory,
+    lawn_shell_role_manager_v1 as manager,
 };
 use std::{
     cell::Cell,
@@ -378,6 +380,79 @@ impl Dispatch<manager::LawnShellRoleManagerV1, ()> for ProtocolState {
     }
 }
 
+// Fixed-interface new_id inherits the parent's negotiated version. Keep
+// the existing manager, Panel, Dock and unrelated fixed children at v1.
+// Only this typed scoped factory can request the two optional v2 readers.
+pub(super) const LEGACY_PANEL_OBSERVATION_VERSION: u32 = 1;
+pub(super) const OPTIONAL_PANEL_OBSERVATION_VERSION: u32 = 2;
+
+pub(super) fn optional_panel_observation(version: u32) -> bool {
+    version == OPTIONAL_PANEL_OBSERVATION_VERSION
+}
+
+struct PanelObservationFactoryBinding(Option<Arc<PassiveHostAvailability>>);
+
+impl GlobalDispatch<panel_factory::LawnShellPanelObservationFactoryV1, GlobalData>
+    for ProtocolState
+{
+    fn can_view(client: Client, data: &GlobalData) -> bool {
+        data.0.matches(&client)
+    }
+
+    fn bind(
+        state: &mut Self,
+        _: &DisplayHandle,
+        client: &Client,
+        new: New<panel_factory::LawnShellPanelObservationFactoryV1>,
+        data: &GlobalData,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        // No data or role effect at bind. A retired registration cannot be
+        // exchanged for a successor, even when the client identity repeats.
+        let original = (data.0.matches(client) && state.passive_availability_current(&data.0))
+            .then(|| data.0.clone());
+        init.init(new, PanelObservationFactoryBinding(original));
+    }
+}
+
+impl Dispatch<panel_factory::LawnShellPanelObservationFactoryV1, PanelObservationFactoryBinding>
+    for ProtocolState
+{
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        factory: &panel_factory::LawnShellPanelObservationFactoryV1,
+        request: panel_factory::Request,
+        binding: &PanelObservationFactoryBinding,
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        // The exact existing role consumer still checks accepted mapping,
+        // actual root/output/session and runtime owner. An invalid or stale
+        // request is only an inert unavailable child, never an observation.
+        let role_for = |role: &panel::LawnPanelRoleV1| {
+            (optional_panel_observation(factory.version())
+                && binding.0.as_ref().is_some_and(|original| {
+                    original.matches(client) && state.passive_availability_current(original)
+                })
+                && role.client().is_some_and(|owner| owner.id() == client.id()))
+            .then(|| state.panel_appearance_role(&role.id()))
+            .flatten()
+        };
+        match request {
+            panel_factory::Request::Destroy => {}
+            panel_factory::Request::GetAppearance { role, id } => {
+                let role = role_for(&role);
+                super::panel_appearance::bind_optional_role(state, client, role, id, init);
+            }
+            panel_factory::Request::GetGlobalMenu { role, id } => {
+                let role = role_for(&role);
+                super::global_menu::bind_optional_role(state, client, role, id, init);
+            }
+        }
+    }
+}
+
 // Unimplemented child constructors must not create a service. Posting a
 // terminal protocol error on the parent consumes an unsupported new_id
 // without ever dispatching or creating an existing service child. The
@@ -514,6 +589,104 @@ impl Dispatch<task_factory::LawnShellDockTaskFactoryV1, TaskFactoryBinding> for 
 #[cfg(test)]
 mod passive_availability_tests {
     use super::*;
+
+    #[test]
+    fn optional_panel_factory_negotiates_only_the_two_existing_readers() {
+        use crate::wayland::protocols::{
+            global_menu::protocol::cutefish_global_menu_v1::CutefishGlobalMenuV1,
+            panel_appearance::protocol::cutefish_panel_appearance_v1::CutefishPanelAppearanceV1,
+        };
+        let factory = panel_factory::LawnShellPanelObservationFactoryV1::interface();
+        assert_eq!(factory.version, OPTIONAL_PANEL_OBSERVATION_VERSION);
+        assert!(factory.events.is_empty());
+        assert_eq!(factory.requests.len(), 3);
+        assert_eq!(factory.requests[0].name, "destroy");
+        assert!(factory.requests[0].is_destructor);
+        assert_eq!(factory.requests[0].since, LEGACY_PANEL_OBSERVATION_VERSION);
+        for (request, name, child) in [
+            (
+                &factory.requests[1],
+                "get_appearance",
+                CutefishPanelAppearanceV1::interface(),
+            ),
+            (
+                &factory.requests[2],
+                "get_global_menu",
+                CutefishGlobalMenuV1::interface(),
+            ),
+        ] {
+            assert_eq!(request.name, name);
+            assert_eq!(request.since, OPTIONAL_PANEL_OBSERVATION_VERSION);
+            assert_eq!(request.signature.len(), 2);
+            assert_eq!(request.arg_interfaces.len(), 1);
+            assert_eq!(
+                request.arg_interfaces[0].name,
+                panel::LawnPanelRoleV1::interface().name
+            );
+            assert_eq!(request.child_interface.map(|i| i.name), Some(child.name));
+            assert_eq!(child.version, OPTIONAL_PANEL_OBSERVATION_VERSION);
+        }
+        // The fixed-v1 manager and both role objects do not propagate a
+        // new version into unrelated inventory, preview or status children.
+        assert_eq!(manager::LawnShellRoleManagerV1::interface().version, 1);
+        assert_eq!(panel::LawnPanelRoleV1::interface().version, 1);
+        assert_eq!(dock::LawnDockRoleV1::interface().version, 1);
+        assert!(!optional_panel_observation(
+            LEGACY_PANEL_OBSERVATION_VERSION
+        ));
+        assert!(optional_panel_observation(
+            OPTIONAL_PANEL_OBSERVATION_VERSION
+        ));
+        assert!(!optional_panel_observation(3));
+    }
+
+    #[test]
+    fn optional_panel_unavailable_is_appended_without_changing_legacy_wire() {
+        use crate::wayland::protocols::{
+            global_menu::protocol::cutefish_global_menu_v1::CutefishGlobalMenuV1,
+            panel_appearance::protocol::cutefish_panel_appearance_v1::CutefishPanelAppearanceV1,
+        };
+        for (interface, names) in [
+            (
+                CutefishPanelAppearanceV1::interface(),
+                &["state", "done"][..],
+            ),
+            (
+                CutefishGlobalMenuV1::interface(),
+                &["begin", "item", "done", "activation_requested"][..],
+            ),
+        ] {
+            assert_eq!(interface.events.len(), names.len() + 1);
+            assert!(
+                interface.events[..names.len()]
+                    .iter()
+                    .zip(names)
+                    .all(|(event, name)| {
+                        event.name == *name && event.since == LEGACY_PANEL_OBSERVATION_VERSION
+                    })
+            );
+            let unavailable = &interface.events[names.len()];
+            assert_eq!(unavailable.name, "unavailable");
+            assert_eq!(unavailable.since, OPTIONAL_PANEL_OBSERVATION_VERSION);
+            assert!(unavailable.signature.is_empty() && unavailable.child_interface.is_none());
+            assert!(
+                interface
+                    .requests
+                    .iter()
+                    .all(|request| request.since == LEGACY_PANEL_OBSERVATION_VERSION)
+            );
+        }
+        // No new scoped actions are introduced by either interface.
+        assert_eq!(CutefishPanelAppearanceV1::interface().requests.len(), 1);
+        assert_eq!(
+            CutefishGlobalMenuV1::interface()
+                .requests
+                .iter()
+                .map(|r| r.name)
+                .collect::<Vec<_>>(),
+            ["destroy", "open", "close", "activate"]
+        );
+    }
 
     #[test]
     fn registration_retirement_is_terminal_and_local_to_its_owner() {

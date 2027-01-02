@@ -3,6 +3,7 @@
 use super::{
     ProtocolState,
     layer_shell::{LayerGeometryObservation, LayerGeometrySample, PassiveShellAssociation},
+    unified_shell_role::{LEGACY_PANEL_OBSERVATION_VERSION, optional_panel_observation},
 };
 use crate::{
     core::wallpaper_runtime::WallpaperRuntime,
@@ -75,6 +76,7 @@ impl LastPanelSnapshot {
 struct RoleAppearance {
     role: Weak<PassiveShellAssociation>,
     resource: WlWeak<ResourceType>,
+    version: u32,
     _retirement: Subscription,
     geometry: LayerGeometryObservation,
     _geometry_changes: Subscription,
@@ -141,7 +143,10 @@ impl PanelAppearanceRuntime {
         runtime.global.replace(Some(
             server
                 .handle()
-                .create_global::<ProtocolState, ResourceType, _>(1, GlobalData { gate }),
+                .create_global::<ProtocolState, ResourceType, _>(
+                    LEGACY_PANEL_OBSERVATION_VERSION,
+                    GlobalData { gate },
+                ),
         ));
         let weak = Rc::downgrade(&runtime);
         runtime
@@ -163,6 +168,15 @@ impl PanelAppearanceRuntime {
         role: &Rc<PassiveShellAssociation>,
         id: New<ResourceType>,
         init: &mut DataInit<'_, ProtocolState>,
+    ) -> bool {
+        self.bind_role_with(client, role, || init.init(id, ()))
+    }
+
+    fn bind_role_with(
+        self: &Rc<Self>,
+        client: &Client,
+        role: &Rc<PassiveShellAssociation>,
+        create: impl FnOnce() -> ResourceType,
     ) -> bool {
         if self.global.borrow().is_none()
             || self.wallpaper.upgrade().is_none()
@@ -186,17 +200,18 @@ impl PanelAppearanceRuntime {
         }) else {
             return false;
         };
-        let resource = init.init(id, ());
+        let resource = create();
         let child_id = resource.id();
         let runtime = Rc::downgrade(self);
         let retirement = role.on_role_retired(move |()| {
             if let Some(runtime) = runtime.upgrade() {
-                runtime.remove_scoped(&child_id);
+                runtime.remove_scoped(&child_id, true);
             }
         });
         let binding = Rc::new(RoleAppearance {
             role: Rc::downgrade(role),
             resource: resource.downgrade(),
+            version: resource.version(),
             _retirement: retirement,
             geometry,
             _geometry_changes: geometry_changes,
@@ -208,8 +223,32 @@ impl PanelAppearanceRuntime {
         self.queue_scoped();
         true
     }
-    fn remove_scoped(&self, id: &ObjectId) {
-        self.role_resources.borrow_mut().remove(id);
+    fn remove_scoped(&self, id: &ObjectId, notify: bool) {
+        // Withdraw the exact binding before any terminal wire event.
+        let binding = self.role_resources.borrow_mut().remove(id);
+        if notify
+            && let Some(resource) = binding.and_then(|binding| binding.resource.upgrade().ok())
+            && optional_panel_observation(resource.version())
+        {
+            resource.unavailable();
+            if let Some((server, client)) = self.server.upgrade().zip(resource.client()) {
+                let _ = server.flush_client(&client.id());
+            }
+        }
+    }
+
+    fn scoped_unavailable(&self, binding: &RoleAppearance) -> bool {
+        // Preserve the old v1 scoped/legacy event contract. Only an exact
+        // current v2 child can receive terminal unavailable (once).
+        let current = self
+            .role_resources
+            .borrow()
+            .get(&binding.resource.id())
+            .is_some_and(|current| std::ptr::eq(current.as_ref(), binding));
+        if current && optional_panel_observation(binding.version) {
+            self.remove_scoped(&binding.resource.id(), true);
+        }
+        false
     }
     // Sample only after native output/WM publication settles. An invalidation
     // during an existing pass, or a nested busy prepare, retains the same hook.
@@ -255,19 +294,31 @@ impl PanelAppearanceRuntime {
             self.wallpaper.upgrade(),
             self.session.upgrade(),
         ) else {
-            return false;
+            return self.scoped_unavailable(binding);
         };
         let Some(client) = resource.client() else {
-            return false;
+            return self.scoped_unavailable(binding);
         };
         let Some((output_id, manager)) = role.panel_appearance_context(&client, &session) else {
-            return false;
+            return self.scoped_unavailable(binding);
         };
         let output = match manager
             .display_manager()
             .map(|display| binding.geometry.sample_for(&display))
         {
-            Some(LayerGeometrySample::Busy) => return true,
+            Some(LayerGeometrySample::Busy) => {
+                // Existing settled publication may need another prepare.
+                // A stopped/replaced source is terminal even while geometry
+                // is busy; do not retain the old optional snapshot.
+                if optional_panel_observation(binding.version)
+                    && source
+                        .scoped_panel_appearance(&session, &manager, None)
+                        .is_none()
+                {
+                    return self.scoped_unavailable(binding);
+                }
+                return true;
+            }
             Some(LayerGeometrySample::Ready(current)) => current
                 .outputs
                 .into_iter()
@@ -277,7 +328,7 @@ impl PanelAppearanceRuntime {
         };
         let Some(state) = source.scoped_panel_appearance(&session, &manager, output.as_deref())
         else {
-            return false;
+            return self.scoped_unavailable(binding);
         };
         if self.global.borrow().is_none()
             || role
@@ -289,8 +340,12 @@ impl PanelAppearanceRuntime {
                 .get(&resource.id())
                 .is_some_and(|live| std::ptr::eq(live.as_ref(), binding))
         {
-            return false;
+            return self.scoped_unavailable(binding);
         }
+        // Outer None above means the original source is unavailable. The
+        // still-live source may instead supply no current matching paint:
+        // publish its genuine empty replacement to clear stale appearance,
+        // and retain the same binding for the next real source revision.
         let state = output.zip(state);
         let Some(revision) = binding
             .last
@@ -365,7 +420,10 @@ impl PanelAppearanceRuntime {
     pub fn shutdown(&self) {
         self.changes.borrow_mut().take();
         self.resources.borrow_mut().clear();
-        self.role_resources.borrow_mut().clear();
+        let scoped: Vec<_> = self.role_resources.borrow().keys().cloned().collect();
+        for id in scoped {
+            self.remove_scoped(&id, true);
+        }
         if let Some((ev, hook)) = self.event_loop.upgrade().zip(self.prepare.take()) {
             ev.remove_prepare_hook(hook);
         }
@@ -374,6 +432,58 @@ impl PanelAppearanceRuntime {
         }
     }
 }
+/// The optional factory always initializes the exact new_id. There is no
+/// service registration or snapshot when its original role or source fails.
+pub(super) fn bind_optional_role(
+    state: &ProtocolState,
+    client: &Client,
+    role: Option<Rc<PassiveShellAssociation>>,
+    id: New<ResourceType>,
+    init: &mut DataInit<'_, ProtocolState>,
+) {
+    let resource = init.init(id, ());
+    if !optional_panel_observation(resource.version()) {
+        resource.post_error(0u32, "invalid optional Panel appearance version");
+        return;
+    }
+    let bound = state
+        .panel_appearance
+        .upgrade()
+        .zip(role)
+        .is_some_and(|(runtime, role)| {
+            // This optional constructor cannot replace or duplicate an incumbent
+            // on the very same role. Keep the original v1 binder unchanged.
+            let incumbent = runtime.role_resources.borrow().values().any(|binding| {
+                binding
+                    .role
+                    .upgrade()
+                    .is_some_and(|current| Rc::ptr_eq(&current, &role))
+            });
+            if incumbent {
+                return false;
+            }
+            // Negative preflight of the actual original source only. The
+            // nested Some(None) is a live source without a paint sample,
+            // not an unavailable service. The binder rechecks the role.
+            let source_current = runtime
+                .wallpaper
+                .upgrade()
+                .zip(runtime.session.upgrade())
+                .is_some_and(|(source, session)| {
+                    role.panel_appearance_context(client, &session)
+                        .is_some_and(|(_, manager)| {
+                            source
+                                .scoped_panel_appearance(&session, &manager, None)
+                                .is_some()
+                        })
+                });
+            source_current && runtime.bind_role_with(client, &role, || resource.clone())
+        });
+    if !bound {
+        resource.unavailable();
+    }
+}
+
 impl Drop for PanelAppearanceRuntime {
     fn drop(&mut self) {
         self.shutdown();
@@ -416,7 +526,7 @@ impl Dispatch<ResourceType, ()> for ProtocolState {
     }
     fn destroyed(state: &mut Self, _: ClientId, resource: &ResourceType, _: &()) {
         if let Some(runtime) = state.panel_appearance.upgrade() {
-            runtime.remove_scoped(&resource.id());
+            runtime.remove_scoped(&resource.id(), false);
             runtime
                 .resources
                 .borrow_mut()
@@ -514,6 +624,7 @@ mod tests {
                     state.revision = (u64::from(revision_hi) << 32) | u64::from(revision_lo);
                     state.last = std::mem::take(&mut state.pending);
                 }
+                client_panel::Event::Unavailable => panic!("legacy v1 received v2 event"),
             }
         }
     }
@@ -536,6 +647,28 @@ mod tests {
             assert!(Instant::now() < deadline);
         }
     }
+    #[test]
+    fn still_current_optional_appearance_can_clear_and_publish_again() {
+        assert!(optional_panel_observation(2));
+        let actual = Some((
+            "DP-1".to_string(),
+            PanelAppearance {
+                look: Default::default(),
+                wallpaper_valid: true,
+                fullscreen: false,
+                blur_allowed: false,
+            },
+        ));
+        let mut last = LastPanelSnapshot::default();
+        assert_eq!(last.next(1, &None), Some(1));
+        assert_eq!(last.next(1, &actual), Some(2));
+        // A still-current source with no matching applied paint clears
+        // the last projection, rather than terminally retiring the child.
+        assert_eq!(last.next(1, &None), Some(3));
+        assert_eq!(last.next(1, &None), None);
+        assert_eq!(last.next(1, &actual), Some(4));
+    }
+
     #[test]
     fn scoped_appearance_suppresses_unrelated_changes_but_clears_and_renews() {
         let appearance = PanelAppearance {

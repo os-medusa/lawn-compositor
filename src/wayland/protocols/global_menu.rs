@@ -1,6 +1,10 @@
 //! Privilege-scoped consumer of the existing application menu and WM data.
 //! The Panel draws the UI. Application menu models remain the only action owners.
-use super::{ProtocolState, layer_shell::PassiveShellAssociation};
+use super::{
+    ProtocolState,
+    layer_shell::PassiveShellAssociation,
+    unified_shell_role::{LEGACY_PANEL_OBSERVATION_VERSION, optional_panel_observation},
+};
 use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
@@ -223,12 +227,16 @@ enum BindingScope {
     Legacy,
     Scoped {
         role: Weak<PassiveShellAssociation>,
+        optional: bool,
         _retirement: Subscription,
     },
 }
 impl BindingScope {
     fn legacy_actions(&self) -> bool {
         matches!(self, Self::Legacy)
+    }
+    fn optional_observation(&self) -> bool {
+        matches!(self, Self::Scoped { optional: true, .. })
     }
 }
 struct Binding {
@@ -318,7 +326,7 @@ impl GlobalMenuRuntime {
             server
                 .handle()
                 .create_global::<ProtocolState, wire::CutefishGlobalMenuV1, _>(
-                    1,
+                    LEGACY_PANEL_OBSERVATION_VERSION,
                     GlobalData { gate },
                 ),
         ));
@@ -480,7 +488,14 @@ impl GlobalMenuRuntime {
             self.activation_since.set(Instant::now());
             self.close_all();
         }
-        if self.resource().is_none() || self.queued.replace(true) {
+        let optional = self.optional_scoped_id();
+        if self.resource().is_none() {
+            if let Some(id) = optional {
+                self.remove_scoped(&id, true);
+            }
+            return;
+        }
+        if self.queued.replace(true) {
             return;
         }
         let weak = self.this.clone();
@@ -519,7 +534,11 @@ impl GlobalMenuRuntime {
         }
     }
     fn publish(&self) {
+        let optional = self.optional_scoped_id();
         let Some(resource) = self.resource() else {
+            if let Some(id) = optional {
+                self.remove_scoped(&id, true);
+            }
             self.close_all();
             return;
         };
@@ -552,27 +571,39 @@ impl GlobalMenuRuntime {
             let current_title_valid = title.len() <= MAX_STRING && !title.contains('\0');
             let same_title =
                 title_valid == current_title_valid && (!title_valid || snapshot.title == title);
-            same_model
+            if !(same_model
                 && same_title
                 && current_window == window
                 && !self.stopped.get()
                 && !self.dirty.get()
                 && self.revision.get() == previous_revision
-                && self.session.last_lifecycle_transition() == lifecycle
-                && self
-                    .resource()
-                    .is_some_and(|current| current.id() == resource.id())
+                && self.session.last_lifecycle_transition() == lifecycle)
+            {
+                return false;
+            }
+            let live = self.resource();
+            // Preserve this first failed scope observation for the exact
+            // optional binding. Never resample to reclassify terminal loss.
+            if live.is_none() && optional_panel_observation(resource.version()) {
+                self.remove_scoped(&resource.id(), true);
+            }
+            live.is_some_and(|current| current.id() == resource.id())
         };
         let retry = || {
             // Do not disturb a replacement binding or a nested publication
             // that already owns a newer revision. The existing coalescing
             // queue handles a genuine invalidation of this exact binding.
-            if self.revision.get() == previous_revision
-                && self
-                    .resource()
-                    .is_some_and(|current| current.id() == resource.id())
+            if self.revision.get() != previous_revision {
+                return;
+            }
+            let live = self.resource();
+            if live
+                .as_ref()
+                .is_some_and(|current| current.id() == resource.id())
             {
                 self.invalidate(false);
+            } else if live.is_none() && optional_panel_observation(resource.version()) {
+                self.remove_scoped(&resource.id(), true);
             }
         };
         if !still_current() {
@@ -673,6 +704,16 @@ impl GlobalMenuRuntime {
         tree: &SurfaceDispatcher,
         init: &mut DataInit<'_, ProtocolState>,
     ) -> bool {
+        self.bind_role_with(client, role, tree, || init.init(id, ScopedMenuData))
+    }
+
+    fn bind_role_with(
+        self: &Rc<Self>,
+        client: &Client,
+        role: &Rc<PassiveShellAssociation>,
+        tree: &SurfaceDispatcher,
+        create: impl FnOnce() -> wire::CutefishGlobalMenuV1,
+    ) -> bool {
         if self.global.borrow().is_none()
             || self.binding.borrow().is_some()
             || !self.scoped_current(role, client)
@@ -690,18 +731,19 @@ impl GlobalMenuRuntime {
         {
             return false;
         }
-        let resource = init.init(id, ScopedMenuData);
+        let resource = create();
         let object = resource.id();
         let weak = self.this.clone();
         let retirement = role.on_role_retired(move |_| {
             if let Some(owner) = weak.upgrade() {
-                owner.remove_scoped(&object);
+                owner.remove_scoped(&object, true);
             }
         });
         self.binding.replace(Some(Binding {
             resource: resource.downgrade(),
             scope: BindingScope::Scoped {
                 role: Rc::downgrade(role),
+                optional: optional_panel_observation(resource.version()),
                 _retirement: retirement,
             },
             opened: BTreeMap::new(),
@@ -714,7 +756,7 @@ impl GlobalMenuRuntime {
     /// The scoped path cannot have opened any menus. Drop precisely the
     /// old binding and its observed-model subscriptions, never the source or
     /// a replacement/legacy binding. Existing registrar lifetime is unchanged.
-    fn remove_scoped(&self, id: &ObjectId) {
+    fn remove_scoped(&self, id: &ObjectId, notify: bool) {
         let retired = {
             let mut binding = self.binding.borrow_mut();
             if !binding.as_ref().is_some_and(|binding| {
@@ -724,11 +766,36 @@ impl GlobalMenuRuntime {
             }
             binding.take()
         };
+        let resource = retired
+            .as_ref()
+            .and_then(|binding| binding.resource.upgrade().ok());
         drop(retired);
         self.published.replace(Snapshot::default());
         self.model_subs.borrow_mut().clear();
         self.observed_model.take();
         self.dirty.set(true);
+        // Only the exact detached optional resource receives terminal loss.
+        // Legacy v1 clients see precisely their previous wire contract.
+        if notify
+            && let Some(resource) = resource
+            && optional_panel_observation(resource.version())
+        {
+            resource.unavailable();
+            if let Some((server, client)) = self.server.upgrade().zip(resource.client()) {
+                let _ = server.flush_client(&client.id());
+            }
+        }
+    }
+
+    // Capture the exact optional identity *before* sampling current native
+    // owner proof. Its first failure retires that resource only, even when
+    // a later sample could be positive.
+    fn optional_scoped_id(&self) -> Option<ObjectId> {
+        self.binding
+            .borrow()
+            .as_ref()
+            .filter(|binding| binding.scope.optional_observation())
+            .map(|binding| binding.resource.id())
     }
 
     fn is_binding(&self, resource: &wire::CutefishGlobalMenuV1) -> bool {
@@ -965,7 +1032,17 @@ impl GlobalMenuRuntime {
             return;
         }
         self.close_all();
-        self.binding.take();
+        let scoped = self
+            .binding
+            .borrow()
+            .as_ref()
+            .filter(|binding| !binding.scope.legacy_actions())
+            .map(|binding| binding.resource.id());
+        if let Some(id) = scoped {
+            self.remove_scoped(&id, true);
+        } else {
+            self.binding.take();
+        }
         self.published.replace(Snapshot::default());
         self.model_subs.borrow_mut().clear();
         self.observed_model.take();
@@ -981,6 +1058,33 @@ impl GlobalMenuRuntime {
         }
     }
 }
+/// The typed optional factory creates the exact new_id with the existing
+/// destroy-only scoped dispatch. Failed source/role/singleton preflight
+/// deliberately leaves this child inert, without an empty publication.
+pub(super) fn bind_optional_role(
+    state: &ProtocolState,
+    client: &Client,
+    role: Option<Rc<PassiveShellAssociation>>,
+    id: New<wire::CutefishGlobalMenuV1>,
+    init: &mut DataInit<'_, ProtocolState>,
+) {
+    let resource = init.init(id, ScopedMenuData);
+    if !optional_panel_observation(resource.version()) {
+        resource.post_error(0u32, "invalid optional Panel menu version");
+        return;
+    }
+    let bound = state
+        .global_menu
+        .upgrade()
+        .zip(role)
+        .is_some_and(|(runtime, role)| {
+            runtime.bind_role_with(client, &role, &state.surfaces, || resource.clone())
+        });
+    if !bound {
+        resource.unavailable();
+    }
+}
+
 impl SessionObserver for GlobalMenuRuntime {
     fn on_session_state_changed(&self, _: SessionState) {
         self.invalidate(true);
@@ -1086,7 +1190,7 @@ impl Dispatch<wire::CutefishGlobalMenuV1, ScopedMenuData> for ProtocolState {
         if ScopedMenuData::destroy_only(&request)
             && let Some(owner) = state.global_menu.upgrade()
         {
-            owner.remove_scoped(&resource.id());
+            owner.remove_scoped(&resource.id(), false);
         }
     }
 
@@ -1097,7 +1201,7 @@ impl Dispatch<wire::CutefishGlobalMenuV1, ScopedMenuData> for ProtocolState {
         _: &ScopedMenuData,
     ) {
         if let Some(owner) = state.global_menu.upgrade() {
-            owner.remove_scoped(&resource.id());
+            owner.remove_scoped(&resource.id(), false);
         }
     }
 }
@@ -1156,12 +1260,17 @@ mod tests {
     }
     #[test]
     fn scoped_menu_scope_never_enters_legacy_action_path() {
-        let scoped = BindingScope::Scoped {
-            role: Weak::new(),
-            _retirement: Subscription::default(),
-        };
-        assert!(!scoped.legacy_actions());
+        for optional in [false, true] {
+            let scoped = BindingScope::Scoped {
+                role: Weak::new(),
+                optional,
+                _retirement: Subscription::default(),
+            };
+            assert_eq!(scoped.optional_observation(), optional);
+            assert!(!scoped.legacy_actions());
+        }
         assert!(BindingScope::Legacy.legacy_actions());
+        assert!(!BindingScope::Legacy.optional_observation());
         assert!(ScopedMenuData::destroy_only(&wire::Request::Destroy));
         for request in [
             wire::Request::Open { revision: 1, id: 1 },
@@ -1374,6 +1483,7 @@ mod tests {
                 cw::Event::Item { id, .. } => s.rows.push(id),
                 cw::Event::Done { revision } => assert_eq!(s.revision, revision),
                 cw::Event::ActivationRequested { .. } => {}
+                cw::Event::Unavailable => panic!("legacy v1 received v2 event"),
             }
         }
     }

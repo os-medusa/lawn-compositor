@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="cutefish_global_menu_v1">
   <copyright>Copyright 2026 Lawn contributors. SPDX-License-Identifier: BSD-3-Clause.</copyright>
-  <interface name="cutefish_global_menu_v1" version="1">
+  <interface name="cutefish_global_menu_v1" version="2">
     <description summary="trusted external Panel's focused native application menu">
       Consumer-only companion to cutefish_main_menu_manager_v1 and existing
       GTK/D-Bus application menu import. Available only on the compositor's
@@ -85,6 +85,14 @@
       <description summary="application requests display of a top-level menu"/>
       <arg name="revision" type="uint"/>
       <arg name="id" type="int"/>
+    </event>
+    <event name="unavailable" since="2">
+      <description summary="terminal scoped observation unavailable">
+        Discard any pending and previously complete snapshot. No further
+        observation events will be sent on this child. The child is inert;
+        only destroy has an effect. This is not an empty successful snapshot
+        or a request to retry. Ordinary legacy global bindings remain v1.
+      </description>
     </event>
   </interface>
 </protocol>

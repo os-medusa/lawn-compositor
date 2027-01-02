@@ -1163,6 +1163,7 @@ mod tests {
                         (u64::from(revision_hi) << 32) | u64::from(revision_lo);
                     state.appearance = std::mem::take(&mut state.appearance_pending);
                 }
+                ap::Event::Unavailable => panic!("legacy v1 received v2 event"),
             }
         }
     }
