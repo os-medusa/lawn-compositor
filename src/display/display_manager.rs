@@ -100,6 +100,11 @@ impl DisplayManager {
     pub fn hardware(&self) -> Option<HardwareSnapshot> {
         self.hardware.borrow().clone()
     }
+    pub(crate) fn hardware_identity_matches(&self, instance: &str, seat: &str) -> bool {
+        self.hardware.borrow().as_ref().is_some_and(|hardware| {
+            hardware.compositor_instance_id == instance && hardware.seat_id == seat
+        })
+    }
     pub fn applied(&self) -> Option<AppliedConfiguration> {
         self.applied.borrow().clone()
     }

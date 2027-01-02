@@ -181,6 +181,33 @@ impl LayerGeometryObservation {
                 registry.sample_geometry(Some(expected))
             })
     }
+    /// Cheap liveness check for an already published revision, not a grant
+    /// or a replacement for sampling fresh geometry. Geometry changes are
+    /// invalidated synchronously by the source subscriptions below.
+    pub(crate) fn retains_settlement(&self, expected: &Rc<DisplayManager>) -> bool {
+        let Some(registry) = self.0.upgrade() else {
+            return false;
+        };
+        let Some(manager) = registry.manager.upgrade() else {
+            return false;
+        };
+        !registry.reflowing.get()
+            && !registry.dock_reflow_pending.get()
+            && !registry.view_basis_disagreed.get()
+            && !expected.is_publishing()
+            && manager.surface_dispatcher().observation_idle()
+            && manager
+                .display_manager()
+                .is_some_and(|display| Rc::ptr_eq(&display, expected))
+            && registry
+                .settlement
+                .borrow()
+                .as_ref()
+                .is_some_and(|settled| {
+                    manager.layer_zone_install_id() == Some(settled.install)
+                        && settled.basis.display.ptr_eq(&Rc::downgrade(expected))
+                })
+    }
     pub(crate) fn on_invalidated(&self, changed: impl Fn(()) + 'static) -> Option<Subscription> {
         Some(self.0.upgrade()?.geometry_invalidated.connect(changed))
     }
@@ -681,7 +708,7 @@ impl PassiveShellSession {
         }
     }
 
-    fn refresh_geometry(&self) {
+    fn refresh_geometry(&self, check: fn(&PublisherBinding, &Placement) -> bool) {
         let registered = self
             .placement
             .borrow()
@@ -695,7 +722,7 @@ impl PassiveShellSession {
         let valid = self.placement.borrow().as_ref().is_some_and(|placement| {
             binding
                 .as_ref()
-                .is_some_and(|binding| binding.current(placement))
+                .is_some_and(|binding| check(binding, placement))
         });
         if !valid {
             self.withdraw_geometry(true);
@@ -709,7 +736,7 @@ impl PassiveShellSession {
         resource: &Publisher,
     ) -> Option<()> {
         self.retire_stale();
-        self.refresh_geometry();
+        self.refresh_geometry(PublisherBinding::current);
         if self.geometry_binding.borrow().is_some() || self.stopped.get() {
             return None;
         }
@@ -766,7 +793,7 @@ impl PassiveShellSession {
             let weak = Rc::downgrade(self);
             let hook = ev.add_prepare_hook(move |_| {
                 if let Some(owner) = weak.upgrade() {
-                    owner.refresh_geometry();
+                    owner.refresh_geometry(PublisherBinding::retained);
                     owner.retire_stale();
                 }
             });
@@ -810,8 +837,8 @@ impl PassiveShellSession {
                         (target != PlacementTarget::Primary || logical.primary)
                             && registry
                                 .outputs
-                                .unique_active_output(&logical.wayland_name)
-                                .is_some_and(|(actual, _)| actual == output)
+                                .unique_active_output_id(&logical.wayland_name)
+                                == Some(output)
                     });
                     eligible.next().is_some() && eligible.next().is_none()
                 }) == Some(true)
@@ -1314,6 +1341,8 @@ pub(super) struct LayerRegistry {
     settlement: RefCell<Option<LayerSettlement>>,
     geometry_views: RefCell<Option<Rc<OutputViewsObserver>>>,
     view_basis_disagreed: Cell<bool>,
+    #[cfg(test)]
+    geometry_samples: Cell<usize>,
     geometry_invalidated: Signal<()>,
     geometry_sources: RefCell<Vec<Subscription>>,
 }
@@ -1346,6 +1375,8 @@ impl LayerRegistry {
             settlement: RefCell::default(),
             geometry_views: RefCell::default(),
             view_basis_disagreed: Cell::new(false),
+            #[cfg(test)]
+            geometry_samples: Cell::new(0),
             geometry_invalidated: Signal::default(),
             geometry_sources: RefCell::default(),
         });
@@ -1591,6 +1622,8 @@ impl LayerRegistry {
     }
 
     fn sample_geometry(&self, expected: Option<&Rc<DisplayManager>>) -> LayerGeometrySample {
+        #[cfg(test)]
+        self.geometry_samples.set(self.geometry_samples.get() + 1);
         use LayerGeometrySample::{Busy, Ready, Unavailable};
         let Some(manager) = self.manager.upgrade() else {
             return Unavailable;
@@ -2635,7 +2668,7 @@ impl ProtocolState {
         let data_scope = wire.data_scope();
         // The first role must explicitly choose the native output selected
         // by a current verified geometry scope. No arbitrary client fallback.
-        owner.refresh_geometry();
+        owner.refresh_geometry(PublisherBinding::current);
         if owner.geometry_binding.borrow().is_none() {
             return None;
         }

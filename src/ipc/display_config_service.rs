@@ -348,19 +348,16 @@ impl DisplayConfigPublisherObservation {
             self.terminal.set(true);
             return false;
         }
-        let current = self
-            .service
-            .upgrade()
-            .zip(self.session.upgrade())
-            .and_then(|(service, session)| service.publisher_observation(&session))
-            .is_some_and(|other| {
-                SyncWeak::ptr_eq(&self.registration, &other.registration)
-                    && self.bus_guid == other.bus_guid
-                    && self.unique_owner == other.unique_owner
-                    && self.instance == other.instance
-                    && self.seat == other.seat
-                    && self.lifecycle_revision == other.lifecycle_revision
-            });
+        let current = self.service.upgrade().is_some_and(|service| {
+            service
+                .read_ordinary_ui(|instance, seat, revision, status| {
+                    matches!(status, OrdinaryUiStatus::OrdinaryCurrentAdvisory)
+                        && self.instance == instance
+                        && self.seat == seat
+                        && self.lifecycle_revision == revision
+                })
+                .is_ok_and(|current| current)
+        }) && self.registration_live();
         if !current {
             self.terminal.set(true);
         }
@@ -621,6 +618,19 @@ impl DisplayConfigService {
         })
     }
 
+    /// Maintenance of a previously qualified Wayland publisher. A source
+    /// edge leaves Ready and advances the revision *before* the next
+    /// publication. Do not clone/sample its rows on every loop iteration.
+    pub(crate) fn retains_geometry_revision(&self, revision: u64) -> bool {
+        let geometry = self.geometry.borrow();
+        geometry.revision == revision
+            && matches!(geometry.phase, GeometryPhase::Ready(_))
+            && geometry
+                .source
+                .as_ref()
+                .is_some_and(|source| source.retains_settlement(&self.manager))
+    }
+
     pub(crate) fn on_geometry_published(&self, callback: impl Fn(u64) + 'static) -> Subscription {
         self.geometry_published.connect(callback)
     }
@@ -712,16 +722,25 @@ impl DisplayConfigService {
 
     /// Passive owner-turn read: no state changes, wake, or security effects.
     fn ordinary_ui_lifecycle(&self) -> Result<OrdinaryUiLifecycle> {
+        self.read_ordinary_ui(|instance, seat, revision, status| {
+            (instance.into(), seat.into(), revision, status as u32)
+        })
+    }
+
+    fn read_ordinary_ui<T>(
+        &self,
+        read: impl FnOnce(&str, &str, u64, OrdinaryUiStatus) -> T,
+    ) -> Result<T> {
         let observation = self.ordinary_ui.borrow();
         if observation.exhausted {
             return Err(ServiceError::unavailable());
         }
         let Some(source) = observation.source.as_ref() else {
-            return Ok((
-                String::new(),
-                String::new(),
+            return Ok(read(
+                "",
+                "",
                 observation.revision,
-                OrdinaryUiStatus::Unknown as u32,
+                OrdinaryUiStatus::Unknown,
             ));
         };
         let session = source
@@ -733,11 +752,10 @@ impl DisplayConfigService {
         {
             return Err(ServiceError::unavailable());
         }
-        let hardware = self
+        if !self
             .manager
-            .hardware()
-            .ok_or_else(ServiceError::unavailable)?;
-        if hardware.compositor_instance_id != source.instance || hardware.seat_id != source.seat {
+            .hardware_identity_matches(&source.instance, &source.seat)
+        {
             return Err(ServiceError::unavailable());
         }
         // Observe the existing native owner's condition only. Neither
@@ -747,11 +765,11 @@ impl DisplayConfigService {
         } else {
             OrdinaryUiStatus::CoveredOrInactive
         };
-        Ok((
-            source.instance.clone(),
-            source.seat.clone(),
+        Ok(read(
+            &source.instance,
+            &source.seat,
             observation.revision,
-            status as u32,
+            status,
         ))
     }
 
@@ -782,7 +800,7 @@ impl DisplayConfigService {
         };
         native.is_bus()
             && !native.is_closed()
-            && native.server_guid().to_string() == registration.bus_guid
+            && native.server_guid().as_str() == registration.bus_guid
             && native
                 .unique_name()
                 .is_some_and(|owner| owner.as_str() == registration.unique_owner)
