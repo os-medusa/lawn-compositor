@@ -3,16 +3,27 @@
 //! Ordinary clients never acquire authority by name, executable path or PID.
 use crate::{
     core::logging::{LogLevel, cf_wayland},
+    ipc::display_config_service::{DisplayConfigPublisherObservation, DisplayConfigService},
+    session::{
+        session_controller::{SessionController, SessionObserverId},
+        session_state::{SessionObserver, SessionState},
+    },
     wayland::{
         privileged_client::{
             ShellComponent, SupervisedShellConnections, SupervisedShellLease, SupervisedTarget,
         },
-        protocols::{ProtocolState, layer_shell::PassiveShellSession},
+        protocols::{
+            ProtocolState,
+            layer_shell::{
+                PassiveAvailabilityLoss, PassiveAvailabilityTerminal, PassiveShellSession,
+            },
+        },
     },
 };
 use lawn_toolkit::base::{
     event_loop::EventLoop,
     process::{INHERITED_FD, Process},
+    signal::Subscription,
     timer::Timer,
 };
 use std::{
@@ -24,6 +35,9 @@ use std::{
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
+
+#[path = "external_shell_retry.rs"]
+mod retry;
 
 const MAX_FAILURES: u32 = 4;
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
@@ -218,10 +232,42 @@ fn retry_delay(attempt: u32) -> Option<Duration> {
         .then(|| Duration::from_secs(1 << (attempt - 1)))
 }
 
+// Only a selected Unified component has this observer. Retention of the
+// original publisher's registration is not role admission and cannot be
+// exchanged for a new native owner when the current session is inactive.
+struct UnifiedOwner {
+    session: Weak<SessionController>,
+    registration: DisplayConfigPublisherObservation,
+    geometry_service: Weak<DisplayConfigService>,
+    geometry_subscription: RefCell<Option<Subscription>>,
+    observer: Cell<Option<SessionObserverId>>,
+    posted: Cell<bool>,
+    policy: RefCell<retry::Policy>,
+}
+
+enum StartChildError {
+    Deferred,
+    Failed(io::Error),
+}
+impl From<io::Error> for StartChildError {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+impl From<io::ErrorKind> for StartChildError {
+    fn from(error: io::ErrorKind) -> Self {
+        io::Error::from(error).into()
+    }
+}
+
 struct Component {
+    this: Weak<Self>,
+    ev: Weak<EventLoop>,
+    unified: Option<UnifiedOwner>,
     program: ShellProgram,
     executable: PathBuf,
     connections: Option<SupervisedShellConnections<ProtocolState>>,
+    terminal_subscription: RefCell<Option<Subscription>>,
     authority: RefCell<Option<SupervisedShellLease<ProtocolState>>>,
     process: Rc<Process>,
     timer: Rc<Timer>,
@@ -236,7 +282,26 @@ impl Component {
         executable: PathBuf,
         environment: Vec<(OsString, OsString)>,
         connections: Option<SupervisedShellConnections<ProtocolState>>,
-    ) -> Rc<Self> {
+    ) -> io::Result<Rc<Self>> {
+        let unified = match &program {
+            ShellProgram::Legacy(_) => None,
+            ShellProgram::Unified(owner) => {
+                let (session, registration, geometry_service) = owner
+                    .upgrade()
+                    .zip(connections.as_ref())
+                    .and_then(|(owner, connections)| owner.supervisor_registration(connections))
+                    .ok_or(io::ErrorKind::NotConnected)?;
+                Some(UnifiedOwner {
+                    session: Rc::downgrade(&session),
+                    registration,
+                    geometry_service,
+                    geometry_subscription: Default::default(),
+                    observer: Default::default(),
+                    posted: Cell::new(false),
+                    policy: RefCell::new(retry::Policy::new(Instant::now())),
+                })
+            }
+        };
         let process = Process::new(ev);
         process.set_output_forwarded(true);
         process.set_oom_protection_dropped(true);
@@ -245,10 +310,14 @@ impl Component {
         } else {
             environment
         });
-        let this = Rc::new(Self {
+        let this = Rc::new_cyclic(|weak| Self {
+            this: weak.clone(),
+            ev: Rc::downgrade(ev),
+            unified,
             program,
             executable,
             connections,
+            terminal_subscription: RefCell::default(),
             authority: RefCell::default(),
             process,
             timer: Timer::new(ev),
@@ -269,40 +338,264 @@ impl Component {
                 this.ended(code, signal);
             }
         });
-        this
+        Ok(this)
     }
+    fn unified_gate(&self) -> retry::Gate {
+        let Some(unified) = self.unified.as_ref() else {
+            return retry::Gate::Terminal;
+        };
+        let Some(session) = unified.session.upgrade() else {
+            return retry::Gate::Terminal;
+        };
+        let ShellProgram::Unified(owner) = &self.program else {
+            return retry::Gate::Terminal;
+        };
+        let same_owner = owner
+            .upgrade()
+            .zip(self.connections.as_ref())
+            .and_then(|(owner, connections)| owner.supervised_session(connections))
+            .is_some_and(|actual| Rc::ptr_eq(&actual, &session));
+        if !same_owner
+            || !unified.registration.registration_live()
+            || session.state() == SessionState::Login
+        {
+            retry::Gate::Terminal
+        } else if session.allows_supervised_shell() {
+            retry::Gate::Active
+        } else {
+            retry::Gate::Inactive
+        }
+    }
+
+    fn observe_unified_session(self: &Rc<Self>) {
+        let Some(unified) = self.unified.as_ref() else {
+            return;
+        };
+        if unified.registration.registration_live()
+            && let Some(service) = unified.geometry_service.upgrade()
+        {
+            let weak = self.this.clone();
+            unified
+                .geometry_subscription
+                .replace(Some(service.on_geometry_published(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        this.session_changed();
+                    }
+                })));
+        }
+        if let Some(session) = unified.session.upgrade() {
+            let observer: Rc<dyn SessionObserver> = self.clone();
+            unified.observer.set(Some(session.add_observer(&observer)));
+        }
+    }
+    fn remove_unified_observer(&self) {
+        if let Some(unified) = self.unified.as_ref() {
+            unified.geometry_subscription.take();
+            if let Some((session, id)) = unified.session.upgrade().zip(unified.observer.take()) {
+                session.remove_observer(id);
+            }
+            unified.policy.borrow_mut().stop();
+        }
+    }
+
+    fn session_changed(&self) {
+        let Some(unified) = self.unified.as_ref().filter(|_| !self.stopped.get()) else {
+            return;
+        };
+        // This actual callback records even a rapid inactive/active edge
+        // before reaping the withdrawn child. Do not access the publisher,
+        // spawn, signal or run native callbacks from this observer turn.
+        if !unified
+            .session
+            .upgrade()
+            .is_some_and(|session| session.allows_supervised_shell())
+        {
+            unified.policy.borrow_mut().inactive();
+            self.timer.stop();
+        }
+        if unified.posted.replace(true) {
+            return;
+        }
+        let Some(ev) = self.ev.upgrade() else {
+            unified.posted.set(false);
+            return;
+        };
+        let weak = self.this.clone();
+        ev.post(move |_| {
+            if let Some(this) = weak.upgrade() {
+                if let Some(unified) = this.unified.as_ref() {
+                    unified.posted.set(false);
+                }
+                // Existing native session and DisplayConfig observers finish
+                // the actual transition before fresh admission is sampled.
+                this.start();
+            }
+        });
+    }
+
+    fn revoke_child(&self) {
+        // Disarm the exact current availability notification before dropping
+        // its lease. A queued event from a predecessor cannot touch a successor.
+        self.terminal_subscription.take();
+        self.authority.take();
+    }
+
+    fn passive_terminal(&self, event: PassiveAvailabilityTerminal) {
+        if self.stopped.get()
+            || !self
+                .authority
+                .borrow()
+                .as_ref()
+                .is_some_and(|lease| lease.matches_passive_terminal(&event))
+        {
+            return;
+        }
+        // The existing owner-turn hook has already retired this exact
+        // registration's role and global availability before posting.
+        let gate = self.unified_gate();
+        if event.reason() == PassiveAvailabilityLoss::OriginalOwnerOrPublisher
+            || gate == retry::Gate::Terminal
+        {
+            self.terminal_unified();
+            return;
+        }
+        if gate == retry::Gate::Inactive
+            && let Some(unified) = self.unified.as_ref()
+        {
+            unified.policy.borrow_mut().inactive();
+        }
+        // Losing the private host may be the consequence of a direct child
+        // crash before the Process reaper ran. Reap/terminate only that exact
+        // current direct child, keep its real finished callback and the
+        // bounded genuine failure budget. No new lease while it is running.
+        self.reap_withdrawn_child();
+    }
+
+    fn reap_withdrawn_child(&self) {
+        self.timer.stop();
+        self.revoke_child(); // revoke before touching the original direct child
+        if !self.process.is_running() {
+            return; // its real finish callback owns the next retry
+        }
+        self.process.terminate();
+        // Keep the real finished callback. It advances the pending policy
+        // only after the original direct child's actual bounded reap; never
+        // start a replacement while this Process still owns it.
+        self.finish_stop();
+        if self.process.is_running() {
+            // Failure to reap the exact old child cannot authorize another
+            // one. Escalate only through the existing permanent stop path.
+            self.terminal_unified();
+        }
+    }
+
+    fn terminal_unified(&self) {
+        if self.stopped.get() {
+            return;
+        }
+        warn("Unable to continue lawn-shell on the original supervised native owner");
+        self.begin_stop(); // authority first, then signal the exact child
+        self.finish_stop(); // the original bounded direct-child reap
+    }
+
     fn start(&self) {
-        if self.stopped.get() || self.process.is_running() || self.timer.is_active() {
+        if self.stopped.get() {
+            return;
+        }
+        if let Some(unified) = self.unified.as_ref() {
+            let decision = unified
+                .policy
+                .borrow_mut()
+                .next(self.unified_gate(), Instant::now());
+            match decision {
+                retry::Start::Stop => {
+                    self.terminal_unified();
+                    return;
+                }
+                retry::Start::Wait => {
+                    self.timer.stop();
+                    return;
+                }
+                retry::Start::Withdraw => {
+                    self.reap_withdrawn_child();
+                    return;
+                }
+                retry::Start::After(delay) => {
+                    if !self.timer.is_active()
+                        && let Err(error) = self.timer.start_with(delay)
+                    {
+                        warn(&format!("Cannot schedule lawn-shell restart: {error}"));
+                        self.terminal_unified();
+                    }
+                    return;
+                }
+                retry::Start::Launch => self.timer.stop(),
+            }
+            // Never start a second direct child while the actual owner is
+            // awaiting reap, even if a session notification is repeated.
+            if self.process.is_running() {
+                return;
+            }
+        } else if self.process.is_running() || self.timer.is_active() {
             return;
         }
         self.started_at.set(Some(Instant::now()));
-        if let Err(error) = self.start_child() {
-            warn(&format!("Cannot start {}: {error}", self.program.name()));
-            if self.process.is_running() {
-                // A successful spawn without a resolvable live pidfd is not
-                // authorized; kill the direct child and let its reap retry.
-                let _ = self.process.kill();
-            } else {
-                self.ended(-1, false);
+        match self.start_child() {
+            Ok(()) => {}
+            Err(StartChildError::Deferred) => {
+                self.started_at.take();
+                if self.unified_gate() == retry::Gate::Terminal {
+                    self.terminal_unified();
+                } else if let Some(unified) = self.unified.as_ref() {
+                    // No direct child existed: wait for a real activity or
+                    // settled geometry notification, not a speculative
+                    // restart timer or a fresh crash-budget charge.
+                    unified.policy.borrow_mut().defer_unstarted(Instant::now());
+                }
+            }
+            Err(StartChildError::Failed(error)) => {
+                warn(&format!("Cannot start {}: {error}", self.program.name()));
+                if self.process.is_running() {
+                    // A successful spawn without a resolvable live pidfd is not
+                    // authorized; kill the direct child and let its reap retry.
+                    let _ = self.process.kill();
+                } else {
+                    self.ended(-1, false);
+                }
             }
         }
     }
-    fn start_child(&self) -> io::Result<()> {
+    fn start_child(&self) -> Result<(), StartChildError> {
+        if self.unified.is_some()
+            && (self.unified_gate() != retry::Gate::Active
+                || !self.program.supports_route(self.connections.as_ref()))
+        {
+            return Err(StartChildError::Deferred);
+        }
         if !self.program.supports_route(self.connections.as_ref()) {
             return Err(io::ErrorKind::NotConnected.into());
         }
         let name = self.program.name();
         let arguments = self.program.arguments();
         let Some(connections) = self.connections.as_ref() else {
-            return self.process.start(&self.executable, arguments);
+            return self
+                .process
+                .start(&self.executable, arguments)
+                .map_err(Into::into);
         };
         if !trusted_binary(&self.executable, name) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "shell install changed",
-            ));
+            return Err(
+                io::Error::new(io::ErrorKind::PermissionDenied, "shell install changed").into(),
+            );
         }
         let (peer, lease) = connections.create_for(self.program.target())?;
+        if self.unified.is_some()
+            && (self.unified_gate() != retry::Gate::Active
+                || !self.program.supports_route(self.connections.as_ref()))
+        {
+            // No Process exists and the pending private lease is dropped.
+            return Err(StartChildError::Deferred);
+        }
         let started = self
             .process
             .set_inherited_fd(Some(peer.as_fd()))
@@ -313,14 +606,69 @@ impl Component {
         drop(peer);
         started?;
         let pid = self.process.pid().ok_or(io::ErrorKind::NotConnected)?;
+        // If the session changed during the verified spawn, never activate
+        // the child on a closed or retired owner. The existing caller kills
+        // the unadmitted exact child and waits for its actual reap.
+        if self.unified.is_some()
+            && (self.unified_gate() != retry::Gate::Active
+                || !self.program.supports_route(self.connections.as_ref()))
+        {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         lease.activate(pid)?;
+        if let ShellProgram::Unified(owner) = &self.program {
+            let owner = owner.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+            lease.install_passive_availability(&owner, connections)?;
+            let weak = self.this.clone();
+            let terminal = lease
+                .on_passive_terminal(move |event| {
+                    if let Some(this) = weak.upgrade() {
+                        this.passive_terminal(event);
+                    }
+                })
+                .ok_or(io::ErrorKind::NotConnected)?;
+            self.terminal_subscription.replace(Some(terminal));
+        }
         self.authority.replace(Some(lease));
         Ok(())
     }
     fn ended(&self, code: i32, signal: bool) {
-        self.authority.take();
+        self.revoke_child();
         let uptime = self.started_at.take();
         if self.stopped.get() {
+            return;
+        }
+        if let Some(unified) = self.unified.as_ref() {
+            let decision = unified.policy.borrow_mut().ended(
+                self.unified_gate(),
+                uptime.is_some_and(|since| since.elapsed() >= STABLE_UPTIME),
+                Instant::now(),
+            );
+            match decision {
+                retry::Exit::Retry {
+                    interrupted: true, ..
+                } => {
+                    // A real native lifecycle withdrawal is not a crash.
+                    // Preserve any prior genuine failure budget and delay;
+                    // do not schedule a child while inactive.
+                    self.start();
+                }
+                retry::Exit::Retry {
+                    interrupted: false,
+                    delay,
+                } => {
+                    warn(&format!(
+                        "lawn-shell exited ({code}, signaled={signal}); restarting in {}s",
+                        delay.as_secs()
+                    ));
+                    self.start();
+                }
+                retry::Exit::Exhausted => {
+                    warn("lawn-shell unavailable after repeated startup failures")
+                }
+                retry::Exit::Terminal => self.terminal_unified(),
+                retry::Exit::Ignored => {}
+            }
             return;
         }
         if uptime.is_some_and(|since| since.elapsed() >= STABLE_UPTIME) {
@@ -352,7 +700,8 @@ impl Component {
             return;
         }
         self.timer.stop();
-        self.authority.take(); // revoke before signaling the child
+        self.remove_unified_observer();
+        self.revoke_child(); // revoke before signaling the child
         self.process.on_finished(|_, _, _| {});
         if self.process.is_running() {
             self.process.terminate();
@@ -363,6 +712,27 @@ impl Component {
             let _ = self.process.kill();
             let _ = self.process.wait_for_finished(STOP_WAIT);
         }
+    }
+}
+
+impl SessionObserver for Component {
+    fn on_session_state_changed(&self, _: SessionState) {
+        self.session_changed();
+    }
+    fn on_session_outputs_changed(&self) {
+        self.session_changed();
+    }
+    fn on_session_sleeping_changed(&self, _: bool) {
+        self.session_changed();
+    }
+    fn on_session_seat_active_changed(&self, _: bool) {
+        self.session_changed();
+    }
+}
+impl Drop for Component {
+    fn drop(&mut self) {
+        self.remove_unified_observer();
+        self.terminal_subscription.take();
     }
 }
 
@@ -475,7 +845,7 @@ impl ExternalShell {
                     executable,
                     environment.clone(),
                     connections,
-                ));
+                )?);
             } else if matches!(program, ShellProgram::Unified(_)) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -485,6 +855,11 @@ impl ExternalShell {
         }
         self.planned.set(true);
         self.components.replace(components);
+        // Register only the accepted plan; the SessionController retains
+        // weak observers. Its synchronous seed queues (not starts) Unified.
+        for component in self.components.borrow().iter() {
+            component.observe_unified_session();
+        }
         let weak: Weak<Self> = Rc::downgrade(self);
         ev.post(move |_| {
             if let Some(this) = weak.upgrade().filter(|this| !this.stopped.get()) {

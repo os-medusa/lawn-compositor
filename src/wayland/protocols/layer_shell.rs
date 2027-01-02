@@ -5,9 +5,9 @@
 mod layer_geometry_tests;
 use super::{
     ProtocolState,
-    shell_geometry_observer::{Placement, Publisher, PublisherBinding, Targets},
+    shell_geometry_observer::{self, Placement, Publisher, PublisherBinding, Targets},
     unified_shell_role::{
-        HostScope, ManagerBinding, RoleWire,
+        self, HostScope, ManagerBinding, PassiveHostAvailability, RoleWire,
         protocol::lawn_shell_role_manager_v1::LawnShellRoleManagerV1,
     },
     wl_compositor::SurfaceResources,
@@ -29,13 +29,15 @@ use crate::{
         display_manager::DisplayManager,
         display_types::{DisplayRotation, LogicalDisplay},
     },
-    ipc::display_config_service::DisplayConfigService,
+    ipc::display_config_service::{DisplayConfigPublisherObservation, DisplayConfigService},
     session::{
         session_controller::{SessionController, SessionObserverId},
         session_state::{SessionObserver, SessionState},
     },
     wayland::{
-        privileged_client::{PrivilegeGate, ShellComponent, SupervisedShellConnections},
+        privileged_client::{
+            PrivilegeGate, ShellComponent, SupervisedShellConnections, UnifiedHostObservation,
+        },
         serial_tracker::EventType,
         server::Server,
     },
@@ -61,6 +63,7 @@ use std::{
     collections::BTreeMap,
     io,
     rc::{Rc, Weak},
+    sync::{Arc, Weak as ArcWeak},
 };
 use wayland_server::backend::ObjectId;
 use wayland_server::{
@@ -252,8 +255,106 @@ impl ShellLayerMappingObservation {
     }
 }
 
-/// Restrictive owner of the native non-login session. The typed passive
-/// lifecycle has no registered global or process startup.
+/// A report of genuine terminal loss of the original passive registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassiveAvailabilityLoss {
+    OriginalOwnerOrPublisher,
+    HostUnavailable,
+}
+impl PassiveAvailabilityLoss {
+    pub(super) fn classify(original_current: bool, host_live: bool) -> Option<Self> {
+        if !original_current {
+            Some(Self::OriginalOwnerOrPublisher)
+        } else if !host_live {
+            Some(Self::HostUnavailable)
+        } else {
+            None
+        }
+    }
+}
+
+/// Local notification only, carrying the retired registration's exact
+/// identity. It cannot acquire any host, role, session or operation grant.
+pub(crate) struct PassiveAvailabilityTerminal {
+    state: ArcWeak<PassiveHostAvailability>,
+    reason: PassiveAvailabilityLoss,
+}
+impl PassiveAvailabilityTerminal {
+    pub(crate) fn reason(&self) -> PassiveAvailabilityLoss {
+        self.reason
+    }
+}
+
+/// Both pre-existing passive globals belong to the same actual verified
+/// host and publisher registration. The prepare hook observes terminal loss
+/// on the existing owner turn, including before the first geometry request.
+struct PassiveGlobals {
+    server: Weak<Server<ProtocolState>>,
+    state: Arc<PassiveHostAvailability>,
+    publisher: DisplayConfigPublisherObservation,
+    globals: [GlobalId; 2],
+    prepare: (Weak<EventLoop>, u64),
+    terminal: Rc<Signal<PassiveAvailabilityLoss>>,
+}
+impl Drop for PassiveGlobals {
+    fn drop(&mut self) {
+        self.state.retire();
+        if let Some(ev) = self.prepare.0.upgrade() {
+            ev.remove_prepare_hook(self.prepare.1);
+        }
+        if let Some(server) = self.server.upgrade() {
+            for global in &self.globals {
+                server
+                    .handle()
+                    .disable_global::<ProtocolState>(global.clone());
+                server
+                    .handle()
+                    .remove_global::<ProtocolState>(global.clone());
+            }
+        }
+    }
+}
+
+/// Held by the original verified supervisor lease, never by a child
+/// request. Retiring the owner or this exact lease removes both globals.
+pub(crate) struct PassiveAvailabilityLease {
+    owner: Weak<PassiveShellSession>,
+    state: Arc<PassiveHostAvailability>,
+    terminal: Rc<Signal<PassiveAvailabilityLoss>>,
+}
+impl PassiveAvailabilityLease {
+    pub(crate) fn on_terminal(
+        &self,
+        callback: impl Fn(PassiveAvailabilityTerminal) + 'static,
+    ) -> Subscription {
+        let state = Arc::downgrade(&self.state);
+        self.terminal.connect(move |reason| {
+            callback(PassiveAvailabilityTerminal {
+                state: state.clone(),
+                reason,
+            })
+        })
+    }
+
+    pub(crate) fn matches_terminal(&self, event: &PassiveAvailabilityTerminal) -> bool {
+        self.state.retired()
+            && self.state.terminal_loss() == Some(event.reason)
+            && event.state.ptr_eq(&Arc::downgrade(&self.state))
+    }
+}
+impl Drop for PassiveAvailabilityLease {
+    fn drop(&mut self) {
+        self.state.retire();
+        if let Some(owner) = self.owner.upgrade() {
+            // Voluntary drop, including normal reap or session inactivity,
+            // never synthesizes a terminal loss notification.
+            owner.retire_availability(&self.state, None);
+        }
+    }
+}
+
+/// Restrictive owner of the native non-login session. Installing the
+/// context alone still does not register a global or start a host.
 pub(crate) struct PassiveShellSession {
     registry: Weak<LayerRegistry>,
     gate: PrivilegeGate,
@@ -265,6 +366,7 @@ pub(crate) struct PassiveShellSession {
     placement: RefCell<Option<Placement>>,
     geometry_binding: RefCell<Option<Rc<PublisherBinding>>>,
     geometry_prepare: RefCell<Option<(Weak<EventLoop>, u64)>>,
+    availability: RefCell<Option<PassiveGlobals>>,
     observer: Cell<Option<SessionObserverId>>,
     stopped: Cell<bool>,
 }
@@ -311,6 +413,7 @@ impl PassiveShellSession {
             placement: Default::default(),
             geometry_binding: Default::default(),
             geometry_prepare: Default::default(),
+            availability: Default::default(),
             observer: Default::default(),
             stopped: Cell::new(false),
         });
@@ -318,6 +421,43 @@ impl PassiveShellSession {
         let observer: Rc<dyn SessionObserver> = owner.clone();
         owner.observer.set(Some(session.add_observer(&observer)));
         owner
+    }
+
+    /// Read the original native session owner for a supervisor's lifecycle
+    /// observer. Unlike process admission this deliberately survives a locked
+    /// or inactive seat; it observes no publisher, permission or new route.
+    pub(crate) fn supervised_session(
+        &self,
+        connections: &SupervisedShellConnections<ProtocolState>,
+    ) -> Option<Rc<SessionController>> {
+        if self.stopped.get()
+            || !self
+                .registry
+                .upgrade()
+                .and_then(|registry| registry.passive_shell.borrow().upgrade())
+                .is_some_and(|owner| std::ptr::eq(self, owner.as_ref()))
+            || !connections.belongs_to(&self.gate)
+        {
+            return None;
+        }
+        self.session.upgrade()
+    }
+
+    /// Capture the actual registration at the accepted (already active)
+    /// supervisor plan. Its registration-only lifetime survives temporary
+    /// ordinary session inactivity but never substitutes another publisher.
+    pub(crate) fn supervisor_registration(
+        &self,
+        connections: &SupervisedShellConnections<ProtocolState>,
+    ) -> Option<(
+        Rc<SessionController>,
+        DisplayConfigPublisherObservation,
+        Weak<DisplayConfigService>,
+    )> {
+        let session = self.supervised_session(connections)?;
+        let service = self.geometry_service.borrow().upgrade()?;
+        let publisher = service.publisher_observation(&session)?;
+        Some((session, publisher, Rc::downgrade(&service)))
     }
 
     /// The unified supervisor needs this exact installed native owner and
@@ -348,6 +488,146 @@ impl PassiveShellSession {
     pub(crate) fn attach_geometry_service(&self, service: &Rc<DisplayConfigService>) {
         if !self.stopped.get() && self.geometry_service.borrow().strong_count() == 0 {
             self.geometry_service.replace(Rc::downgrade(service));
+        }
+    }
+
+    /// Called only by the already verified Unified child lease. All fallible
+    /// checks run before registering either passive interface. The original
+    /// active owner, exact host, and actual publisher must all agree.
+    pub(crate) fn register_passive_availability(
+        self: &Rc<Self>,
+        server: &Rc<Server<ProtocolState>>,
+        connections: &SupervisedShellConnections<ProtocolState>,
+        host: UnifiedHostObservation,
+    ) -> io::Result<PassiveAvailabilityLease> {
+        if self.availability.borrow().is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if !self.has_supervisor(connections) || !host.belongs_to(&self.gate) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let registry = self.registry.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        if !registry
+            .server
+            .upgrade()
+            .is_some_and(|source| Rc::ptr_eq(&source, server))
+            || !server.with_state(|state| {
+                state
+                    .passive_shell_owner()
+                    .is_some_and(|owner| Rc::ptr_eq(&owner, self))
+            })?
+        {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let session = self.session.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        let publisher = self
+            .geometry_service
+            .borrow()
+            .upgrade()
+            .and_then(|service| service.publisher_observation(&session))
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let windows = registry
+            .manager
+            .upgrade()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let ev = windows.event_loop();
+        if !session.allows_supervised_shell()
+            || !publisher.registration_live()
+            || !host.is_current()
+        {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+
+        let state = Arc::new(PassiveHostAvailability::new(host));
+        // Both creates are infallible on this owner turn. Only the exact
+        // original host can see them; binds additionally require this
+        // registration to have been installed in the same session owner.
+        let globals = [
+            server.handle().create_global::<ProtocolState, LawnShellRoleManagerV1, _>(
+                1,
+                unified_shell_role::GlobalData(state.clone()),
+            ),
+            server.handle().create_global::<ProtocolState,
+                shell_geometry_observer::protocol::lawn_shell_geometry_observer_v1::LawnShellGeometryObserverV1,
+                _>(1, shell_geometry_observer::GlobalData(state.clone())),
+        ];
+        let weak = Rc::downgrade(self);
+        let observed = Arc::downgrade(&state);
+        let hook = ev.add_prepare_hook(move |_| {
+            if let (Some(owner), Some(state)) = (weak.upgrade(), observed.upgrade())
+                && !owner.availability_current(&state)
+            {
+                // Use the first irreversible disposition recorded on
+                // this exact registration, never a second native sample.
+                owner.retire_availability(&state, state.terminal_loss());
+            }
+        });
+        let terminal = Rc::new(Signal::default());
+        self.availability.replace(Some(PassiveGlobals {
+            server: Rc::downgrade(server),
+            state: state.clone(),
+            publisher,
+            globals,
+            prepare: (Rc::downgrade(&ev), hook),
+            terminal: terminal.clone(),
+        }));
+        Ok(PassiveAvailabilityLease {
+            owner: Rc::downgrade(self),
+            state,
+            terminal,
+        })
+    }
+
+    fn availability_current(&self, state: &Arc<PassiveHostAvailability>) -> bool {
+        let registration = self.availability.borrow();
+        let Some(registration) = registration
+            .as_ref()
+            .filter(|r| Arc::ptr_eq(&r.state, state))
+        else {
+            return false;
+        };
+        let original_current = !self.stopped.get()
+            && self.session.strong_count() != 0
+            && self
+                .registry
+                .upgrade()
+                .and_then(|registry| registry.passive_shell.borrow().upgrade())
+                .is_some_and(|owner| std::ptr::eq(self, owner.as_ref()))
+            && registration.publisher.registration_live();
+        // Transient inactivity is not a publisher-registration loss. The
+        // state records any first actual unavailability without a second
+        // host sample which might lose the terminal notification.
+        state.current_with_original(original_current)
+    }
+
+    fn retire_availability(
+        &self,
+        state: &Arc<PassiveHostAvailability>,
+        loss: Option<PassiveAvailabilityLoss>,
+    ) {
+        if !self
+            .availability
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(&r.state, state))
+        {
+            return;
+        }
+        let registration = self.availability.take();
+        // Only a genuine prepare-turn loss gets a notification; never
+        // ordinary lease drop, inactive-session withdrawal or shutdown.
+        let notification = registration.as_ref().and_then(|registration| {
+            loss.zip(registration.prepare.0.upgrade())
+                .map(|(reason, ev)| (reason, ev, registration.terminal.clone()))
+        });
+        state.retire();
+        self.retire_stale();
+        self.clear_geometry_scope();
+        drop(registration);
+        // Defer outside registration/owner borrows and after all availability
+        // has been revoked. The supervisor rechecks the event's exact lease.
+        if let Some((reason, ev, terminal)) = notification {
+            ev.post(move |_| terminal.emit(reason));
         }
     }
 
@@ -525,7 +805,10 @@ impl PassiveShellSession {
     }
 
     fn manager_scope(&self, manager: &ManagerBinding) -> HostScope {
-        if self.stopped.get() || !manager.live() {
+        if self.stopped.get()
+            || !self.availability_current(manager.availability())
+            || !manager.live()
+        {
             return HostScope::Retired;
         }
         let Some(session) = self.session.upgrade() else {
@@ -557,8 +840,16 @@ impl PassiveShellSession {
         }
     }
 
-    fn bind_manager(&self, client: &Client, resource: &LawnShellRoleManagerV1) -> bool {
-        if self.stopped.get() {
+    fn bind_manager(
+        &self,
+        client: &Client,
+        resource: &LawnShellRoleManagerV1,
+        availability: &Arc<PassiveHostAvailability>,
+    ) -> bool {
+        if self.stopped.get()
+            || !self.availability_current(availability)
+            || !availability.matches(client)
+        {
             return false;
         }
         self.retire_stale();
@@ -573,10 +864,7 @@ impl PassiveShellSession {
         {
             return false;
         }
-        let Some(host) = self.gate.observe_supervised_unified_host(client) else {
-            return false;
-        };
-        let manager = Rc::new(ManagerBinding::new(resource, host));
+        let manager = Rc::new(ManagerBinding::new(resource, availability.clone()));
         let scope = self.manager_scope(&manager);
         if scope == HostScope::Retired {
             return false;
@@ -595,7 +883,11 @@ impl PassiveShellSession {
         self.manager
             .borrow()
             .as_ref()
-            .filter(|manager| manager.id() == resource.id() && manager.current(client, epoch))
+            .filter(|manager| {
+                manager.id() == resource.id()
+                    && self.availability_current(manager.availability())
+                    && manager.current(client, epoch)
+            })
             .cloned()
     }
 
@@ -665,6 +957,10 @@ impl PassiveShellSession {
     pub(crate) fn shutdown(&self) {
         if self.stopped.replace(true) {
             return;
+        }
+        let availability = self.availability.borrow().as_ref().map(|r| r.state.clone());
+        if let Some(state) = availability {
+            self.retire_availability(&state, None);
         }
         if let Some((session, observer)) = self.session.upgrade().zip(self.observer.take()) {
             session.remove_observer(observer);
@@ -821,6 +1117,9 @@ impl PassiveShellAssociation {
         }) else {
             return false;
         };
+        if !owner.availability_current(manager.availability()) {
+            return false;
+        }
         let (Ok(root), Ok(output), Some(registry)) = (
             self.root_resource.upgrade(),
             self.output_resource.upgrade(),
@@ -2190,14 +2489,26 @@ impl ProtocolState {
         registry.passive_shell.borrow().upgrade()
     }
 
+    pub(super) fn passive_availability_current(
+        &self,
+        availability: &Arc<PassiveHostAvailability>,
+    ) -> bool {
+        self.passive_shell_owner()
+            .is_some_and(|owner| owner.availability_current(availability))
+    }
+
     pub(super) fn observe_shell_geometry(
         &self,
         client: &Client,
         manager: &LawnShellRoleManagerV1,
         resource: &Publisher,
+        availability: &Arc<PassiveHostAvailability>,
     ) {
         if self
             .passive_shell_owner()
+            .filter(|owner| {
+                availability.matches(client) && owner.availability_current(availability)
+            })
             .and_then(|owner| owner.observe_geometry(client, manager, resource))
             .is_none()
         {
@@ -2222,9 +2533,10 @@ impl ProtocolState {
         &self,
         client: &Client,
         resource: &LawnShellRoleManagerV1,
+        availability: &Arc<PassiveHostAvailability>,
     ) -> bool {
         self.passive_shell_owner()
-            .is_some_and(|owner| owner.bind_manager(client, resource))
+            .is_some_and(|owner| owner.bind_manager(client, resource, availability))
     }
 
     pub(super) fn retire_passive_shell_manager(&self, id: &ObjectId) {
@@ -2815,5 +3127,27 @@ impl ProtocolState {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod passive_availability_loss_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_loss_distinguishes_original_registration_from_host_loss() {
+        assert_eq!(PassiveAvailabilityLoss::classify(true, true), None);
+        assert_eq!(
+            PassiveAvailabilityLoss::classify(true, false),
+            Some(PassiveAvailabilityLoss::HostUnavailable)
+        );
+        assert_eq!(
+            PassiveAvailabilityLoss::classify(false, true),
+            Some(PassiveAvailabilityLoss::OriginalOwnerOrPublisher)
+        );
+        assert_eq!(
+            PassiveAvailabilityLoss::classify(false, false),
+            Some(PassiveAvailabilityLoss::OriginalOwnerOrPublisher)
+        );
     }
 }

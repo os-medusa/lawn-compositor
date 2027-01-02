@@ -1,7 +1,7 @@
 //! Typed passive lifecycle on the existing native session/root owner.
-//! This module does not register a global or start a host. The typed
-//! observation children reuse the current existing service owners.
-//! The manager stays unavailable until the complete host and operation lifecycle is ready.
+//! The typed observation children reuse the current existing service owners.
+//! Availability belongs solely to an already verified original native host
+//! and its current passive session owner, not to an ordinary client or action grant.
 
 pub mod protocol {
     #![allow(
@@ -41,13 +41,19 @@ pub mod protocol {
     wayland_scanner::generate_server_code!("protocols/lawn-shell-role-v1.xml");
 }
 
-use super::ProtocolState;
+use super::{ProtocolState, layer_shell::PassiveAvailabilityLoss};
 use crate::wayland::privileged_client::{PrivilegeGate, ShellComponent, UnifiedHostObservation};
 use protocol::{
     lawn_dock_role_v1 as dock, lawn_panel_role_v1 as panel,
     lawn_shell_dock_task_factory_v1 as task_factory, lawn_shell_role_manager_v1 as manager,
 };
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
     backend::{ClientId, ObjectId},
@@ -60,23 +66,121 @@ pub(super) enum HostScope {
     Retired,
 }
 
-/// The resource and actual supervised connection are one lifetime. The
+/// A negative lifetime fence, independent of the native host proof.
+/// It can only retire an existing registration, never make a host trusted.
+#[derive(Default)]
+struct RegistrationRetirement(AtomicU8);
+impl RegistrationRetirement {
+    // The first irreversible disposition wins. No later native sample or
+    // voluntary teardown can reclassify the original terminal observation.
+    const LIVE: u8 = 0;
+    const VOLUNTARY: u8 = 1;
+    const ORIGINAL_UNAVAILABLE: u8 = 2;
+    const HOST_UNAVAILABLE: u8 = 3;
+
+    fn retire(&self, loss: Option<PassiveAvailabilityLoss>) {
+        let disposition = match loss {
+            None => Self::VOLUNTARY,
+            Some(PassiveAvailabilityLoss::OriginalOwnerOrPublisher) => Self::ORIGINAL_UNAVAILABLE,
+            Some(PassiveAvailabilityLoss::HostUnavailable) => Self::HOST_UNAVAILABLE,
+        };
+        let _ =
+            self.0
+                .compare_exchange(Self::LIVE, disposition, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn retired(&self) -> bool {
+        self.0.load(Ordering::Acquire) != Self::LIVE
+    }
+
+    fn loss(&self) -> Option<PassiveAvailabilityLoss> {
+        match self.0.load(Ordering::Acquire) {
+            Self::ORIGINAL_UNAVAILABLE => Some(PassiveAvailabilityLoss::OriginalOwnerOrPublisher),
+            Self::HOST_UNAVAILABLE => Some(PassiveAvailabilityLoss::HostUnavailable),
+            _ => None,
+        }
+    }
+}
+
+/// The original verified connection, observed without retaining its lease.
+/// Registration retirement narrows that existing proof and never replaces it.
+pub(super) struct PassiveHostAvailability {
+    host: UnifiedHostObservation,
+    retirement: RegistrationRetirement,
+}
+impl PassiveHostAvailability {
+    pub(super) fn new(host: UnifiedHostObservation) -> Self {
+        Self {
+            host,
+            retirement: Default::default(),
+        }
+    }
+    pub(super) fn host_live(&self) -> bool {
+        self.host.is_current()
+    }
+    pub(super) fn retired(&self) -> bool {
+        self.retirement.retired()
+    }
+    /// Sample the original owner/publisher and actual host observation once.
+    /// An unavailable proof is terminal, not evidence that the process died.
+    pub(super) fn current_with_original(&self, original_current: bool) -> bool {
+        if self.retired() {
+            return false;
+        }
+        if let Some(loss) = PassiveAvailabilityLoss::classify(
+            original_current,
+            original_current && self.host_live(),
+        ) {
+            self.retirement.retire(Some(loss));
+            return false;
+        }
+        !self.retired()
+    }
+
+    pub(super) fn matches(&self, client: &Client) -> bool {
+        !self.retired() && self.host.matches(client) && !self.retired()
+    }
+
+    /// Only used with the stored, already admitted manager's actual native
+    /// resource client, not an arbitrary registry view or request client.
+    fn matches_bound_resource(&self, client: &Client) -> bool {
+        if self.retired() {
+            return false;
+        }
+        if !self.host.matches(client) {
+            self.retirement
+                .retire(Some(PassiveAvailabilityLoss::HostUnavailable));
+            return false;
+        }
+        !self.retired()
+    }
+
+    pub(super) fn terminal_loss(&self) -> Option<PassiveAvailabilityLoss> {
+        self.retirement.loss()
+    }
+
+    pub(super) fn retire(&self) {
+        self.retirement.retire(None);
+    }
+}
+
+/// The resource and original exact registration are one lifetime. The
 /// observed session epoch never crosses the wire and grants no component
-/// operation. A new manager cannot inherit this object's scope.
+/// operation. A replacement manager cannot inherit this object's scope.
 pub(super) struct ManagerBinding {
     resource: WlWeak<manager::LawnShellRoleManagerV1>,
-    host: UnifiedHostObservation,
+    availability: Arc<PassiveHostAvailability>,
     scope: Cell<Option<HostScope>>,
 }
 
 impl ManagerBinding {
     pub(super) fn new(
         resource: &manager::LawnShellRoleManagerV1,
-        host: UnifiedHostObservation,
+        availability: Arc<PassiveHostAvailability>,
     ) -> Self {
         Self {
             resource: resource.downgrade(),
-            host,
+            availability,
             scope: Cell::new(None),
         }
     }
@@ -86,23 +190,26 @@ impl ManagerBinding {
     }
 
     pub(super) fn host_live(&self) -> bool {
-        self.host.is_current()
+        self.availability.host_live()
+    }
+
+    pub(super) fn availability(&self) -> &Arc<PassiveHostAvailability> {
+        &self.availability
     }
 
     pub(super) fn live(&self) -> bool {
-        self.host_live()
+        self.scope.get() != Some(HostScope::Retired)
             && self
                 .resource
                 .upgrade()
                 .ok()
                 .and_then(|r| r.client())
-                .is_some_and(|client| self.host.matches(&client))
-            && self.scope.get() != Some(HostScope::Retired)
+                .is_some_and(|client| self.availability.matches_bound_resource(&client))
     }
 
     pub(super) fn current(&self, client: &Client, epoch: u64) -> bool {
         self.live()
-            && self.host.matches(client)
+            && self.availability.matches(client)
             && self.scope.get() == Some(HostScope::Current(epoch))
     }
 
@@ -201,14 +308,13 @@ impl RoleWire {
     }
 }
 
-/// No constructor or create_global in this slice. Visibility is restricted
-/// to the existing verified host even when a later complete owner registers
-/// the actual manager; binding is never a component grant.
-pub(super) struct GlobalData(PrivilegeGate);
+/// Visibility is restricted to the one original verified host registration,
+/// not merely a later host sharing the same native session gate.
+pub(super) struct GlobalData(pub(super) Arc<PassiveHostAvailability>);
 
 impl GlobalDispatch<manager::LawnShellRoleManagerV1, GlobalData> for ProtocolState {
     fn can_view(client: Client, data: &GlobalData) -> bool {
-        data.0.is_supervised_unified_host(&client)
+        data.0.matches(&client)
     }
 
     fn bind(
@@ -220,8 +326,7 @@ impl GlobalDispatch<manager::LawnShellRoleManagerV1, GlobalData> for ProtocolSta
         init: &mut DataInit<'_, Self>,
     ) {
         let resource = init.init(new, ());
-        if !data.0.is_supervised_unified_host(client)
-            || !state.bind_passive_shell_manager(client, &resource)
+        if !data.0.matches(client) || !state.bind_passive_shell_manager(client, &resource, &data.0)
         {
             resource.retired();
         }
@@ -403,5 +508,44 @@ impl Dispatch<task_factory::LawnShellDockTaskFactoryV1, TaskFactoryBinding> for 
                 state.bind_scoped_dock_task_manager(client, &role.id(), id, init);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod passive_availability_tests {
+    use super::*;
+
+    #[test]
+    fn registration_retirement_is_terminal_and_local_to_its_owner() {
+        let original = RegistrationRetirement::default();
+        let replacement = RegistrationRetirement::default();
+        original.retire(None);
+        original.retire(Some(PassiveAvailabilityLoss::HostUnavailable));
+        assert!(original.retired());
+        assert_eq!(original.loss(), None);
+        assert!(!replacement.retired());
+    }
+
+    #[test]
+    fn first_native_unavailability_disposition_is_never_reclassified() {
+        let host_unavailable = RegistrationRetirement::default();
+        host_unavailable.retire(Some(PassiveAvailabilityLoss::HostUnavailable));
+        // A later owner sample or voluntary drop cannot discard the exact
+        // first terminal reason, even if a later native read is available.
+        host_unavailable.retire(Some(PassiveAvailabilityLoss::OriginalOwnerOrPublisher));
+        host_unavailable.retire(None);
+        assert!(host_unavailable.retired());
+        assert_eq!(
+            host_unavailable.loss(),
+            Some(PassiveAvailabilityLoss::HostUnavailable)
+        );
+
+        let owner_unavailable = RegistrationRetirement::default();
+        owner_unavailable.retire(Some(PassiveAvailabilityLoss::OriginalOwnerOrPublisher));
+        owner_unavailable.retire(Some(PassiveAvailabilityLoss::HostUnavailable));
+        assert_eq!(
+            owner_unavailable.loss(),
+            Some(PassiveAvailabilityLoss::OriginalOwnerOrPublisher)
+        );
     }
 }

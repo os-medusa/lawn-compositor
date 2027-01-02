@@ -1,5 +1,5 @@
-//! Read-only companion to the existing typed role manager. Its global is not
-//! registered until the complete native Shell path is available.
+//! Read-only companion to the existing typed role manager, available only on
+//! the original verified host's current passive registration.
 pub mod protocol {
     #![allow(
         dead_code,
@@ -25,18 +25,23 @@ pub mod protocol {
 }
 
 use super::{
-    ProtocolState, layer_shell::SettledRestingGeometry, unified_shell_role::ManagerBinding,
+    ProtocolState,
+    layer_shell::SettledRestingGeometry,
+    unified_shell_role::{ManagerBinding, PassiveHostAvailability},
     wl_output::OutputId,
 };
 use crate::{
     ipc::display_config_service::{DisplayConfigPublisherObservation, DisplayConfigService},
-    wayland::privileged_client::{PrivilegeGate, ShellComponent},
+    wayland::privileged_client::ShellComponent,
 };
 use lawn_toolkit::base::geometry::Rect;
 use protocol::{
     lawn_shell_geometry_observer_v1 as observer, lawn_shell_geometry_publisher_v1 as publisher,
 };
-use std::rc::{Rc, Weak};
+use std::{
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
     backend::{ClientId, ObjectId},
@@ -212,39 +217,41 @@ impl PublisherBinding {
     }
 }
 
-pub(super) struct GlobalData(PrivilegeGate);
+pub(super) struct GlobalData(pub(super) Arc<PassiveHostAvailability>);
 impl GlobalDispatch<observer::LawnShellGeometryObserverV1, GlobalData> for ProtocolState {
     fn can_view(client: Client, data: &GlobalData) -> bool {
-        data.0.is_supervised_unified_host(&client)
+        data.0.matches(&client)
     }
     fn bind(
-        _: &mut Self,
+        state: &mut Self,
         _: &DisplayHandle,
         client: &Client,
         new: New<observer::LawnShellGeometryObserverV1>,
         data: &GlobalData,
         init: &mut DataInit<'_, Self>,
     ) {
-        let resource = init.init(new, ());
-        if !data.0.is_supervised_unified_host(client) {
+        let resource = init.init(new, data.0.clone());
+        if !data.0.matches(client) || !state.passive_availability_current(&data.0) {
             resource.post_error(0u32, "Shell geometry observation unavailable");
         }
     }
 }
-impl Dispatch<observer::LawnShellGeometryObserverV1, ()> for ProtocolState {
+impl Dispatch<observer::LawnShellGeometryObserverV1, Arc<PassiveHostAvailability>>
+    for ProtocolState
+{
     fn request(
         state: &mut Self,
         client: &Client,
         _: &observer::LawnShellGeometryObserverV1,
         request: observer::Request,
-        _: &(),
+        availability: &Arc<PassiveHostAvailability>,
         _: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
         match request {
             observer::Request::Observe { id, manager } => {
                 let publisher = init.init(id, ());
-                state.observe_shell_geometry(client, &manager, &publisher);
+                state.observe_shell_geometry(client, &manager, &publisher, availability);
             }
             observer::Request::Destroy => {}
         }

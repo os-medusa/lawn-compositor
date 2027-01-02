@@ -4,13 +4,19 @@
 // GlobalDispatch::can_view applies per-global authorization before bind.
 use super::{
     client_tracker::{InputEvidenceScope, TrackedClientData},
+    protocols::{
+        ProtocolState,
+        layer_shell::{PassiveAvailabilityLease, PassiveAvailabilityTerminal, PassiveShellSession},
+    },
     server::Server,
 };
+use lawn_toolkit::base::signal::Subscription;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     process::{Pid, PidfdFlags, pidfd_open},
 };
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     io,
     os::{fd::OwnedFd, unix::net::UnixStream},
@@ -109,6 +115,12 @@ impl UnifiedHostObservation {
                     .is_some_and(|entry| entry.client == self.client && entry.live())
         })
     }
+    /// A read-only check that the observation belongs to the existing
+    /// native owner. It never produces a verified observation.
+    pub(crate) fn belongs_to(&self, gate: &PrivilegeGate) -> bool {
+        self.owner.ptr_eq(&Arc::downgrade(&gate.0)) && self.is_current()
+    }
+
     /// Check the actual request client as well as the observation's
     /// exact owner. A matching raw client ID alone cannot establish this.
     pub fn matches(&self, client: &Client) -> bool {
@@ -306,6 +318,7 @@ impl<S: 'static> SupervisedShellConnections<S> {
                 gate: self.gate.clone(),
                 target,
                 client,
+                passive_availability: Default::default(),
             },
         ))
     }
@@ -319,6 +332,7 @@ pub(crate) struct SupervisedShellLease<S: 'static> {
     gate: PrivilegeGate,
     target: SupervisedTarget,
     client: Client,
+    passive_availability: RefCell<Option<PassiveAvailabilityLease>>,
 }
 impl<S: 'static> SupervisedShellLease<S> {
     /// The supervisor supplies only the PID of its actually started child,
@@ -345,8 +359,52 @@ impl<S: 'static> SupervisedShellLease<S> {
         Ok(())
     }
 }
+impl SupervisedShellLease<ProtocolState> {
+    /// Only the existing verified direct child lease can make the already
+    /// checked passive role/geometry interfaces available to its own host.
+    /// The installation is not a launch selection or an operation grant.
+    pub(crate) fn install_passive_availability(
+        &self,
+        owner: &Rc<PassiveShellSession>,
+        connections: &SupervisedShellConnections<ProtocolState>,
+    ) -> io::Result<()> {
+        if self.target != SupervisedTarget::Unified || self.passive_availability.borrow().is_some()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let server = self.server.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        let host = self
+            .gate
+            .observe_supervised_unified_host(&self.client)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let availability = owner.register_passive_availability(&server, connections, host)?;
+        self.passive_availability.replace(Some(availability));
+        Ok(())
+    }
+
+    /// Local terminal observation of the exact installed passive registration.
+    /// The caller must still match the event to its currently owned lease.
+    pub(crate) fn on_passive_terminal(
+        &self,
+        callback: impl Fn(PassiveAvailabilityTerminal) + 'static,
+    ) -> Option<Subscription> {
+        self.passive_availability
+            .borrow()
+            .as_ref()
+            .map(|availability| availability.on_terminal(callback))
+    }
+
+    pub(crate) fn matches_passive_terminal(&self, event: &PassiveAvailabilityTerminal) -> bool {
+        self.passive_availability
+            .borrow()
+            .as_ref()
+            .is_some_and(|availability| availability.matches_terminal(event))
+    }
+}
 impl<S: 'static> Drop for SupervisedShellLease<S> {
     fn drop(&mut self) {
+        // Retire the exact passive registration before the underlying lease.
+        drop(self.passive_availability.take());
         let id = self.client.id();
         {
             let mut state = self.gate.0.lock().unwrap();
