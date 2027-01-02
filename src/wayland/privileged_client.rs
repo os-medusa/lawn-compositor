@@ -25,11 +25,19 @@ pub enum ShellComponent {
     Dock,
     Panel,
 }
+/// Internal launch target for the existing supervised connection owner.
+/// Unified is a host lifetime only: no component, trusted-shell, input,
+/// clipboard or capture rights follow from it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum SupervisedTarget {
+    Component(ShellComponent),
+    Unified,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Shell,
     Capture,
-    Supervised(ShellComponent),
+    Supervised(SupervisedTarget),
 }
 struct Supervised {
     client: ClientId,
@@ -55,8 +63,48 @@ struct Trusted {
     enabled: bool,
     shell: Option<ClientId>,
     captures: HashSet<ClientId>,
-    supervised: HashMap<ShellComponent, Supervised>,
+    supervised: HashMap<SupervisedTarget, Supervised>,
 }
+impl Trusted {
+    fn can_reserve_supervised(&self, target: SupervisedTarget) -> bool {
+        self.enabled
+            && match target {
+                SupervisedTarget::Component(_) => {
+                    !self.supervised.contains_key(&SupervisedTarget::Unified)
+                        && !self.supervised.contains_key(&target)
+                }
+                SupervisedTarget::Unified => self.supervised.is_empty(),
+            }
+    }
+}
+/// An opaque observation of the actual verified unified supervisor
+/// connection. It retains neither a connection nor its process lease,
+/// and becomes unavailable permanently when the exact owner retires.
+pub struct UnifiedHostObservation {
+    owner: Weak<Mutex<Trusted>>,
+    client: ClientId,
+}
+impl UnifiedHostObservation {
+    pub fn is_current(&self) -> bool {
+        self.owner.upgrade().is_some_and(|owner| {
+            let state = owner.lock().unwrap();
+            state.enabled
+                && state
+                    .supervised
+                    .get(&SupervisedTarget::Unified)
+                    .is_some_and(|entry| entry.client == self.client && entry.live())
+        })
+    }
+    /// Check the actual request client as well as the observation's
+    /// exact owner. A matching raw client ID alone cannot establish this.
+    pub fn matches(&self, client: &Client) -> bool {
+        client.id() == self.client
+            && self.owner.upgrade().is_some_and(|owner| {
+                PrivilegeGate(owner).is_supervised_unified_host(client)
+            })
+    }
+}
+
 #[derive(Clone)]
 pub struct PrivilegeGate(Arc<Mutex<Trusted>>);
 impl PrivilegeGate {
@@ -77,9 +125,9 @@ impl PrivilegeGate {
             && match kind {
                 Kind::Shell => state.shell.as_ref() == Some(&client.id()),
                 Kind::Capture => state.captures.contains(&client.id()),
-                Kind::Supervised(component) => state
+                Kind::Supervised(target) => state
                     .supervised
-                    .get(&component)
+                    .get(&target)
                     .is_some_and(|entry| entry.client == client.id() && entry.live()),
             }
     }
@@ -92,7 +140,28 @@ impl PrivilegeGate {
     /// Protocol owners must additionally enforce their own current session
     /// and operation/epoch rules; this is connection identity only.
     pub fn is_supervised_shell(&self, client: &Client, component: ShellComponent) -> bool {
-        self.authorized(client, Kind::Supervised(component))
+        self.authorized(
+            client,
+            Kind::Supervised(SupervisedTarget::Component(component)),
+        )
+    }
+    /// Observe only the exact verified unified host connection lifetime.
+    /// Its component roles and current session must be checked separately;
+    /// none of the existing component predicates recognizes this target.
+    pub fn is_supervised_unified_host(&self, client: &Client) -> bool {
+        self.authorized(client, Kind::Supervised(SupervisedTarget::Unified))
+    }
+    /// Observe the real verified host before any native root exists.
+    /// This is not a session admission, role association or operation grant.
+    pub fn observe_supervised_unified_host(
+        &self,
+        client: &Client,
+    ) -> Option<UnifiedHostObservation> {
+        self.is_supervised_unified_host(client)
+            .then(|| UnifiedHostObservation {
+                owner: Arc::downgrade(&self.0),
+                client: client.id(),
+            })
     }
     pub fn is_any_supervised_shell(&self, client: &Client) -> bool {
         self.is_supervised_shell(client, ShellComponent::Dock)
@@ -117,9 +186,15 @@ impl ClientData for Connection {
             Kind::Capture => {
                 state.captures.insert(id);
             }
-            Kind::Supervised(component) => {
+            Kind::Supervised(target) => {
+                // Recheck under the existing owner even if client
+                // initialization occurs after reservation lookup. Never
+                // replace another lease or admit both startup modes.
+                if !state.can_reserve_supervised(target) {
+                    return;
+                }
                 state.supervised.insert(
-                    component,
+                    target,
                     Supervised {
                         client: id,
                         process: None,
@@ -142,21 +217,22 @@ impl ClientData for Connection {
             Kind::Capture => {
                 state.captures.remove(&id);
             }
-            Kind::Supervised(component) => {
+            Kind::Supervised(target) => {
                 if state
                     .supervised
-                    .get(&component)
+                    .get(&target)
                     .is_some_and(|entry| entry.client == id)
                 {
-                    state.supervised.remove(&component);
+                    state.supervised.remove(&target);
                 }
             }
         }
     }
 }
 
-/// A factory for *only* supervised component endpoints. This cannot create
-/// capture, trusted shell or arbitrary adopted-socket clients.
+/// A factory for only the existing supervised endpoints and the distinct
+/// unified host lifetime. This cannot create capture, trusted shell or
+/// arbitrary adopted-socket clients.
 pub(crate) struct SupervisedShellConnections<S: 'static> {
     server: RcWeak<Server<S>>,
     gate: PrivilegeGate,
@@ -174,13 +250,23 @@ impl<S: 'static> SupervisedShellConnections<S> {
         &self,
         component: ShellComponent,
     ) -> io::Result<(UnixStream, SupervisedShellLease<S>)> {
+        self.create_for(SupervisedTarget::Component(component))
+    }
+
+    /// Same existing process/connection lease owner for either explicit
+    /// supervisor launch mode. Unified is not used by the current startup
+    /// path or any registered protocol.
+    pub(crate) fn create_for(
+        &self,
+        target: SupervisedTarget,
+    ) -> io::Result<(UnixStream, SupervisedShellLease<S>)> {
         let server = self.server.upgrade().ok_or(io::ErrorKind::NotConnected)?;
         {
             let state = self.gate.0.lock().unwrap();
             if !state.enabled {
                 return Err(io::ErrorKind::NotConnected.into());
             }
-            if state.supervised.contains_key(&component) {
+            if !state.can_reserve_supervised(target) {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
         }
@@ -189,7 +275,7 @@ impl<S: 'static> SupervisedShellConnections<S> {
             accepted,
             Arc::new(Connection {
                 state: Arc::downgrade(&self.gate.0),
-                kind: Kind::Supervised(component),
+                kind: Kind::Supervised(target),
             }),
         )?;
         Ok((
@@ -197,7 +283,7 @@ impl<S: 'static> SupervisedShellConnections<S> {
             SupervisedShellLease {
                 server: self.server.clone(),
                 gate: self.gate.clone(),
-                component,
+                target,
                 client,
             },
         ))
@@ -210,7 +296,7 @@ impl<S: 'static> SupervisedShellConnections<S> {
 pub(crate) struct SupervisedShellLease<S: 'static> {
     server: RcWeak<Server<S>>,
     gate: PrivilegeGate,
-    component: ShellComponent,
+    target: SupervisedTarget,
     client: Client,
 }
 impl<S: 'static> SupervisedShellLease<S> {
@@ -227,7 +313,7 @@ impl<S: 'static> SupervisedShellLease<S> {
         }
         let entry = state
             .supervised
-            .get_mut(&self.component)
+            .get_mut(&self.target)
             .filter(|entry| entry.client == self.client.id() && entry.process.is_none())
             .ok_or(io::ErrorKind::NotConnected)?;
         entry.process = Some(process);
@@ -245,10 +331,10 @@ impl<S: 'static> Drop for SupervisedShellLease<S> {
             let mut state = self.gate.0.lock().unwrap();
             if state
                 .supervised
-                .get(&self.component)
+                .get(&self.target)
                 .is_some_and(|entry| entry.client == id)
             {
-                state.supervised.remove(&self.component);
+                state.supervised.remove(&self.target);
             }
         }
         if let Some(server) = self.server.upgrade() {

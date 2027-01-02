@@ -1001,6 +1001,11 @@ impl Surface {
     pub fn input_region(&self) -> Option<&Region> {
         self.current.basic.input_region.as_ref()
     }
+    /// The next commit's actual input state. Absence is not an explicit
+    /// empty region. Read within the existing surface transaction.
+    pub(super) fn pending_input_region(&self) -> Option<&Region> {
+        self.pending.basic.input_region.as_ref()
+    }
     pub fn buffer(&self) -> Option<Rc<dyn SurfaceBuffer>> {
         self.current
             .buffer

@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lawn_shell_role_v1">
+  <copyright>SPDX-License-Identifier: BSD-3-Clause</copyright>
+  <description summary="scoped observations for the supervised unified Shell">
+    This protocol has no registered global until the complete unified-host
+    path and its role-specific operation bindings are available. A role
+    request, public labels, and receipt of a manager do not grant authority.
+    Existing separate Dock and Panel protocol paths are unchanged.
+  </description>
+
+  <interface name="lawn_shell_role_manager_v1" version="1">
+    <description summary="observe one verified unified host lifetime">
+      Restricted to the existing verified unified supervisor connection.
+      The host observation has no component, input, presentation or capture
+      authority. A newly current host scope never revives a retired role.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="prepare_panel_role">
+      <description summary="prepare a passive virgin Panel root">
+        Before constructing the native layer role, identify the actual
+        virgin root and its explicit output on this same connection. This
+        starts a pending association only; the compositor enforces passive
+        bootstrap until the real configured and mapped commit is accepted.
+      </description>
+      <arg name="id" type="new_id" interface="lawn_panel_role_v1"/>
+      <arg name="root" type="object" interface="wl_surface"/>
+      <arg name="output" type="object" interface="wl_output"/>
+    </request>
+    <request name="prepare_dock_role">
+      <description summary="prepare a passive virgin Dock root">
+        Same pre-role passive bootstrap contract, on a distinct actual
+        root with the existing Dock layer-shape conditions.
+      </description>
+      <arg name="id" type="new_id" interface="lawn_dock_role_v1"/>
+      <arg name="root" type="object" interface="wl_surface"/>
+      <arg name="output" type="object" interface="wl_output"/>
+    </request>
+    <event name="host_current">
+      <description summary="current verified ordinary host scope"/>
+    </event>
+    <event name="host_inactive">
+      <description summary="discard all component scope observations"/>
+    </event>
+    <event name="retired">
+      <description summary="terminal host retirement"/>
+    </event>
+  </interface>
+
+  <interface name="lawn_panel_role_v1" version="1">
+    <description summary="one exact Panel association">
+      Accepted refers to this root's actual current association only.
+      Existing role-specific owners still check each action and outgoing
+      observation. No input or presentation authority is conferred.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="get_global_menu">
+      <arg name="id" type="new_id" interface="cutefish_global_menu_v1"/>
+    </request>
+    <request name="get_appearance">
+      <arg name="id" type="new_id" interface="cutefish_panel_appearance_v1"/>
+    </request>
+    <request name="get_status_host">
+      <arg name="id" type="new_id" interface="lawn_status_host_v1"/>
+    </request>
+    <event name="accepted">
+      <description summary="current exact root association accepted"/>
+    </event>
+    <event name="revoked">
+      <description summary="terminal role and child retirement"/>
+    </event>
+  </interface>
+
+  <interface name="lawn_dock_role_v1" version="1">
+    <description summary="one exact Dock association">
+      Accepted refers to this root's actual current association only.
+      It neither creates a task, an input serial, nor a capture grant.
+      All role children belong to the same current inventory lineage.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="get_toplevel_list">
+      <arg name="id" type="new_id" interface="ext_foreign_toplevel_list_v1"/>
+    </request>
+    <request name="get_preview_manager">
+      <arg name="id" type="new_id" interface="lawn_dock_preview_manager_v1"/>
+    </request>
+    <event name="accepted">
+      <description summary="current exact root association accepted"/>
+    </event>
+    <event name="revoked">
+      <description summary="terminal role and child retirement"/>
+    </event>
+  </interface>
+
+  <interface name="lawn_shell_dock_task_factory_v1" version="3">
+    <description summary="typed Dock task manager constructor">
+      Restricted to the same verified unified supervisor connection;
+      binding this factory has no data or role effect. Only a current
+      accepted Dock association can create its existing version-3 task
+      manager. Versions below 3 have no constructor. This is not a
+      generic interface binder or an alternate task inventory.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="get_task_manager" since="3">
+      <arg name="role" type="object" interface="lawn_dock_role_v1"/>
+      <arg name="id" type="new_id" interface="lawn_toplevel_task_manager_v1"/>
+    </request>
+  </interface>
+</protocol>

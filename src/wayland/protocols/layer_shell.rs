@@ -13,7 +13,7 @@ use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
         output::OutputTransform,
-        sub_surface::{OutputViewsObserver, SurfaceHierarchy, SurfaceId},
+        sub_surface::{OutputViewsObserver, ShellBootstrapFacts, SurfaceHierarchy, SurfaceId},
         surface_observer::{InstallRoleState, ObserverId, ReceivedCommit, SurfaceObserver},
     },
     display::{
@@ -52,6 +52,7 @@ use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
     Weak as WlWeak,
     backend::{ClientId, GlobalId},
+    protocol::{wl_output::WlOutput, wl_surface::WlSurface},
 };
 
 pub mod protocol {
@@ -160,6 +161,79 @@ impl LayerGeometryObservation {
     }
     pub(crate) fn on_invalidated(&self, changed: impl Fn(()) + 'static) -> Option<Subscription> {
         Some(self.0.upgrade()?.geometry_invalidated.connect(changed))
+    }
+}
+
+/// Exact native resource identities and surface facts sampled from the
+/// same already borrowed compositor hierarchy. These are neither a
+/// preparation token nor a supervisor/role receipt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellBootstrapRootFacts {
+    pub client: ClientId,
+    pub root_resource: ObjectId,
+    pub output_resource: ObjectId,
+    pub output: OutputId,
+    pub surface: ShellBootstrapFacts,
+}
+
+/// Facts of the actual currently mapped native layer. This is not a
+/// scoped Shell role, session admission, or presentation receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShellLayerMappingFacts {
+    pub root: SurfaceId,
+    pub output: OutputId,
+    pub window: u64,
+    pub band: LayerBand,
+    pub spec: crate::wm::layer_shell::LayerSpec,
+}
+
+/// Non-owning observation of one native layer/root/output/window mapping.
+/// Reuse the existing layer and WM window lifetimes: a layer unmap retires
+/// its old Window even when a later map uses the same Wayland surface.
+/// Never infer a supervisor or component from this observation.
+pub struct ShellLayerMappingObservation {
+    layer: Weak<LayerSurface>,
+    window: Weak<Window>,
+    native_layer: ObjectId,
+    root_resource: WlWeak<WlSurface>,
+    output_resource: WlWeak<WlOutput>,
+    client: ClientId,
+    root: SurfaceId,
+    output: OutputId,
+}
+impl ShellLayerMappingObservation {
+    /// Reobserve the exact mapping. Unknown, destroyed, remapped or retired
+    /// resource identities are unavailable. The separate role owner must
+    /// validate supervisor/session, passive commit and shape on its own
+    /// pre-publication paths; these facts confer no native authority.
+    pub fn current(&self) -> Option<ShellLayerMappingFacts> {
+        let layer = self.layer.upgrade()?;
+        let native = layer.resource.upgrade().ok()?;
+        let root = self.root_resource.upgrade().ok()?;
+        let output = self.output_resource.upgrade().ok()?;
+        let registry = layer.registry.upgrade()?;
+        let old_window = self.window.upgrade()?;
+        // Use the same live mapping read as legacy Dock previews and
+        // Panel status hosts. The scoped observation only adds its exact
+        // native resource, output and original window lifetime checks.
+        let window = layer.current_mapped_window(self.root)?;
+        if native.id() != self.native_layer
+            || native.client()?.id() != self.client
+            || root.client()?.id() != self.client
+            || output.client()?.id() != self.client
+            || layer.output_id.get() != Some(self.output)
+            || registry.outputs.active_id_from_resource(&output) != Some(self.output)
+            || !Rc::ptr_eq(&window, &old_window)
+        {
+            return None;
+        }
+        Some(ShellLayerMappingFacts {
+            root: self.root,
+            output: self.output,
+            window: window.id(),
+            band: layer.band,
+            spec: layer.spec.get(),
+        })
     }
 }
 
@@ -1247,6 +1321,66 @@ impl Drop for LayerSurface {
     }
 }
 impl ProtocolState {
+    /// Read the actual pending/committed root facts for a future scoped
+    /// role preparation or pre-publication guard. Require the *current*
+    /// caller's already borrowed hierarchy, avoiding a second borrow or
+    /// deferred dispatcher drain. This does not mark a root, admit a role,
+    /// or alter any ordinary commit or native input policy.
+    pub fn shell_bootstrap_root_facts(
+        &self,
+        tree: &SurfaceHierarchy,
+        root_resource: &WlSurface,
+        output_resource: &WlOutput,
+    ) -> Option<ShellBootstrapRootFacts> {
+        if !self.surfaces.owns_hierarchy(tree) {
+            return None;
+        }
+        let client = root_resource.client()?.id();
+        if output_resource.client()?.id() != client {
+            return None;
+        }
+        let root = self.surface_resources.surface_from_resource(root_resource)?;
+        let output = self.outputs.active_id_from_resource(output_resource)?;
+        Some(ShellBootstrapRootFacts {
+            client,
+            root_resource: root_resource.id(),
+            output_resource: output_resource.id(),
+            output,
+            surface: tree.shell_bootstrap_facts(root)?,
+        })
+    }
+
+    /// Observe the existing native layer mapping on an exact root/output
+    /// resource, not a numeric display index or a role name. Does not open
+    /// a socket, prepare a role, change input, or decide any permission.
+    pub fn observe_shell_layer_mapping(
+        &self,
+        layer_resource: &surface::ZwlrLayerSurfaceV1,
+        root_resource: &WlSurface,
+        output_resource: &WlOutput,
+    ) -> Option<ShellLayerMappingObservation> {
+        let client = layer_resource.client()?.id();
+        if root_resource.client()?.id() != client || output_resource.client()?.id() != client {
+            return None;
+        }
+        let root = self.surface_resources.surface_from_resource(root_resource)?;
+        let output = self.outputs.active_id_from_resource(output_resource)?;
+        let layer = self.layer_surfaces.get(&layer_resource.id())?;
+        let window = layer.current_mapped_window(root)?;
+        let observation = ShellLayerMappingObservation {
+            layer: Rc::downgrade(layer),
+            window: Rc::downgrade(&window),
+            native_layer: layer_resource.id(),
+            root_resource: root_resource.downgrade(),
+            output_resource: output_resource.downgrade(),
+            client,
+            root,
+            output,
+        };
+        observation.current()?;
+        Some(observation)
+    }
+
     pub(crate) fn layer_geometry_observation(&self) -> Option<LayerGeometryObservation> {
         let mut registries = self.layer_shell_globals.values();
         let registry = registries.next()?;

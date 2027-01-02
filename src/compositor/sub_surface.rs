@@ -58,6 +58,21 @@ pub struct SubSurfaceEntry {
     pub position: Point,
 }
 
+/// Read-only facts from one actual surface transaction, for the future
+/// scoped Shell preparation/commit gate. This is neither a prepared role
+/// nor authority to publish a commit. Do not cache it across transactions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShellBootstrapFacts {
+    pub root: SurfaceId,
+    pub has_role: bool,
+    pub isolated_tree: bool,
+    pub held_commits: usize,
+    pub has_contents: bool,
+    pub pending_attachment: Option<bool>,
+    pub pending_input_empty: Option<bool>,
+    pub committed_input_empty: Option<bool>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum XdgRoleKind {
     Toplevel,
@@ -2637,6 +2652,29 @@ impl SurfaceHierarchy {
 
     pub fn sub_surface_stack(&self, id: SurfaceId) -> Option<&[SubSurfaceEntry]> {
         self.surfaces.get(&id).map(|s| s.layout.as_slice())
+    }
+    /// Sample the real pending and committed tree while the existing
+    /// dispatcher owns it. The role owner must independently validate its
+    /// native supervisor, output, layer spec and parent/popup rules and
+    /// withhold effects before publishing; the facts grant nothing.
+    pub fn shell_bootstrap_facts(&self, id: SurfaceId) -> Option<ShellBootstrapFacts> {
+        let state = self.surfaces.get(&id)?;
+        let only_root = |layout: &[SubSurfaceEntry]| {
+            matches!(layout, [entry] if entry.surface == id)
+        };
+        Some(ShellBootstrapFacts {
+            root: id,
+            has_role: self.has_role(id),
+            isolated_tree: self.parent_surface(id).is_none()
+                && only_root(&state.pending_layout)
+                && only_root(&state.layout)
+                && state.held.iter().all(|cu| cu.children.is_empty()),
+            held_commits: state.held.len(),
+            has_contents: state.surface.has_contents(),
+            pending_attachment: state.surface.pending_attachment(),
+            pending_input_empty: state.surface.pending_input_region().map(|r| r.is_empty()),
+            committed_input_empty: state.surface.input_region().map(|r| r.is_empty()),
+        })
     }
     pub fn hit_test_region(&self, id: SurfaceId) -> Option<&Region> {
         self.surfaces.get(&id).map(|s| &s.hit_test_region)

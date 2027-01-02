@@ -231,3 +231,47 @@ Implementation order for independent review:
 
 Do not call this provisioning/contract work successful native session
 integration. Real installed-host qualification remains with the maintainer.
+
+### Initial non-authoritative source slice
+
+`protocols/lawn-shell-role-v1.xml` records the typed schema only; it is
+not registered in the native server. The existing surface hierarchy now
+exposes the actual pending/committed bootstrap facts (including explicit
+empty versus absent input region, root-only pending/committed layout and
+held child commits). The same-owner `ProtocolState::shell_bootstrap_root_facts`
+read additionally correlates the exact live root/output resources on
+one client and requires the existing dispatcher's already borrowed
+hierarchy. Consume it synchronously in the preparation/pre-publication
+guard; neither a detached snapshot nor a successful read is a role
+preparation or a permission.
+
+`ProtocolState::observe_shell_layer_mapping` observes the existing native
+layer, root, output and exact WM mapping window without keeping them alive.
+A root/output/resource loss or remap makes the observation unavailable.
+It delegates the current mapped-window read to the shared
+`LayerSurface::current_mapped_window` used by existing Dock previews and
+Panel status hosts; no second state or mapping policy is introduced. The
+scoped observation adds exact original native resource, active output and
+window-incarnation checks. Its current facts support the eventual role
+association's own passive, session and output checks, not input or
+presentation proof.
+
+These observations do not enforce passive bootstrap by themselves. The
+unified preparation owner must install the actual restrictive state and
+check it before commit publication, child/popup attachment, or WM/input
+effects; this complete guard and verified supervisor lease are prerequisites
+to exposing any manager, accepting any role, or changing launch selection.
+
+The additive supervisor-lifetime slice distinguishes a unified host from
+both legacy single-component targets in the existing supervised connection
+owner. Reservation is mutually exclusive with the legacy mode; the same
+installed-process supervisor and existing exact connection/process lease
+are required. Existing legacy component predicates do not recognize the
+unified target, and no trusted or capture class changes. An opaque weak
+host observation checks its exact underlying supervisor owner and actual
+client; it does not retain the lease, create a session scope or grant any
+component operation. The current launch owner still calls only the
+legacy constructor. No endpoint is started and no protocol is advertised
+by adding this lifetime class. A future passive preparation owner must
+validate the actual native client with this observation and the existing
+current session before marking a particular root.

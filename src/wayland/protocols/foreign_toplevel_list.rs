@@ -27,6 +27,7 @@ use std::{
 };
 use tasks::TaskRuntime;
 pub use tasks::task_protocol;
+pub(crate) use dock_preview::wire as dock_preview_protocol;
 use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
     ext_foreign_toplevel_handle_v1 as handle, ext_foreign_toplevel_list_v1 as list,
 };

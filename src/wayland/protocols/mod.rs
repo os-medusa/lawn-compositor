@@ -26,6 +26,7 @@ pub mod primary_selection;
 pub mod status_host;
 pub mod status_item;
 pub mod surface_blur;
+pub mod unified_shell_role;
 mod wayland_keyboard_delegate;
 mod wayland_pointer_delegate;
 mod wayland_touch_delegate;

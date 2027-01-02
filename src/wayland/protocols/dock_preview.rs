@@ -25,7 +25,7 @@ use wayland_server::protocol::wl_surface;
     missing_docs,
     clippy::all
 )]
-mod wire {
+pub(crate) mod wire {
     use wayland_protocols::ext::foreign_toplevel_list::v1::server::*;
     use wayland_server;
     use wayland_server::protocol::*;
