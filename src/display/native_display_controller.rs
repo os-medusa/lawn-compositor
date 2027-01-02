@@ -12,11 +12,13 @@ use super::{
         DisplayTopologyCoordinator, ProbeOutcome, source_topology_candidate,
     },
     display_types::{
-        AppliedConfiguration, ConfigurationResult, DisplayError, DisplayErrorCode, DisplayId,
-        HardwareSnapshot,
+        AppliedConfiguration, ConfigurationResult, DisplayCapability, DisplayError,
+        DisplayErrorCode, DisplayId, HardwareSnapshot,
     },
     hdr_state::{HdrOutputState, HdrRequestResult},
-    native_exact_configuration::{NativeColorPowerPolicy, native_output_states},
+    native_exact_configuration::{
+        NativeColorPowerPolicy, initial_native_output_states, native_output_states,
+    },
     native_fallback_configuration::{can_try_linear_recovery, configure_with_fallback},
     native_hdr_runtime::NativeHdrBackendRef,
     native_output_publisher::{NativeOutputPublisher, NativePublisherContext},
@@ -24,6 +26,11 @@ use super::{
     native_reprobe_rescue::{ReprobeReceipt, configure_reprobe_rescue},
     native_wake_retry::NativeWakeRetry,
     night_light::NightLight,
+    night_light_policy::{
+        NightLightChangeError, NightLightConfig, NightLightPolicy, NightLightState,
+        STATUS_DEFERRED, STATUS_LEGACY, STATUS_NEUTRAL, STATUS_REQUESTED, STATUS_UNAVAILABLE,
+    },
+    night_light_temperature::NEUTRAL_KELVIN,
 };
 use crate::{
     backend::drm::{
@@ -70,6 +77,8 @@ pub struct NativeDisplayController {
     pub controller: Rc<DisplayConfigurationController>,
     pub delegate: Rc<CallbackNativeDisplayDelegate>,
     pub night_light: Rc<NightLight>,
+    night_light_policy: Option<NightLightPolicy>,
+    _night_light_subscriptions: Vec<Subscription>,
     pub globals: NativeWaylandGlobals,
     pub service: Rc<DisplayConfigService>,
     pub topology: Rc<DisplayTopologyCoordinator>,
@@ -99,18 +108,21 @@ impl SessionObserver for ColorSessionObserver {
         if let Some(owner) = self.0.upgrade() {
             owner.secure_changed(state.is_blocked());
             owner.service.ordinary_ui_lifecycle_changed();
+            owner.queue_night_light_refresh();
         }
     }
 
     fn on_session_sleeping_changed(&self, _: bool) {
         if let Some(owner) = self.0.upgrade() {
             owner.service.ordinary_ui_lifecycle_changed();
+            owner.queue_night_light_refresh();
         }
     }
 
     fn on_session_seat_active_changed(&self, _: bool) {
         if let Some(owner) = self.0.upgrade() {
             owner.service.ordinary_ui_lifecycle_changed();
+            owner.queue_night_light_refresh();
         }
     }
 }
@@ -478,11 +490,102 @@ impl NativeDisplayController {
                     }
                 })),
             );
+            // The ordinary desktop owns the persisted Night Light intent.
+            // Login retains its preexisting native color/security policy and
+            // never reads the desktop user's preference through this path.
+            let night_light_policy =
+                (!login).then(|| NightLightPolicy::new(&event_loop, &preferences_path));
+            let mut _night_light_subscriptions = Vec::new();
+            if let Some(schedule) = &night_light_policy {
+                schedule.timer.on_timeout({
+                    let weak = weak.clone();
+                    move |_| {
+                        if let Some(owner) = weak.upgrade() {
+                            owner.refresh_night_light();
+                        }
+                    }
+                });
+                // Actual topology, transaction/preview and power/color edges
+                // enqueue one event-loop reconciliation after their owners
+                // release mutable state. No second renderer or event loop.
+                _night_light_subscriptions.push(manager.displays_changed.connect({
+                    let weak = weak.clone();
+                    move |_| {
+                        if let Some(owner) = weak.upgrade() {
+                            owner.queue_night_light_refresh();
+                        }
+                    }
+                }));
+                _night_light_subscriptions.push(manager.display_change_started.connect({
+                    let weak = weak.clone();
+                    move |_| {
+                        if let Some(owner) = weak.upgrade() {
+                            owner.queue_night_light_refresh();
+                        }
+                    }
+                }));
+                _night_light_subscriptions.push(topology.reconciled.connect({
+                    let weak = weak.clone();
+                    move |_| {
+                        if let Some(owner) = weak.upgrade() {
+                            owner.queue_night_light_refresh();
+                        }
+                    }
+                }));
+                _night_light_subscriptions.push(controller.preview_changed.connect({
+                    let weak = weak.clone();
+                    move |_| {
+                        if let Some(owner) = weak.upgrade() {
+                            owner.queue_night_light_refresh();
+                        }
+                    }
+                }));
+                _night_light_subscriptions.push(controller.operation_finished.connect({
+                    let weak = weak.clone();
+                    move |_| {
+                        if let Some(owner) = weak.upgrade() {
+                            owner.queue_night_light_refresh();
+                        }
+                    }
+                }));
+                _night_light_subscriptions.push(color_changed.connect({
+                    let weak = weak.clone();
+                    move |_| {
+                        if let Some(owner) = weak.upgrade() {
+                            owner.queue_night_light_refresh();
+                        }
+                    }
+                }));
+                service.set_night_light_configuration_handlers(
+                    Rc::new({
+                        let weak = weak.clone();
+                        move || {
+                            weak.upgrade()
+                                .map_or_else(NightLightState::default, |owner| {
+                                    owner.night_light_state()
+                                })
+                        }
+                    }),
+                    Rc::new({
+                        let weak = weak.clone();
+                        move |revision, config| {
+                            weak.upgrade()
+                                .ok_or(NightLightChangeError::Unavailable)?
+                                .configure_night_light(revision, config)
+                        }
+                    }),
+                );
+            }
             service.set_night_light_handler(Some(Rc::new({
                 let weak = weak.clone();
                 move |strength, duration| {
                     if let Some(owner) = weak.upgrade() {
-                        owner.night_light.animate_to(strength, i64::from(duration));
+                        if let Some(schedule) = &owner.night_light_policy {
+                            schedule.legacy(strength, duration);
+                            owner.refresh_night_light();
+                        } else {
+                            owner.night_light.animate_to(strength, i64::from(duration));
+                        }
                     }
                 }
             })));
@@ -502,6 +605,8 @@ impl NativeDisplayController {
                 controller,
                 delegate,
                 night_light,
+                night_light_policy,
+                _night_light_subscriptions,
                 globals,
                 service,
                 topology,
@@ -532,6 +637,7 @@ impl NativeDisplayController {
         this.observer.replace(Some(observer));
         if !login {
             this.service.attach_ordinary_ui_observation(&this.session);
+            this.queue_night_light_refresh();
         }
         Ok(this)
     }
@@ -597,6 +703,13 @@ impl NativeDisplayController {
             std::mem::take(&mut policy.startup_color_pending)
         };
         self.publisher.finish_startup_dock();
+        if self
+            .night_light_policy
+            .as_ref()
+            .is_some_and(|schedule| !schedule.startup_seen.replace(true))
+        {
+            self.queue_night_light_refresh();
+        }
         if restore {
             self.post_startup_color_restore();
         }
@@ -629,6 +742,19 @@ impl NativeDisplayController {
             }
             // A lock or Night Light keeps the requested color suspended; the
             // existing source unlock/neutral-transform callbacks restore it.
+            // A newly admitted non-neutral animation may not have its first
+            // tick yet. Do not momentarily restore HDR only to suspend it
+            // again; preserve the existing suspended-color ownership.
+            if owner
+                .night_light_policy
+                .as_ref()
+                .and_then(NightLightPolicy::intent)
+                .is_some_and(|intent| {
+                    !intent.color.is_identity() && owner.night_light.target_color() == intent.color
+                })
+            {
+                return;
+            }
             let changed = || owner.refresh_color_later();
             policy.restore_suspended_color(&NativeHdrBackendRef {
                 backend: &owner.backend,
@@ -900,11 +1026,219 @@ impl NativeDisplayController {
             }
         });
     }
+    // Restrict the new ordinary-session owner to the existing native color
+    // transaction boundary. No new request may change HDR/modes while secure,
+    // inactive, a preview is outstanding or topology publication owns them.
+    fn night_light_can_apply(&self) -> bool {
+        self.night_light_policy
+            .as_ref()
+            .is_some_and(|schedule| schedule.startup_seen.get())
+            && !self.session.is_blocked()
+            && self.session.seat_active()
+            && !self.session.is_sleeping()
+            && self.backend.backend.session.is_active()
+            && !self.backend.runtime.is_stopped()
+            && self.controller.can_change_output_color_mode()
+            && self
+                .policy
+                .try_borrow()
+                .is_ok_and(|p| !p.startup_cover_showing)
+    }
+    // Pure facts from the current admitted physical native display routes;
+    // never infer hardware application or request a KMS operation in a getter.
+    fn night_light_counts(&self, requested: ColorTransform) -> (u32, u32) {
+        use super::native_display_delegate::ConfigureMode;
+        if self.backend.runtime.is_stopped() {
+            return (0, 0);
+        }
+        let Some(applied) = self.manager.applied() else {
+            return (0, 0);
+        };
+        let Some(hardware) = self.manager.hardware() else {
+            return (0, 0);
+        };
+        if hardware.compositor_instance_id != applied.compositor_instance_id
+            || hardware.topology_generation != applied.topology_generation
+        {
+            return (0, 0);
+        }
+        let Ok(states) = initial_native_output_states(
+            &self.backend.runtime.outputs.heads(),
+            ConfigureMode::TestOnly,
+        ) else {
+            return (0, 0);
+        };
+        let mut supported: u32 = 0;
+        let mut requested_outputs: u32 = 0;
+        for output in states {
+            if output.enabled
+                && !output.blanked
+                && applied
+                    .logical_displays
+                    .iter()
+                    .any(|logical| logical.has_destination(&output.id))
+                && applied.physical_displays.iter().any(|display| {
+                    display.session_id == output.id
+                        && display
+                            .capabilities
+                            .test_flag(DisplayCapability::ColorTransform)
+                })
+            {
+                supported = supported.saturating_add(1);
+                // Existing HDR policy never sends an SDR color transform to
+                // a live HDR signal. A failed suspension is not counted.
+                if !output.hdr_active && !requested.is_identity() {
+                    requested_outputs = requested_outputs.saturating_add(1);
+                }
+            }
+        }
+        (supported, requested_outputs)
+    }
+    fn night_light_state(&self) -> NightLightState {
+        let Some(schedule) = &self.night_light_policy else {
+            return NightLightState::default();
+        };
+        let (supported_outputs, requested_outputs) =
+            self.night_light_counts(schedule.requested.get());
+        let can_configure = self.night_light_can_apply() && supported_outputs != 0;
+        let intent = schedule.intent();
+        let (active, target_kelvin) = intent.map_or((false, NEUTRAL_KELVIN), |intent| {
+            (intent.active, intent.kelvin)
+        });
+        let status = match intent {
+            _ if supported_outputs == 0 => STATUS_UNAVAILABLE,
+            None => STATUS_DEFERRED,
+            Some(_)
+                if !can_configure || (schedule.should_tick() && !schedule.timer.is_active()) =>
+            {
+                STATUS_DEFERRED
+            }
+            Some(intent) if intent.legacy_strength.is_some() => STATUS_LEGACY,
+            Some(intent) if intent.color.is_identity() => STATUS_NEUTRAL,
+            Some(intent)
+                if self.night_light.target_color() == intent.color && requested_outputs != 0 =>
+            {
+                STATUS_REQUESTED
+            }
+            Some(_) => STATUS_DEFERRED,
+        };
+        NightLightState {
+            revision: schedule.revision.get(),
+            available: true,
+            can_configure,
+            config: schedule.config.get(),
+            active,
+            target_kelvin,
+            status,
+            supported_outputs,
+            requested_outputs,
+        }
+    }
+    fn configure_night_light(
+        self: &Rc<Self>,
+        revision: u64,
+        config: NightLightConfig,
+    ) -> Result<u64, NightLightChangeError> {
+        let schedule = self
+            .night_light_policy
+            .as_ref()
+            .ok_or(NightLightChangeError::Unavailable)?;
+        if revision != schedule.revision.get() {
+            return Err(NightLightChangeError::Stale);
+        }
+        if !config.valid() {
+            return Err(NightLightChangeError::Invalid);
+        }
+        if !self.night_light_state().can_configure {
+            return Err(NightLightChangeError::Unavailable);
+        }
+        let revision = schedule
+            .replace(config)
+            .map_err(|_| NightLightChangeError::Persistence)?;
+        // Return persisted intent, not scanout confirmation. The one real
+        // native owner is responsible for subsequent frame/modeset progress.
+        self.queue_night_light_refresh();
+        Ok(revision)
+    }
+    fn queue_night_light_refresh(self: &Rc<Self>) {
+        let Some(schedule) = &self.night_light_policy else {
+            return;
+        };
+        if schedule.posted.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.event_loop.post(move |_| {
+            if let Some(owner) = weak.upgrade() {
+                if let Some(schedule) = &owner.night_light_policy {
+                    schedule.posted.set(false);
+                }
+                owner.refresh_night_light();
+            }
+        });
+    }
+    fn refresh_night_light(self: &Rc<Self>) {
+        let Some(schedule) = &self.night_light_policy else {
+            return;
+        };
+        if self.backend.runtime.is_stopped() {
+            schedule.timer.stop();
+            self.night_light.pause_at(schedule.requested.get());
+            return;
+        }
+        if schedule.should_tick() && !self.session.is_sleeping() {
+            if !schedule.timer.is_active() {
+                let _ = schedule.timer.start();
+            }
+        } else {
+            schedule.timer.stop();
+        }
+        let intent = schedule.intent();
+        // If the schedule timer cannot be installed, the persisted intent
+        // stays editable, but do not apply a target we cannot maintain at
+        // future boundaries. Reattempt only at real owner/lifecycle edges.
+        let eligible = self.night_light_can_apply()
+            && (!schedule.should_tick() || schedule.timer.is_active())
+            && self.night_light_counts(schedule.requested.get()).0 != 0;
+        if let Some(intent) = intent.filter(|_| eligible) {
+            if self.night_light.target_color() != intent.color {
+                if let Some(strength) = intent.legacy_strength {
+                    self.night_light.animate_to(strength, intent.duration_ms);
+                } else {
+                    self.night_light
+                        .animate_color_to(intent.color, intent.duration_ms);
+                }
+            }
+        } else {
+            // A scheduled boundary or in-progress animation may encounter a
+            // preview, secure transition or sleep. Keep the last *requested*
+            // transform without changing the actual secure output authority.
+            self.pending_color.set(None);
+            self.night_light.pause_at(schedule.requested.get());
+        }
+        let current = self.night_light_state();
+        if schedule.observed.borrow().as_ref() != Some(&current) {
+            let revision = current.revision;
+            schedule.observed.replace(Some(current));
+            self.service.notify_night_light_changed(revision);
+        }
+    }
     pub fn set_color_transform(self: &Rc<Self>, transform: ColorTransform) {
         self.pending_color.set(Some(transform));
         self.apply_pending_color();
     }
     fn apply_pending_color(self: &Rc<Self>) {
+        if let Some(schedule) = &self.night_light_policy
+            && !self.night_light_can_apply()
+        {
+            // The animation can tick between a preview/secure edge and the
+            // posted reconciliation. Do not enqueue stale color work to run
+            // after that transaction; reevaluate current intent instead.
+            self.pending_color.set(None);
+            self.night_light.pause_at(schedule.requested.get());
+            self.queue_night_light_refresh();
+            return;
+        }
         let Ok(mut policy) = self.policy.try_borrow_mut() else {
             // The final neutral animation step must not disappear during a
             // native transaction; yield until policy becomes available, keeping
@@ -932,6 +1266,13 @@ impl NativeDisplayController {
             },
             transform,
         );
+        drop(policy);
+        if let Some(schedule) = &self.night_light_policy {
+            let previous = schedule.requested.replace(transform);
+            if previous.is_identity() != transform.is_identity() {
+                self.queue_night_light_refresh();
+            }
+        }
     }
     fn secure_changed(self: &Rc<Self>, secure: bool) {
         if let Ok(mut policy) = self.policy.try_borrow_mut() {

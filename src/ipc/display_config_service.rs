@@ -16,6 +16,7 @@ use crate::{
         display_types::*,
         hdr_state::{HdrOutputState, HdrRequestResult},
         native_display_delegate::PowerState,
+        night_light_policy::{NightLightChangeError, NightLightConfig, NightLightState},
     },
     session::session_controller::SessionController,
     wayland::protocols::layer_shell::{
@@ -88,6 +89,26 @@ impl zbus::DBusError for ServiceError {
 }
 type Result<T> = std::result::Result<T, ServiceError>;
 pub type NightLightHandler = Rc<dyn Fn(f64, u32)>;
+pub type NightLightRead = Rc<dyn Fn() -> NightLightState>;
+pub type NightLightConfigure =
+    Rc<dyn Fn(u64, NightLightConfig) -> std::result::Result<u64, NightLightChangeError>>;
+type NightLightWire = (
+    String,
+    String,
+    u64,
+    bool,
+    bool,
+    bool,
+    u32,
+    u32,
+    u32,
+    u32,
+    bool,
+    u32,
+    u32,
+    u32,
+    u32,
+);
 pub type ReadHdr = Rc<dyn Fn(&DisplayId) -> HdrOutputState>;
 pub type WriteHdr = Rc<dyn Fn(&DisplayId, bool) -> HdrRequestResult>;
 
@@ -359,6 +380,8 @@ pub struct DisplayConfigService {
     publisher: RefCell<Option<PublisherRegistration>>,
     _subscriptions: Vec<Subscription>,
     night_light: RefCell<Option<NightLightHandler>>,
+    night_light_read: RefCell<Option<NightLightRead>>,
+    night_light_configure: RefCell<Option<NightLightConfigure>>,
     read_hdr: RefCell<Option<ReadHdr>>,
     write_hdr: RefCell<Option<WriteHdr>>,
     geometry: RefCell<GeometryPublication>,
@@ -460,6 +483,8 @@ impl DisplayConfigService {
                 publisher: RefCell::default(),
                 _subscriptions: vec![changed, preview, operation, geometry_dirty, geometry_signal],
                 night_light: RefCell::default(),
+                night_light_read: RefCell::default(),
+                night_light_configure: RefCell::default(),
                 read_hdr: RefCell::default(),
                 write_hdr: RefCell::default(),
                 geometry: RefCell::default(),
@@ -940,6 +965,91 @@ impl DisplayConfigService {
     }
     pub fn set_night_light_handler(&self, handler: Option<NightLightHandler>) {
         self.night_light.replace(handler);
+    }
+    pub(crate) fn set_night_light_configuration_handlers(
+        &self,
+        read: NightLightRead,
+        configure: NightLightConfigure,
+    ) {
+        self.night_light_read.replace(Some(read));
+        self.night_light_configure.replace(Some(configure));
+    }
+    fn night_light_state(&self) -> NightLightWire {
+        let identity = self
+            .manager
+            .hardware()
+            .map(|hardware| (hardware.compositor_instance_id, hardware.seat_id));
+        let (instance, seat) = identity.unwrap_or_default();
+        let snapshot = if instance.is_empty() || seat.is_empty() {
+            NightLightState::default()
+        } else {
+            self.night_light_read
+                .borrow()
+                .clone()
+                .map_or_else(NightLightState::default, |read| read())
+        };
+        (
+            instance,
+            seat,
+            snapshot.revision,
+            snapshot.available,
+            snapshot.can_configure,
+            snapshot.config.enabled,
+            snapshot.config.mode,
+            snapshot.config.kelvin,
+            snapshot.config.start_minute,
+            snapshot.config.end_minute,
+            snapshot.active,
+            snapshot.target_kelvin,
+            snapshot.status,
+            snapshot.supported_outputs,
+            snapshot.requested_outputs,
+        )
+    }
+    fn configure_night_light(
+        &self,
+        instance: &str,
+        revision: u64,
+        config: NightLightConfig,
+    ) -> Result<u64> {
+        if !config.valid() {
+            return Err(ServiceError::new(
+                INVALID_ARGS,
+                "Invalid Night Light preference",
+            ));
+        }
+        if instance.is_empty()
+            || self
+                .manager
+                .hardware()
+                .is_none_or(|hardware| hardware.compositor_instance_id != instance)
+        {
+            return Err(ServiceError::new(STALE, "Night Light owner changed"));
+        }
+        let handler = self
+            .night_light_configure
+            .borrow()
+            .clone()
+            .ok_or_else(ServiceError::unavailable)?;
+        handler(revision, config).map_err(|error| match error {
+            NightLightChangeError::Stale => {
+                ServiceError::new(STALE, "Night Light preference changed")
+            }
+            NightLightChangeError::Invalid => {
+                ServiceError::new(INVALID_ARGS, "Invalid Night Light preference")
+            }
+            NightLightChangeError::Unavailable => ServiceError::new(
+                UNAUTHORIZED,
+                "Night Light cannot be configured in the current display and session state",
+            ),
+            NightLightChangeError::Persistence => ServiceError::new(
+                "org.freedesktop.DBus.Error.Failed",
+                "Could not save Night Light preference",
+            ),
+        })
+    }
+    pub(crate) fn notify_night_light_changed(&self, revision: u64) {
+        self.emit("NightLightChanged", &(revision,));
     }
     pub fn set_hdr_handlers(&self, read: Option<ReadHdr>, write: Option<WriteHdr>) {
         self.read_hdr.replace(read);
@@ -1525,6 +1635,73 @@ impl WireService {
         })
         .await
     }
+    #[zbus(out_args(
+        "instance",
+        "seat",
+        "revision",
+        "available",
+        "canConfigure",
+        "enabled",
+        "mode",
+        "kelvin",
+        "startMinute",
+        "endMinute",
+        "active",
+        "targetKelvin",
+        "status",
+        "supportedOutputs",
+        "requestedOutputs"
+    ))]
+    async fn get_night_light_state(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(
+        String,
+        String,
+        u64,
+        bool,
+        bool,
+        bool,
+        u32,
+        u32,
+        u32,
+        u32,
+        bool,
+        u32,
+        u32,
+        u32,
+        u32,
+    )> {
+        self.authorized(header, false, |service, _| Ok(service.night_light_state()))
+            .await
+    }
+    #[zbus(out_args("revision"))]
+    async fn set_night_light_configuration(
+        &self,
+        instance: String,
+        revision: u64,
+        enabled: bool,
+        mode: u32,
+        kelvin: u32,
+        startMinute: u32,
+        endMinute: u32,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<u64> {
+        self.authorized(header, true, move |service, _| {
+            service.configure_night_light(
+                &instance,
+                revision,
+                NightLightConfig {
+                    enabled,
+                    mode,
+                    kelvin,
+                    start_minute: startMinute,
+                    end_minute: endMinute,
+                },
+            )
+        })
+        .await
+    }
     async fn set_night_light(
         &self,
         strength: f64,
@@ -1539,9 +1716,8 @@ impl WireService {
                 ));
             }
             let handler = service.night_light.borrow().clone();
-            if let Some(handler) = handler {
-                handler(strength.clamp(0., 1.), durationMs);
-            }
+            let handler = handler.ok_or_else(ServiceError::unavailable)?;
+            handler(strength.clamp(0., 1.), durationMs);
             Ok(())
         })
         .await
@@ -1624,6 +1800,8 @@ impl WireService {
         emitter: &SignalEmitter<'_>,
         lifecycleRevision: u64,
     ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn night_light_changed(emitter: &SignalEmitter<'_>, revision: u64) -> zbus::Result<()>;
     #[zbus(signal)]
     async fn state_changed(
         emitter: &SignalEmitter<'_>,

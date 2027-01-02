@@ -215,3 +215,49 @@ See the historical [port status](docs/port-status.md) and [source inventory](doc
 The normal session does not activate the retired standalone launcher providers.
 The shortcut reports that the Shell launcher is unavailable until its native
 UI route is integrated. Ordinary application launching remains independent.
+
+### Night Light (native desktop color policy)
+
+The ordinary native compositor is the only Night Light configuration and
+schedule owner. It persists validated intent atomically in the existing
+Medusium preference directory (`ru.medusium.lawn.NightLight.json`, version 1).
+Night Light is disabled by default; mode `0` is always-on while enabled,
+mode `1` a custom daily interval of **local clock minutes** `[start,end)`
+(including overnight intervals; equal endpoints are invalid). Civil time is
+re-sampled at most every 30 seconds while scheduling is enabled and on
+resume/session changes, so DST, wall-clock and timezone changes are not
+interpreted as elapsed timer durations. A missing civil time or unavailable schedule timer defers the effect (the
+preference remains editable).
+
+Settings and future Shell controls use the existing `DisplayConfig1` service:
+
+- `GetNightLightState` returns `instance, seat, revision, available,
+  canConfigure, enabled, mode, kelvin, startMinute, endMinute, active,
+  targetKelvin, status, supportedOutputs, requestedOutputs` (strings,
+  u64 revision, booleans and u32 values). `available` means the ordinary native
+  owner exists, not that an output is currently usable. Revision 0 is unavailable.
+- `SetNightLightConfiguration(instance, revision, enabled, mode, kelvin,
+  startMinute, endMinute) -> revision` requires the existing authenticated
+  same-user active ordinary session, exact instance/preference revision, and a
+  current eligible native color path. Returns persisted intent (same revision
+  for an idempotent request), never a page-flip/presentation receipt.
+- `NightLightChanged(revision)` only invalidates observations; policy, time and
+  output eligibility can change without changing the preference revision.
+  `active` indicates the current policy interval/intent, not applied pixels.
+  Status 0 unavailable, 1 neutral target, 2 warmth requested, 3 deferred,
+  4 legacy transient override. The counts are currently eligible native
+  outputs and requested non-neutral SDR routes, **not** confirmation of scanout.
+
+The nominal color temperature (2500–6500 K, 100 K steps; 6500 is neutral)
+uses the existing encoded RGB color transform and 15 Hz animation owner.
+The upstream GPL-compatible encoded gains are documented in the source;
+no monitor-specific measured/calibrated whitepoint is claimed. The effect is
+separate from system backlight/DDC brightness. HDR suspension/restoration,
+secure scanout, cursor, DRM atomic and renderer fallback remain the existing
+native display owner's responsibility. The new policy defers new changes
+while startup, lock, sleep, inactive seat, a mode preview or topology/commit
+transaction owns the display; it re-evaluates current intent afterwards and
+retains the last requested tint until then. Login does not read this user
+preference. The compatible `SetNightLight(strength,durationMs)` uses the same
+owner and remains an explicitly reported transient override until a typed
+configuration is accepted; it does not overwrite the saved preference.

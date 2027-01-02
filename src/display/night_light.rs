@@ -22,6 +22,9 @@ pub struct NightLight {
     start: Cell<f64>,
     current: Cell<f64>,
     target: Cell<f64>,
+    start_color: Cell<ColorTransform>,
+    current_color: Cell<ColorTransform>,
+    target_color: Cell<ColorTransform>,
     start_time: Cell<Instant>,
     duration_ms: Cell<i64>,
 }
@@ -47,22 +50,52 @@ impl NightLight {
                 start: Cell::new(0.),
                 current: Cell::new(0.),
                 target: Cell::new(0.),
+                start_color: Cell::new(ColorTransform::default()),
+                current_color: Cell::new(ColorTransform::default()),
+                target_color: Cell::new(ColorTransform::default()),
                 duration_ms: Cell::new(0),
             }
         })
     }
     pub fn animate_to(&self, strength: f64, duration_ms: i64) {
+        let strength = strength.clamp(0., 1.);
+        self.animate(strength, Self::transform_for(strength), duration_ms);
+    }
+    pub(super) fn animate_color_to(&self, color: ColorTransform, duration_ms: i64) {
+        // Configured nominal color temperature uses the same tween and native
+        // apply callback. The legacy strength API remains unchanged for its
+        // original normalized gain transform.
+        self.animate(
+            f64::from((1. - color.blue).clamp(0., 1.)),
+            color,
+            duration_ms,
+        );
+    }
+    fn animate(&self, strength: f64, color: ColorTransform, duration_ms: i64) {
         self.start.set(self.current.get());
-        self.target.set(strength.clamp(0., 1.));
+        self.target.set(strength);
+        self.start_color.set(self.current_color.get());
+        self.target_color.set(color);
         self.start_time.set((self.clock)());
         self.duration_ms.set(duration_ms);
-        if duration_ms > 0 && self.start.get() != self.target.get() {
-            let _ = self.timer.start();
+        if duration_ms > 0 && self.start_color.get() != color && self.timer.start().is_ok() {
             return;
         }
         self.timer.stop();
-        self.current.set(self.target.get());
-        (self.apply)(Self::transform_for(self.current.get()));
+        self.current.set(strength);
+        self.current_color.set(color);
+        (self.apply)(color);
+    }
+    pub(super) fn target_color(&self) -> ColorTransform {
+        self.target_color.get()
+    }
+    pub(super) fn pause_at(&self, requested: ColorTransform) {
+        self.timer.stop();
+        self.current_color.set(requested);
+        self.target_color.set(requested);
+        let strength = f64::from((1. - requested.blue).clamp(0., 1.));
+        self.current.set(strength);
+        self.target.set(strength);
     }
     pub fn strength(&self) -> f64 {
         self.current.get()
@@ -98,10 +131,22 @@ impl NightLight {
         };
         self.current
             .set(self.start.get() + (self.target.get() - self.start.get()) * state);
-        if state >= 1. {
+        let color = if state >= 1. {
             self.current.set(self.target.get());
             self.timer.stop();
-        }
-        (self.apply)(Self::transform_for(self.current.get()));
+            self.target_color.get()
+        } else {
+            let start = self.start_color.get();
+            let target = self.target_color.get();
+            let mix =
+                |a: f32, b: f32| (f64::from(a) + (f64::from(b) - f64::from(a)) * state) as f32;
+            ColorTransform {
+                red: mix(start.red, target.red),
+                green: mix(start.green, target.green),
+                blue: mix(start.blue, target.blue),
+            }
+        };
+        self.current_color.set(color);
+        (self.apply)(color);
     }
 }

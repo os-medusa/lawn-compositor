@@ -28,6 +28,8 @@ pub(crate) mod native_rotation_transition;
 pub mod native_scene_output;
 pub mod native_wake_retry;
 pub mod night_light;
+pub mod night_light_policy;
+mod night_light_temperature;
 pub mod output_frame_binding;
 pub mod recommended_scale;
 mod recovery_intent;
