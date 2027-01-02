@@ -135,7 +135,7 @@ impl ItemObject {
         };
         let serial = if let Some(seat) = self.seat.upgrade() {
             let serial = server.serial_tracker().next_serial(EventType::OtherEvent);
-            if let Some(recipient) = server.recipient(&client.id()) {
+            if let Some(recipient) = server.ordinary_input_recipient(&client) {
                 seat.selection().record_serial(recipient, serial);
                 seat.primary_selection().record_serial(recipient, serial);
             }

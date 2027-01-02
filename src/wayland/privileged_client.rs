@@ -2,7 +2,10 @@
 // Source PrivilegedClients: trust only the explicitly adopted session
 // socketpair, never named socket clients or credentials. Native
 // GlobalDispatch::can_view applies per-global authorization before bind.
-use super::{client_tracker::TrackedClientData, server::Server};
+use super::{
+    client_tracker::{InputEvidenceScope, TrackedClientData},
+    server::Server,
+};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     process::{Pid, PidfdFlags, pidfd_open},
@@ -32,6 +35,17 @@ pub enum ShellComponent {
 pub(crate) enum SupervisedTarget {
     Component(ShellComponent),
     Unified,
+}
+impl SupervisedTarget {
+    fn input_evidence_scope(self) -> InputEvidenceScope {
+        match self {
+            // Preserve the existing separate component source behavior.
+            Self::Component(_) => InputEvidenceScope::Ordinary,
+            // The unified transport never serves ordinary input evidence,
+            // even before admission or after the supervisor lease retires.
+            Self::Unified => InputEvidenceScope::Restricted,
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -283,6 +297,7 @@ impl<S: 'static> SupervisedShellConnections<S> {
                 state: Arc::downgrade(&self.gate.0),
                 kind: Kind::Supervised(target),
             }),
+            target.input_evidence_scope(),
         )?;
         Ok((
             peer,
@@ -403,6 +418,7 @@ impl<S: 'static> PrivilegedClients<S> {
                 state: Arc::downgrade(&self.gate.0),
                 kind: Kind::Shell,
             }),
+            InputEvidenceScope::Ordinary,
         )
     }
     pub fn create_capture_connection(&self) -> io::Result<UnixStream> {
@@ -417,6 +433,7 @@ impl<S: 'static> PrivilegedClients<S> {
                 state: Arc::downgrade(&self.gate.0),
                 kind: Kind::Capture,
             }),
+            InputEvidenceScope::Ordinary,
         )?;
         Ok(peer)
     }
@@ -601,5 +618,26 @@ mod tests {
         assert!(!gate.is_any_supervised_shell(&replacement.client));
         assert!(!gate.is_any_supervised_shell(&panel.client));
         assert!(factory.create(ShellComponent::Dock).is_err());
+    }
+}
+
+#[cfg(test)]
+mod evidence_scope_tests {
+    use super::*;
+
+    #[test]
+    fn existing_unified_native_target_is_never_ordinary_evidence() {
+        assert_eq!(
+            SupervisedTarget::Component(ShellComponent::Dock).input_evidence_scope(),
+            InputEvidenceScope::Ordinary
+        );
+        assert_eq!(
+            SupervisedTarget::Component(ShellComponent::Panel).input_evidence_scope(),
+            InputEvidenceScope::Ordinary
+        );
+        assert_eq!(
+            SupervisedTarget::Unified.input_evidence_scope(),
+            InputEvidenceScope::Restricted
+        );
     }
 }

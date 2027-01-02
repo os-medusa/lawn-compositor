@@ -75,7 +75,12 @@ impl<R: Resource> Wire<R> {
         let server = self.context.server.upgrade()?;
         let resource = self.resource.upgrade().ok()?;
         let client = resource.client()?;
-        (!server.is_client_destroyed(&client.id())).then_some((resource, server, client))
+        // The ordinary pointer/keyboard/touch wire is not a scoped-role
+        // input route. A restricted native owner cannot enter its ordinary
+        // delivery or evidence side effects.
+        server
+            .ordinary_input_evidence(&client)
+            .then_some((resource, server, client))
     }
     pub(super) fn accepts(&self, id: SurfaceId) -> bool {
         self.live()
@@ -87,9 +92,10 @@ impl<R: Resource> Wire<R> {
         client: &Client,
         serial: u32,
     ) {
-        if let (Some(seat), Some(recipient)) =
-            (self.context.seat.upgrade(), server.recipient(&client.id()))
-        {
+        if let (Some(seat), Some(recipient)) = (
+            self.context.seat.upgrade(),
+            server.ordinary_input_recipient(client),
+        ) {
             seat.selection().record_serial(recipient, serial);
         }
     }

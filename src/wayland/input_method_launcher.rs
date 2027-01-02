@@ -1,4 +1,7 @@
-use super::{client_tracker::TrackedClientData, server::Server};
+use super::{
+    client_tracker::{InputEvidenceScope, TrackedClientData},
+    server::Server,
+};
 use crate::core::{main_loop::main_loop, process_environment::child_environment};
 use lawn_toolkit::base::{
     event_loop::EventLoop,
@@ -208,6 +211,7 @@ impl<S: 'static> InputMethodLauncher<S> {
             Arc::new(Connection {
                 gate: Arc::downgrade(&self.gate.0),
             }),
+            InputEvidenceScope::Ordinary,
         ) else {
             return;
         };

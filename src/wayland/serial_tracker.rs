@@ -150,10 +150,13 @@ impl SerialTracker {
     pub fn reset_key_serial(&self) {
         self.key_serial.set(None);
     }
-    fn owner(&self, reference: &ResourceReference) -> Option<ClientId> {
+    fn ordinary_evidence_owner(&self, reference: &ResourceReference) -> Option<ClientId> {
         let handle = reference.backend()?;
         let client = reference.client()?;
-        if !self.clients.owns_backend_client(&handle, &client) {
+        if !self
+            .clients
+            .ordinary_backend_input_evidence(&handle, &client)
+        {
             return None;
         }
         Some(client)
@@ -170,9 +173,10 @@ impl SerialTracker {
     }
     fn record_activation_at<R: Resource>(&self, serial: u32, recipient: &R, now: Instant) {
         let reference = ResourceReference::new(recipient);
-        // Only actual resources from this Display's tracked clients can
-        // authorize; another Display may reuse wire IDs.
-        if !self.active.get() || self.owner(&reference).is_none() {
+        // Only exact, ordinary-evidence resources of this Display's
+        // tracked clients may enter the existing authorization ledger.
+        // A restricted or untracked connection never supplies evidence.
+        if !self.active.get() || self.ordinary_evidence_owner(&reference).is_none() {
             return;
         }
         self.activations.borrow_mut()[serial as usize % MAX_ACTIVATIONS] = Activation {
@@ -189,8 +193,8 @@ impl SerialTracker {
         let entry = &mut activations[serial as usize % MAX_ACTIVATIONS];
         if !self.active.get()
             || entry.serial != serial
-            || !self.clients.owns_client(client)
-            || self.owner(&entry.recipient) != Some(client.id())
+            || !self.clients.ordinary_input_evidence(client)
+            || self.ordinary_evidence_owner(&entry.recipient) != Some(client.id())
             || !entry.time.is_some_and(|time| {
                 now.checked_duration_since(time)
                     .is_some_and(|age| age <= MAX_POPUP_AGE)
@@ -220,8 +224,9 @@ impl SerialTracker {
     ) {
         let device = ResourceReference::new(device);
         let surface = ResourceReference::new(surface);
-        let owner = self.owner(&device);
-        if !self.active.get() || owner.is_none() || self.owner(&surface) != owner {
+        let owner = self.ordinary_evidence_owner(&device);
+        if !self.active.get() || owner.is_none() || self.ordinary_evidence_owner(&surface) != owner
+        {
             return;
         }
         self.interactions.borrow_mut()[serial as usize % MAX_INTERACTIONS] = InteractionEntry {
@@ -283,9 +288,9 @@ impl SerialTracker {
         let entry = &entries[serial as usize % MAX_INTERACTIONS];
         if !self.active.get()
             || entry.serial != serial
-            || !self.clients.owns_client(client)
-            || self.owner(&entry.device) != Some(client.id())
-            || self.owner(&entry.surface) != Some(client.id())
+            || !self.clients.ordinary_input_evidence(client)
+            || self.ordinary_evidence_owner(&entry.device) != Some(client.id())
+            || self.ordinary_evidence_owner(&entry.surface) != Some(client.id())
             || (!for_popup && entry.touch_ended)
         {
             return None;

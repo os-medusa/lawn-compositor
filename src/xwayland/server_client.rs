@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     ipc::local_dispatch::{LocalEndpoint, LocalProxy},
-    wayland::{protocols::ProtocolState, server::Server},
+    wayland::{client_tracker::InputEvidenceScope, protocols::ProtocolState, server::Server},
     wm::window_manager::WindowManager,
 };
 use lawn_toolkit::base::event_loop::EventLoop;
@@ -82,6 +82,7 @@ impl ServerClient {
                 gone: s.gone.clone(),
                 owner: endpoint.proxy(),
             }),
+            InputEvidenceScope::Ordinary,
         )?;
         *s.client.borrow_mut() = Some(client.clone());
         *s.endpoint.borrow_mut() = Some(endpoint);

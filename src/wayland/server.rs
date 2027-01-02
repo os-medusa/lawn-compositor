@@ -10,7 +10,10 @@
 //! Uses Smithay's wayland-rs Display/socket/resource ownership, not a second
 //! compositor, Seat or SHM implementation. The aggregate readiness fd carries
 //! both native Display and listening sockets, just like wl_event_loop_get_fd.
-use super::{client_tracker::ClientTracker, serial_tracker::SerialTracker};
+use super::{
+    client_tracker::{ClientTracker, InputEvidenceScope},
+    serial_tracker::SerialTracker,
+};
 use crate::{
     clipboard::selection::Recipient,
     compositor::sub_surface::{NativeCuBudget, NativeCuSlot},
@@ -294,12 +297,15 @@ impl<S: 'static> Server<S> {
         self.last_error.borrow_mut().take()
     }
     pub fn insert_client(&self, stream: UnixStream) -> io::Result<Client> {
-        self.insert_client_with_data(stream, Arc::new(()))
+        self.insert_client_with_data(stream, Arc::new(()), InputEvidenceScope::Ordinary)
     }
-    pub fn insert_client_with_data(
+    /// The real native insertion owner supplies an immutable disposition.
+    /// No client request or later supervisor promotion can change it.
+    pub(crate) fn insert_client_with_data(
         &self,
         stream: UnixStream,
         data: Arc<dyn ClientData>,
+        input_evidence: InputEvidenceScope,
     ) -> io::Result<Client> {
         if self.closed.get() {
             return Err(io::ErrorKind::NotConnected.into());
@@ -311,7 +317,8 @@ impl<S: 'static> Server<S> {
         let credentials = rustix::net::sockopt::socket_peercred(&stream).ok();
         let client = self.handle().insert_client(
             stream,
-            self.tracker.client_data_with_credentials(data, credentials),
+            self.tracker
+                .client_data_with_credentials(data, credentials, input_evidence),
         )?;
         self.writes
             .borrow_mut()
@@ -566,6 +573,16 @@ impl<S: 'static> Server<S> {
     }
     pub fn recipient(&self, client: &ClientId) -> Option<Recipient> {
         self.tracker.recipient(client)
+    }
+    pub(crate) fn ordinary_input_evidence(&self, client: &Client) -> bool {
+        self.tracker.ordinary_input_evidence(client)
+    }
+    /// Only used to record ordinary selection evidence. Recipient identity
+    /// itself remains unchanged for all existing protocol/lifetime uses.
+    pub(crate) fn ordinary_input_recipient(&self, client: &Client) -> Option<Recipient> {
+        self.ordinary_input_evidence(client)
+            .then(|| self.recipient(&client.id()))
+            .flatten()
     }
     pub fn clients(&self) -> Vec<ClientId> {
         self.tracker.clients()
