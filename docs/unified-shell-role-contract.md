@@ -337,9 +337,13 @@ new launch mode.
 4. **Accept and retire on actual ownership changes.** Reuse the existing
    layer configure/commit and reflow path; only a current mapped
    passive root confirmed through `observe_shell_layer_mapping`
-   may emit the typed association's `accepted`. It grants no authority
-   and is not a frame or input receipt. Subsequent effects and egress
-   still require the exact current association, existing session,
+   may emit the typed association's `accepted`. The publication path
+   must observe a genuinely admitted and applied mapped CU for this
+   exact role lifetime; receipt of a CU or a validation callback is not
+   success, and a rejected, failed or cancelled CU cannot establish
+   acceptance. It grants no authority and is not a frame or input receipt.
+   Subsequent effects and egress still require the exact current
+   association, existing session,
    operation, input and geometry checks. Mark role and children stale before
    any invalidation callback; retirement closes/unmaps the exact layer
    through its existing owner, settles reservations, and makes queued

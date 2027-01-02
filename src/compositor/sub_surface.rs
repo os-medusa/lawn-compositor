@@ -65,12 +65,30 @@ pub struct SubSurfaceEntry {
 pub struct ShellBootstrapFacts {
     pub root: SurfaceId,
     pub has_role: bool,
+    /// No prior received commit, successful role/reservation, or tree association.
+    /// This history is not evidence of an admitted or successfully mapped CU.
+    pub virgin_history: bool,
     pub isolated_tree: bool,
     pub held_commits: usize,
     pub has_contents: bool,
     pub pending_attachment: Option<bool>,
     pub pending_input_empty: Option<bool>,
     pub committed_input_empty: Option<bool>,
+}
+
+/// Restrictive lifetime of one server-prepared passive root. This does
+/// not authorize a role, input, or content publication. The native owner
+/// checks the exact host/session/output and closes its own layer on retirement.
+pub(crate) trait PassiveShellRootOwner {
+    fn current_for_admission(&self) -> bool;
+    fn mark_retired(&self);
+    fn root_destroyed(&self);
+    fn close_layer(&self, tree: &mut SurfaceHierarchy);
+}
+
+enum PassiveShellRoot {
+    Pending(Weak<dyn PassiveShellRootOwner>),
+    Retiring(Weak<dyn PassiveShellRootOwner>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -268,6 +286,11 @@ struct HierarchySurface {
     had_status_role: bool,
     status_leaf_required: bool,
     layer_role_active: bool,
+    commit_received: bool,
+    // Unlike the active role flags, this history never clears on release
+    // or detach. It is consulted only by virgin passive preparation.
+    role_or_tree_used: bool,
+    passive_shell: Option<PassiveShellRoot>,
     auxiliary_role: Option<AuxiliaryRoleKind>,
     auxiliary_users: usize,
     xdg_surface_reserved: bool,
@@ -301,6 +324,9 @@ impl HierarchySurface {
             had_status_role: false,
             status_leaf_required: false,
             layer_role_active: false,
+            commit_received: false,
+            role_or_tree_used: false,
+            passive_shell: None,
             auxiliary_role: None,
             auxiliary_users: 0,
             xdg_surface_reserved: false,
@@ -1074,6 +1100,7 @@ impl SurfaceHierarchy {
                 || s.had_status_role
                 || s.auxiliary_role.is_some()
                 || s.xdg_surface_reserved
+                || s.passive_shell.is_some()
         })
     }
     pub fn reserve_xdg_surface(&mut self, id: SurfaceId) -> bool {
@@ -1084,6 +1111,7 @@ impl SurfaceHierarchy {
             return false;
         };
         s.xdg_surface_reserved = true;
+        s.role_or_tree_used = true;
         true
     }
     pub fn release_xdg_surface(&mut self, id: SurfaceId) {
@@ -1101,12 +1129,14 @@ impl SurfaceHierarchy {
             || s.had_layer_role
             || s.auxiliary_role.is_some()
             || s.has_other_role
+            || s.passive_shell.is_some()
             || s.xdg_role.is_some_and(|old| old != kind)
         {
             return false;
         }
         s.xdg_role = Some(kind);
         s.has_other_role = true;
+        s.role_or_tree_used = true;
         true
     }
     /// Layer-shell has its own permanent role category, never an XDG role.
@@ -1121,12 +1151,14 @@ impl SurfaceHierarchy {
             || s.auxiliary_role.is_some()
             || s.has_other_role
             || s.layer_role_active
+            || matches!(&s.passive_shell, Some(PassiveShellRoot::Retiring(_)))
         {
             return false;
         }
         s.had_layer_role = true;
         s.layer_role_active = true;
         s.has_other_role = true;
+        s.role_or_tree_used = true;
         true
     }
     pub fn release_layer_role(&mut self, id: SurfaceId) {
@@ -1156,6 +1188,7 @@ impl SurfaceHierarchy {
         s.auxiliary_role = Some(kind);
         s.auxiliary_users += 1;
         s.has_other_role = true;
+        s.role_or_tree_used = true;
         true
     }
     /// Return true only when the final active user detached. The permanent
@@ -1182,6 +1215,7 @@ impl SurfaceHierarchy {
     pub fn set_has_other_role(&mut self, id: SurfaceId, value: bool) {
         if let Some(s) = self.surfaces.get_mut(&id) {
             s.has_other_role = value;
+            s.role_or_tree_used |= value;
         }
     }
     /// A status role cannot later be re-used as a client-created subsurface.
@@ -1193,6 +1227,7 @@ impl SurfaceHierarchy {
             return false;
         };
         surface.had_status_role = true;
+        surface.role_or_tree_used = true;
         self.detach_scene_node(id);
         self.update_mapping(id);
         true
@@ -1215,6 +1250,9 @@ impl SurfaceHierarchy {
         parent: SurfaceId,
         managed: bool,
     ) -> Option<SubSurfaceId> {
+        if self.withdraw_passive_shell_pair(child, parent) {
+            return None;
+        }
         if !self.surfaces.get(&child).is_some_and(|s| s.had_status_role) {
             return None;
         }
@@ -1235,6 +1273,9 @@ impl SurfaceHierarchy {
         status: bool,
         managed: bool,
     ) -> Option<SubSurfaceId> {
+        if self.withdraw_passive_shell_pair(child, parent) {
+            return None;
+        }
         if !self.surfaces.contains_key(&child)
             || !self
                 .surfaces
@@ -1272,6 +1313,7 @@ impl SurfaceHierarchy {
         );
         let s = self.surfaces.get_mut(&child).expect("live child");
         s.role = Some(id);
+        s.role_or_tree_used = true;
         if !status {
             s.had_subsurface_role = true;
         }
@@ -1281,6 +1323,9 @@ impl SurfaceHierarchy {
             position: Point::default(),
         };
         let p = self.surfaces.get_mut(&parent).expect("live parent");
+        // Even an uncommitted child association that is immediately
+        // detached prevents this parent from being a virgin Shell root.
+        p.role_or_tree_used = true;
         p.pending_layout.push(entry);
         // Creation is pending parent state; a child commit alone cannot publish it.
         self.detach_scene_node(child);
@@ -1324,6 +1369,15 @@ impl SurfaceHierarchy {
         let Some(mut state) = self.surfaces.remove(&id) else {
             return;
         };
+        let passive_owner = state.passive_shell.take().and_then(|restriction| {
+            match restriction {
+                PassiveShellRoot::Pending(owner) | PassiveShellRoot::Retiring(owner) => owner,
+            }
+            .upgrade()
+        });
+        if let Some(owner) = &passive_owner {
+            owner.mark_retired();
+        }
         self.active_cus.remove(&id);
         // The parent is already absent from the live graph. Convert orphaned
         // SCUs before a destroying observer can enqueue a new DCU.
@@ -1347,6 +1401,9 @@ impl SurfaceHierarchy {
             }
         }
         let Some(mut state) = self.destroying.remove(&id) else {
+            if let Some(owner) = passive_owner {
+                owner.root_destroyed();
+            }
             return;
         };
         let own_role = state.role;
@@ -1400,6 +1457,11 @@ impl SurfaceHierarchy {
             if let Some(parent) = node.with(NodeView::parent).flatten() {
                 parent.with(|parent| parent.remove_child(node));
             }
+        }
+        // Keep the original address available to destruction observers,
+        // then release the exact prepared association only after cleanup.
+        if let Some(owner) = passive_owner {
+            owner.root_destroyed();
         }
         self.schedule_repaint(false);
     }
@@ -2052,7 +2114,29 @@ impl SurfaceHierarchy {
         let Some(s) = self.surfaces.get_mut(&id) else {
             return;
         };
+        if s.passive_shell.is_some()
+            && (!s.layer_role_active
+                || matches!(&s.passive_shell, Some(PassiveShellRoot::Retiring(_))))
+        {
+            self.retire_passive_shell_root(id);
+            return;
+        }
+        s.commit_received = true;
         let state = s.surface.take_commit_request(true);
+        // Reject a captured non-passive request before it can wait on a
+        // fence indefinitely. The final graph admission repeats this check.
+        if s.passive_shell.is_some() {
+            let mut mapped = s.surface.has_contents();
+            let preceding_passive = s.held.iter().all(|cu| {
+                matches!(&cu.request, Request::Commit { state, .. }
+                    if state.passive_shell_input(&mut mapped))
+            });
+            if !preceding_passive || !state.passive_shell_input(&mut mapped) {
+                self.retire_passive_shell_root(id);
+                drop(state);
+                return;
+            }
+        }
         let layout = self.surfaces[&id]
             .pending_layout
             .iter()
@@ -2124,6 +2208,17 @@ impl SurfaceHierarchy {
             return;
         }
         role_state.retain(|(owner, _)| self.has_surface_observer(id, *owner));
+        if let Some(restriction) = &self.surfaces[&id].passive_shell {
+            let current = matches!(restriction, PassiveShellRoot::Pending(owner)
+                if owner.upgrade().is_some_and(|owner| owner.current_for_admission()));
+            if !current {
+                self.retire_passive_shell_root(id);
+                drop(state);
+                drop(role_state);
+                self.apply_ready_queues(cancellation_anchors);
+                return;
+            }
+        }
         let mut anchors = BTreeSet::from([id]);
         if state.wait_failed {
             // Include the reserved CU's historical endpoints before removing
@@ -2359,7 +2454,11 @@ impl SurfaceHierarchy {
             scope
                 .iter()
                 .filter_map(|&id| {
-                    let held = &self.surfaces.get(&id)?.held;
+                    let surface = self.surfaces.get(&id)?;
+                    if surface.passive_shell.is_some() {
+                        return None;
+                    }
+                    let held = &surface.held;
                     let index = usize::from(matches!(held.front()?.request, Request::Cached));
                     let cu = held.get(index)?;
                     if index == 1 {
@@ -2481,8 +2580,7 @@ impl SurfaceHierarchy {
     /// structural dependency selection and active-content publication.
     fn admit_candidate(&mut self, candidate: CuId) -> Result<AdmittedBatch, AdmissionBlocked> {
         let batch = self.dependency_prefixes([candidate]);
-        if batch.0.get(&candidate.surface) != Some(&candidate.sequence)
-            || !self.batch_ready(&batch)
+        if batch.0.get(&candidate.surface) != Some(&candidate.sequence) || !self.batch_ready(&batch)
         {
             return Err(AdmissionBlocked::Waiting);
         }
@@ -2494,9 +2592,63 @@ impl SurfaceHierarchy {
             return Err(AdmissionBlocked::Changed);
         }
         if !valid {
+            if let Some(root) = batch
+                .0
+                .keys()
+                .copied()
+                .find(|id| self.is_passive_shell_root(*id))
+            {
+                self.retire_passive_shell_root(root);
+                return Err(AdmissionBlocked::Changed);
+            }
             return Err(AdmissionBlocked::Rejected);
         }
+        // Recheck the exact captured passive root after every mutable
+        // observer and the dependency recheck, with no callback on success.
+        if let Some(root) = self.invalid_passive_shell_root(&batch) {
+            self.retire_passive_shell_root(root);
+            return Err(AdmissionBlocked::Changed);
+        }
         Ok(AdmittedBatch(batch))
+    }
+
+    fn invalid_passive_shell_root(&self, batch: &CommitPrefixes) -> Option<SurfaceId> {
+        for (&id, &cutoff) in &batch.0 {
+            let Some(s) = self.surfaces.get(&id) else {
+                continue;
+            };
+            let Some(restriction) = &s.passive_shell else {
+                continue;
+            };
+            let PassiveShellRoot::Pending(owner) = restriction else {
+                return Some(id);
+            };
+            if !owner
+                .upgrade()
+                .is_some_and(|owner| owner.current_for_admission())
+                || !s.layer_role_active
+                || !self
+                    .shell_bootstrap_facts(id)
+                    .is_some_and(|facts| facts.isolated_tree)
+                || !s.managed_status_slots.is_empty()
+            {
+                return Some(id);
+            }
+            let mut mapped = s.surface.has_contents();
+            for cu in s.held.iter().take_while(|cu| cu.sequence <= cutoff) {
+                let Request::Commit { state, .. } = &cu.request else {
+                    return Some(id);
+                };
+                if cu.kind != CuKind::Desync
+                    || !cu.children.is_empty()
+                    || !matches!(cu.layout.as_slice(), [CapturedPlacement::Parent])
+                    || !state.passive_shell_input(&mut mapped)
+                {
+                    return Some(id);
+                }
+            }
+        }
+        None
     }
 
     fn prefix_viewport_error(&self, id: SurfaceId, cutoff: u64) -> ViewportError {
@@ -2687,12 +2839,12 @@ impl SurfaceHierarchy {
     /// withhold effects before publishing; the facts grant nothing.
     pub fn shell_bootstrap_facts(&self, id: SurfaceId) -> Option<ShellBootstrapFacts> {
         let state = self.surfaces.get(&id)?;
-        let only_root = |layout: &[SubSurfaceEntry]| {
-            matches!(layout, [entry] if entry.surface == id)
-        };
+        let only_root =
+            |layout: &[SubSurfaceEntry]| matches!(layout, [entry] if entry.surface == id);
         Some(ShellBootstrapFacts {
             root: id,
             has_role: self.has_role(id),
+            virgin_history: !state.commit_received && !state.role_or_tree_used,
             isolated_tree: self.parent_surface(id).is_none()
                 && only_root(&state.pending_layout)
                 && only_root(&state.layout)
@@ -2704,6 +2856,75 @@ impl SurfaceHierarchy {
             committed_input_empty: state.surface.input_region().map(|r| r.is_empty()),
         })
     }
+    /// Install restrictions on a fresh virgin root. The native owner,
+    /// not this marker, admits the supervisor/session and exact output.
+    pub(crate) fn prepare_passive_shell_root(
+        &mut self,
+        id: SurfaceId,
+        owner: &Rc<dyn PassiveShellRootOwner>,
+    ) -> bool {
+        let Some(facts) = self.shell_bootstrap_facts(id) else {
+            return false;
+        };
+        if facts.has_role
+            || !facts.virgin_history
+            || !facts.isolated_tree
+            || facts.held_commits != 0
+            || facts.has_contents
+            || facts.pending_attachment.is_some()
+            || facts.pending_input_empty == Some(false)
+            || facts.committed_input_empty == Some(false)
+        {
+            return false;
+        }
+        let state = self.surfaces.get_mut(&id).expect("live root");
+        if !state.managed_status_slots.is_empty() {
+            return false;
+        }
+        state.role_or_tree_used = true;
+        state.passive_shell = Some(PassiveShellRoot::Pending(Rc::downgrade(owner)));
+        true
+    }
+
+    pub(crate) fn is_passive_shell_root(&self, id: SurfaceId) -> bool {
+        self.surfaces
+            .get(&id)
+            .is_some_and(|s| s.passive_shell.is_some())
+    }
+
+    /// A prepared root never returns to ordinary content admission. The
+    /// original resource keeps its non-reused SurfaceId until wire destroy;
+    /// retire the compositor surface through its existing complete cleanup.
+    pub(crate) fn retire_passive_shell_root(&mut self, id: SurfaceId) -> bool {
+        let Some(state) = self.surfaces.get_mut(&id) else {
+            return false;
+        };
+        let Some(PassiveShellRoot::Pending(owner)) = &state.passive_shell else {
+            return false;
+        };
+        let owner = owner.clone();
+        state.passive_shell = Some(PassiveShellRoot::Retiring(owner.clone()));
+        let owner = owner.upgrade();
+        if let Some(owner) = &owner {
+            owner.mark_retired();
+            owner.close_layer(self);
+        }
+        self.destroy_surface(id);
+        true
+    }
+
+    fn withdraw_passive_shell_pair(&mut self, child: SurfaceId, parent: SurfaceId) -> bool {
+        let child_pending = self.is_passive_shell_root(child);
+        let parent_pending = self.is_passive_shell_root(parent);
+        if child_pending {
+            self.retire_passive_shell_root(child);
+        }
+        if parent_pending && parent != child {
+            self.retire_passive_shell_root(parent);
+        }
+        child_pending || parent_pending
+    }
+
     pub fn hit_test_region(&self, id: SurfaceId) -> Option<&Region> {
         self.surfaces.get(&id).map(|s| &s.hit_test_region)
     }

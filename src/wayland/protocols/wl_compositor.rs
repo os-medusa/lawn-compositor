@@ -48,6 +48,13 @@ impl SurfaceResources {
     fn remove(&self, id: SurfaceId) {
         self.0.borrow_mut().remove(&id);
     }
+    /// Terminal preparation retirement removes only its exact native
+    /// address. The wl_surface's own destructor remains the resource owner.
+    pub(super) fn retire_prepared_root(&self, id: SurfaceId, resource: &wl_surface::WlSurface) {
+        if self.surface_from_resource(resource) == Some(id) {
+            self.remove(id);
+        }
+    }
     pub fn surface_from_resource(&self, resource: &wl_surface::WlSurface) -> Option<SurfaceId> {
         let id = resource.data::<SurfaceData>()?.0?;
         self.0

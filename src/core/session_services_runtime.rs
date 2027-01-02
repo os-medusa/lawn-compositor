@@ -24,7 +24,10 @@ use crate::{
         common::app_launcher::ApplicationLauncher,
         menubar::mpris::{MprisManager, MprisPlayer},
     },
-    wayland::protocols::{global_menu::GlobalMenuRuntime, xdg_activation::XdgActivation},
+    wayland::protocols::{
+        global_menu::GlobalMenuRuntime, layer_shell::PassiveShellSession,
+        xdg_activation::XdgActivation,
+    },
     wm::{quit_all::QuitAll, window_manager::WindowManager},
 };
 use lawn_toolkit::base::{dbus::Connection, event_loop::EventLoop};
@@ -238,6 +241,7 @@ pub struct SessionServicesRuntime {
     external: Rc<ExternalShell>,
     launcher_request: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     global_menu: RefCell<Option<Rc<GlobalMenuRuntime>>>,
+    passive_shell: RefCell<Option<Rc<PassiveShellSession>>>,
     mpris: RefCell<Option<Rc<MprisManager>>>,
     screenshot: RefCell<Option<Rc<dyn Fn(Action)>>>,
     applications: RefCell<Option<Rc<ApplicationsService>>>,
@@ -285,6 +289,7 @@ impl SessionServicesRuntime {
             external: Rc::new(ExternalShell::default()),
             launcher_request: RefCell::new(Some(Default::default())),
             global_menu: Default::default(),
+            passive_shell: Default::default(),
             mpris: Default::default(),
             screenshot: Default::default(),
             applications: Default::default(),
@@ -504,6 +509,12 @@ impl SessionServicesRuntime {
             self.external.set_supervised_connections(
                 wayland.restricted.privileged.supervised_shell_connections(),
             );
+            if let Ok(Some(owner)) = wayland
+                .server
+                .with_state(|state| state.install_passive_shell_session(session))
+            {
+                self.passive_shell.replace(Some(owner));
+            }
             match GlobalMenuRuntime::register(
                 &wayland.server,
                 &self.ev,
@@ -636,6 +647,9 @@ impl SessionServicesRuntime {
         self.launcher.shutdown();
         if let Some(menu) = self.global_menu.take() {
             menu.shutdown();
+        }
+        if let Some(owner) = self.passive_shell.take() {
+            owner.shutdown();
         }
         self.external.stop();
         self.mpris.take();

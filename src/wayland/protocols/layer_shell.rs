@@ -5,6 +5,7 @@
 mod layer_geometry_tests;
 use super::{
     ProtocolState,
+    wl_compositor::SurfaceResources,
     wl_output::{OutputId, OutputRegistry},
     xdg_shell::ParentlessPopupResult,
 };
@@ -13,15 +14,22 @@ use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
         output::OutputTransform,
-        sub_surface::{OutputViewsObserver, ShellBootstrapFacts, SurfaceHierarchy, SurfaceId},
+        sub_surface::{
+            OutputViewsObserver, PassiveShellRootOwner, ShellBootstrapFacts, SurfaceHierarchy,
+            SurfaceId,
+        },
         surface_observer::{InstallRoleState, ObserverId, ReceivedCommit, SurfaceObserver},
     },
     display::{
         display_manager::DisplayManager,
         display_types::{DisplayRotation, LogicalDisplay},
     },
+    session::{
+        session_controller::{SessionController, SessionObserverId},
+        session_state::{SessionObserver, SessionState},
+    },
     wayland::{
-        privileged_client::{PrivilegeGate, ShellComponent},
+        privileged_client::{PrivilegeGate, ShellComponent, UnifiedHostObservation},
         serial_tracker::EventType,
         server::Server,
     },
@@ -237,6 +245,249 @@ impl ShellLayerMappingObservation {
     }
 }
 
+/// Internal restrictive owner of the native non-login session. It
+/// registers no protocol, emits no acceptance and starts no process.
+pub(crate) struct PassiveShellSession {
+    registry: Weak<LayerRegistry>,
+    gate: PrivilegeGate,
+    session: Weak<SessionController>,
+    dispatcher: SurfaceDispatcher,
+    roots: RefCell<Vec<Rc<PassiveShellAssociation>>>,
+    observer: Cell<Option<SessionObserverId>>,
+    stopped: Cell<bool>,
+}
+
+/// One prepared root on the original live supervisor, native output and
+/// session scope. No child service or component operation follows from it.
+pub(super) struct PassiveShellAssociation {
+    owner: Weak<PassiveShellSession>,
+    host: UnifiedHostObservation,
+    lifecycle: u64,
+    component: ShellComponent,
+    resources: SurfaceResources,
+    root: SurfaceId,
+    root_resource: WlWeak<WlSurface>,
+    output_resource: WlWeak<WlOutput>,
+    output: OutputId,
+    layer: RefCell<Weak<LayerSurface>>,
+    layer_bound: Cell<bool>,
+    retired: Cell<bool>,
+    retirement_queued: Cell<bool>,
+}
+
+impl PassiveShellSession {
+    fn install(
+        registry: &Rc<LayerRegistry>,
+        gate: PrivilegeGate,
+        session: &Rc<SessionController>,
+        dispatcher: SurfaceDispatcher,
+    ) -> Rc<Self> {
+        let owner = Rc::new(Self {
+            registry: Rc::downgrade(registry),
+            gate,
+            session: Rc::downgrade(session),
+            dispatcher,
+            roots: Default::default(),
+            observer: Default::default(),
+            stopped: Cell::new(false),
+        });
+        registry.passive_shell.replace(Rc::downgrade(&owner));
+        let observer: Rc<dyn SessionObserver> = owner.clone();
+        owner.observer.set(Some(session.add_observer(&observer)));
+        owner
+    }
+
+    fn root(&self, id: SurfaceId) -> Option<Rc<PassiveShellAssociation>> {
+        self.roots
+            .borrow()
+            .iter()
+            .find(|role| role.root == id)
+            .cloned()
+    }
+
+    fn take_stale(&self) -> Vec<Rc<PassiveShellAssociation>> {
+        let stale: Vec<_> = self
+            .roots
+            .borrow()
+            .iter()
+            .filter(|role| !role.host_current() && !role.retirement_queued.replace(true))
+            .cloned()
+            .collect();
+        // Mark all stale before closing any root can call back into WM.
+        for role in &stale {
+            role.mark_retired();
+        }
+        stale
+    }
+
+    fn retire_stale_in(&self, tree: &mut SurfaceHierarchy) {
+        for role in self.take_stale() {
+            tree.retire_passive_shell_root(role.root);
+        }
+    }
+
+    fn retire_stale(&self) {
+        let stale = self.take_stale();
+        if !stale.is_empty() {
+            self.dispatcher.mutate_when_idle(move |tree| {
+                for role in stale {
+                    tree.retire_passive_shell_root(role.root);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        if self.stopped.replace(true) {
+            return;
+        }
+        if let Some((session, observer)) = self.session.upgrade().zip(self.observer.take()) {
+            session.remove_observer(observer);
+        }
+        self.retire_stale();
+    }
+}
+
+impl Drop for PassiveShellSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl SessionObserver for PassiveShellSession {
+    fn on_session_state_changed(&self, _: SessionState) {
+        self.retire_stale();
+    }
+    fn on_session_sleeping_changed(&self, _: bool) {
+        self.retire_stale();
+    }
+    fn on_session_seat_active_changed(&self, _: bool) {
+        self.retire_stale();
+    }
+    fn on_session_outputs_changed(&self) {
+        self.retire_stale();
+    }
+}
+
+impl PassiveShellAssociation {
+    /// Future typed role-resource withdrawal uses this same terminal owner.
+    /// No prepared object can outlive its original root or be reused.
+    pub(super) fn retire(self: &Rc<Self>) {
+        self.mark_retired();
+        if self.retirement_queued.replace(true) {
+            return;
+        }
+        if let Some(owner) = self.owner.upgrade() {
+            let role = self.clone();
+            owner.dispatcher.mutate_when_idle(move |tree| {
+                tree.retire_passive_shell_root(role.root);
+            });
+        }
+    }
+
+    fn host_current(&self) -> bool {
+        if self.retired.get() {
+            return false;
+        }
+        let Some(owner) = self.owner.upgrade().filter(|owner| !owner.stopped.get()) else {
+            return false;
+        };
+        let Some(session) = owner.session.upgrade() else {
+            return false;
+        };
+        if !session.allows_supervised_shell()
+            || session.last_lifecycle_transition() != self.lifecycle
+        {
+            return false;
+        }
+        let (Ok(root), Ok(output), Some(registry)) = (
+            self.root_resource.upgrade(),
+            self.output_resource.upgrade(),
+            owner.registry.upgrade(),
+        ) else {
+            return false;
+        };
+        let Some(client) = root.client() else {
+            return false;
+        };
+        self.resources.surface_from_resource(&root) == Some(self.root)
+            && self.host.matches(&client)
+            && output.client().is_some_and(|c| c.id() == client.id())
+            && registry.outputs.active_id_from_resource(&output) == Some(self.output)
+    }
+
+    fn permits_layer(&self, output: Option<&WlOutput>, band: LayerBand) -> bool {
+        self.host_current()
+            && !self.layer_bound.get()
+            && band == LayerBand::Top
+            && self
+                .output_resource
+                .upgrade()
+                .ok()
+                .as_ref()
+                .zip(output)
+                .is_some_and(|(expected, actual)| expected.id() == actual.id())
+    }
+
+    fn bind_layer(&self, layer: &Rc<LayerSurface>) {
+        self.layer_bound.set(true);
+        self.layer.replace(Rc::downgrade(layer));
+    }
+
+    fn permits_commit(&self, commit: Commit) -> bool {
+        self.current_for_admission()
+            && !commit.reset
+            && commit.spec.zone == 0
+            && !commit.spec.exclusive_keyboard
+            && match self.component {
+                ShellComponent::Panel => commit.spec.anchors == 13,
+                ShellComponent::Dock => matches!(commit.spec.anchors, 14 | 2 | 7 | 4 | 11 | 8),
+            }
+    }
+}
+
+impl PassiveShellRootOwner for PassiveShellAssociation {
+    fn current_for_admission(&self) -> bool {
+        self.host_current()
+            && self.layer.borrow().upgrade().is_some_and(|layer| {
+                !layer.closed.get()
+                    && layer.is_root(self.root)
+                    && layer.band == LayerBand::Top
+                    && !layer.follows_primary
+                    && layer.output_id.get() == Some(self.output)
+                    && layer
+                        .resource
+                        .upgrade()
+                        .ok()
+                        .and_then(|r| r.client())
+                        .is_some_and(|client| self.host.matches(&client))
+            })
+    }
+
+    fn mark_retired(&self) {
+        self.retired.set(true);
+    }
+
+    fn root_destroyed(&self) {
+        if let Ok(resource) = self.root_resource.upgrade() {
+            self.resources.retire_prepared_root(self.root, &resource);
+        }
+        if let Some(owner) = self.owner.upgrade() {
+            owner
+                .roots
+                .borrow_mut()
+                .retain(|role| role.root != self.root);
+        }
+    }
+
+    fn close_layer(&self, tree: &mut SurfaceHierarchy) {
+        let layer = self.layer.borrow().upgrade();
+        if let Some(layer) = layer {
+            layer.close(tree);
+        }
+    }
+}
+
 pub(super) struct LayerRegistry {
     manager: Weak<WindowManager>,
     server: Weak<Server<ProtocolState>>,
@@ -247,6 +498,7 @@ pub(super) struct LayerRegistry {
     reflowing: Cell<bool>,
     keyboard_owner: Cell<Option<u64>>,
     placement_gate: RefCell<Option<PrivilegeGate>>,
+    passive_shell: RefCell<Weak<PassiveShellSession>>,
     dock_reflow: RefCell<lawn_toolkit::base::signal::Subscription>,
     dock_reflow_pending: Cell<bool>,
     settlement: RefCell<Option<LayerSettlement>>,
@@ -278,6 +530,7 @@ impl LayerRegistry {
             reflowing: Cell::new(false),
             keyboard_owner: Cell::new(None),
             placement_gate: RefCell::new(None),
+            passive_shell: RefCell::default(),
             dock_reflow: RefCell::default(),
             dock_reflow_pending: Cell::new(false),
             settlement: RefCell::default(),
@@ -589,6 +842,10 @@ impl LayerRegistry {
             return;
         }
         let _guard = ReflowGuard(&self.reflowing);
+        let passive_shell = self.passive_shell.borrow().upgrade();
+        if let Some(passive_shell) = passive_shell {
+            passive_shell.retire_stale_in(t);
+        }
         let Some(manager) = self.manager.upgrade() else {
             return;
         };
@@ -653,9 +910,10 @@ impl LayerRegistry {
                 if outputs.iter().any(|o| o.name == name) {
                     entry.had_output.set(true);
                 } else if entry.had_output.get() {
-                    if manager
-                        .display_manager()
-                        .is_some_and(|d| d.applied().is_none())
+                    if entry.passive_shell.is_none()
+                        && manager
+                            .display_manager()
+                            .is_some_and(|d| d.applied().is_none())
                         && entry
                             .output_id
                             .get()
@@ -835,6 +1093,7 @@ pub(super) struct LayerSurface {
     output_id: Cell<Option<OutputId>>,
     had_output: Cell<bool>,
     follows_primary: bool,
+    passive_shell: Option<Weak<PassiveShellAssociation>>,
     handshake: RefCell<Handshake>,
     requested: Cell<Option<Commit>>,
     committed: Cell<Option<Commit>>,
@@ -852,6 +1111,14 @@ pub(super) struct LayerSurface {
     pub(super) status_host_invalidated: lawn_toolkit::base::signal::Signal<()>,
 }
 impl LayerSurface {
+    fn passive_shell_current(&self) -> bool {
+        self.passive_shell.as_ref().is_none_or(|owner| {
+            owner
+                .upgrade()
+                .is_some_and(|owner| owner.current_for_admission())
+        })
+    }
+
     pub(super) fn is_root(&self, surface: SurfaceId) -> bool {
         self.root.get() == Some(surface)
     }
@@ -1047,6 +1314,7 @@ impl LayerSurface {
         follows_primary: bool,
         band: LayerBand,
         resource: &surface::ZwlrLayerSurfaceV1,
+        passive_shell: Option<&Rc<PassiveShellAssociation>>,
     ) -> Option<Rc<Self>> {
         let manager = registry.manager.upgrade()?;
         let dispatcher = manager.surface_dispatcher();
@@ -1067,6 +1335,7 @@ impl LayerSurface {
             output_id: Cell::new(output.as_ref().map(|(_, id)| *id)),
             had_output: Cell::new(output.is_some()),
             follows_primary,
+            passive_shell: passive_shell.map(Rc::downgrade),
             handshake: RefCell::default(),
             requested: Cell::default(),
             committed: Cell::default(),
@@ -1107,6 +1376,9 @@ impl LayerSurface {
         }
     }
     fn configure(&self, hint: Size) {
+        if !self.passive_shell_current() {
+            return;
+        }
         let mut h = self.handshake.borrow_mut();
         if h.generation() != self.committed_generation.get() || !h.needs_configure(hint) {
             return;
@@ -1135,6 +1407,10 @@ impl LayerSurface {
         let Some(root) = self.root.get() else {
             return;
         };
+        if !self.passive_shell_current() {
+            self.close(t);
+            return;
+        }
         let spec = self.spec.get();
         let content = self
             .mapped
@@ -1150,8 +1426,12 @@ impl LayerSurface {
             || bounds.is_empty()
         {
             if self.host.window().is_some() {
-                self.retire_edge_policy();
-                self.host.unmap_layer_host(t);
+                if self.passive_shell.is_some() {
+                    self.close(t);
+                } else {
+                    self.retire_edge_policy();
+                    self.host.unmap_layer_host(t);
+                }
             }
             return;
         }
@@ -1173,6 +1453,10 @@ impl LayerSurface {
                 ..Default::default()
             },
         );
+        if !self.passive_shell_current() {
+            self.close(t);
+            return;
+        }
         let window = if let Some(window) = self.host.window() {
             window
         } else {
@@ -1188,12 +1472,21 @@ impl LayerSurface {
             ) else {
                 return;
             };
+            if !self.passive_shell_current() {
+                manager.destroy_window(t, &window);
+                self.close(t);
+                return;
+            }
             if !self.host.attach_layer_window(t, &window) {
                 manager.destroy_window(t, &window);
                 return;
             }
             window
         };
+        if !self.passive_shell_current() {
+            self.close(t);
+            return;
+        }
         window.set_layer_band(t, self.band);
         window.set_resizable(false);
         if window.bounds() != bounds {
@@ -1221,8 +1514,22 @@ impl LayerSurface {
         }
     }
     fn close(&self, t: &mut SurfaceHierarchy) {
+        // Mark the prepared root terminal before any unmap callback.
+        // The hierarchy calls back into this close once the marker is
+        // Retiring, then destroys the exact compositor surface.
+        if self.passive_shell.is_some()
+            && self
+                .root
+                .get()
+                .is_some_and(|root| t.retire_passive_shell_root(root))
+        {
+            return;
+        }
         if self.closed.replace(true) {
             return;
+        }
+        if let Some(owner) = self.passive_shell.as_ref().and_then(Weak::upgrade) {
+            owner.mark_retired();
         }
         self.release_mapping(t);
         if let Ok(resource) = self.resource.upgrade() {
@@ -1254,7 +1561,15 @@ impl SurfaceObserver for LayerSurface {
         if self.root.get() != Some(id) || self.closed.get() {
             return None;
         }
-        let commit = self.requested.take()?;
+        let commit = self.requested.take();
+        if let Some(restriction) = &self.passive_shell {
+            let owner = restriction.upgrade()?;
+            if !commit.is_some_and(|commit| owner.permits_commit(commit)) {
+                owner.mark_retired();
+                return None;
+            }
+        }
+        let commit = commit?;
         let weak = self.this.clone();
         // Private per-CU mailbox, consumed by the effectful on_commit
         // continuation (not an active scene/WM state mutation).
@@ -1269,6 +1584,12 @@ impl SurfaceObserver for LayerSurface {
     }
     fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
         if self.root.get() != Some(id) || self.closed.get() {
+            return;
+        }
+        // Other publication callbacks can withdraw the session after CU
+        // admission. Never let the resulting stale root reach WM reflow.
+        if !self.passive_shell_current() {
+            t.retire_passive_shell_root(id);
             return;
         }
         let Some(commit) = self.committed.take() else {
@@ -1321,6 +1642,107 @@ impl Drop for LayerSurface {
     }
 }
 impl ProtocolState {
+    /// Install only the actual native ordinary session owner. No role
+    /// manager or factory is advertised by this internal context.
+    pub(crate) fn install_passive_shell_session(
+        &self,
+        session: &Rc<SessionController>,
+    ) -> Option<Rc<PassiveShellSession>> {
+        let mut registries = self.layer_shell_globals.values();
+        let registry = registries.next()?;
+        if registries.next().is_some() || registry.passive_shell.borrow().strong_count() != 0 {
+            return None;
+        }
+        let gate = registry.placement_gate.borrow().clone()?;
+        Some(PassiveShellSession::install(
+            registry,
+            gate,
+            session,
+            self.surfaces.clone(),
+        ))
+    }
+
+    fn passive_shell_association(&self, id: SurfaceId) -> Option<Rc<PassiveShellAssociation>> {
+        let registry = self.layer_shell_globals.values().next()?;
+        let owner = registry.passive_shell.borrow().upgrade()?;
+        owner.root(id)
+    }
+
+    /// An output's individual binding can retire while the logical head
+    /// remains active. Withdraw exact prepared roots on that resource loss.
+    pub(super) fn check_passive_shell_output_lifetimes(&self) {
+        for registry in self.layer_shell_globals.values() {
+            let owner = registry.passive_shell.borrow().upgrade();
+            if let Some(owner) = owner {
+                owner.retire_stale();
+            }
+        }
+    }
+
+    /// Internal restrictive preparation. There is no wire caller in this
+    /// slice; even a successful preparation cannot be accepted or open a
+    /// child service. The actual native client must match a verified
+    /// unified supervisor in the current ordinary session.
+    pub(super) fn prepare_passive_shell_root(
+        &self,
+        client: &Client,
+        component: ShellComponent,
+        root: &WlSurface,
+        output: &WlOutput,
+    ) -> Option<Rc<PassiveShellAssociation>> {
+        let mut registries = self.layer_shell_globals.values();
+        let registry = registries.next()?;
+        if registries.next().is_some() {
+            return None;
+        }
+        let owner = registry.passive_shell.borrow().upgrade()?;
+        let session = owner.session.upgrade()?;
+        if owner.stopped.get() || !session.allows_supervised_shell() {
+            return None;
+        }
+        let host = owner.gate.observe_supervised_unified_host(client)?;
+        let role = self
+            .mutate_surfaces(|tree| {
+                let facts = self.shell_bootstrap_root_facts(tree, root, output)?;
+                if facts.client != client.id()
+                    || owner
+                        .roots
+                        .borrow()
+                        .iter()
+                        .any(|role| role.component == component || role.root == facts.surface.root)
+                {
+                    return None;
+                }
+                let role = Rc::new(PassiveShellAssociation {
+                    owner: Rc::downgrade(&owner),
+                    host,
+                    lifecycle: session.last_lifecycle_transition(),
+                    component,
+                    resources: self.surface_resources.clone(),
+                    root: facts.surface.root,
+                    root_resource: root.downgrade(),
+                    output_resource: output.downgrade(),
+                    output: facts.output,
+                    layer: RefCell::default(),
+                    layer_bound: Cell::new(false),
+                    retired: Cell::new(false),
+                    retirement_queued: Cell::new(false),
+                });
+                let erased: Rc<dyn PassiveShellRootOwner> = role.clone();
+                if !role.host_current() || !tree.prepare_passive_shell_root(role.root, &erased) {
+                    return None;
+                }
+                owner.roots.borrow_mut().push(role.clone());
+                Some(role)
+            })
+            .flatten()?;
+        if !role.host_current() {
+            owner.retire_stale();
+            return None;
+        }
+        Some(role)
+    }
+
     /// Read the actual pending/committed root facts for a future scoped
     /// role preparation or pre-publication guard. Require the *current*
     /// caller's already borrowed hierarchy, avoiding a second borrow or
@@ -1339,7 +1761,9 @@ impl ProtocolState {
         if output_resource.client()?.id() != client {
             return None;
         }
-        let root = self.surface_resources.surface_from_resource(root_resource)?;
+        let root = self
+            .surface_resources
+            .surface_from_resource(root_resource)?;
         let output = self.outputs.active_id_from_resource(output_resource)?;
         Some(ShellBootstrapRootFacts {
             client,
@@ -1363,7 +1787,9 @@ impl ProtocolState {
         if root_resource.client()?.id() != client || output_resource.client()?.id() != client {
             return None;
         }
-        let root = self.surface_resources.surface_from_resource(root_resource)?;
+        let root = self
+            .surface_resources
+            .surface_from_resource(root_resource)?;
         let output = self.outputs.active_id_from_resource(output_resource)?;
         let layer = self.layer_surfaces.get(&layer_resource.id())?;
         let window = layer.current_mapped_window(root)?;
@@ -1501,17 +1927,44 @@ impl Dispatch<shell::ZwlrLayerShellV1, GlobalData> for ProtocolState {
                 );
                 return;
             };
-            if state.surfaces.read(|t| {
-                t.surface(root)
-                    .is_some_and(|s| s.has_contents() || s.has_pending_attached_buffer())
-                    || t.held_commit_count(root) != 0
-            }) {
+            let (prepared, already_constructed) = state.surfaces.read(|t| {
+                (
+                    t.is_passive_shell_root(root),
+                    t.surface(root)
+                        .is_some_and(|s| s.has_contents() || s.has_pending_attached_buffer())
+                        || t.held_commit_count(root) != 0,
+                )
+            });
+            if already_constructed {
+                if prepared {
+                    let _ = state.mutate_surfaces(|t| t.retire_passive_shell_root(root));
+                }
                 resource.post_error(
                     shell::Error::AlreadyConstructed,
                     "surface already has a buffer or held commit",
                 );
                 return;
             }
+            let Some(registry) = state.layer_shell_globals.get(&data.0).cloned() else {
+                if prepared {
+                    let _ = state.mutate_surfaces(|t| t.retire_passive_shell_root(root));
+                }
+                native.closed();
+                return;
+            };
+            let passive_shell = if prepared {
+                let context = registry.passive_shell.borrow().upgrade();
+                let role = context.and_then(|owner| owner.root(root));
+                let Some(role) = role.filter(|role| role.permits_layer(output.as_ref(), band))
+                else {
+                    let _ = state.mutate_surfaces(|t| t.retire_passive_shell_root(root));
+                    native.closed();
+                    return;
+                };
+                Some(role)
+            } else {
+                None
+            };
             let invalid_output = output
                 .as_ref()
                 .is_some_and(|o| state.outputs.active_id_from_resource(o).is_none());
@@ -1522,10 +1975,6 @@ impl Dispatch<shell::ZwlrLayerShellV1, GlobalData> for ProtocolState {
                     .zip(state.outputs.output_name_from_resource(&output))
                     .map(|(id, name)| (name, id))
             });
-            let Some(registry) = state.layer_shell_globals.get(&data.0).cloned() else {
-                native.closed();
-                return;
-            };
             let follows_primary = !invalid_output
                 && output.is_none()
                 && band == LayerBand::Top
@@ -1535,14 +1984,36 @@ impl Dispatch<shell::ZwlrLayerShellV1, GlobalData> for ProtocolState {
                     .as_ref()
                     .is_some_and(|gate| gate.is_supervised_shell(client, ShellComponent::Dock));
             if let Some(Some(binding)) = state.mutate_surfaces(|t| {
-                LayerSurface::new(t, &registry, root, output, follows_primary, band, &native)
+                LayerSurface::new(
+                    t,
+                    &registry,
+                    root,
+                    output,
+                    follows_primary,
+                    band,
+                    &native,
+                    passive_shell.as_ref(),
+                )
             }) {
+                if let Some(role) = &passive_shell {
+                    role.bind_layer(&binding);
+                    if !role.current_for_admission() {
+                        let _ = state.mutate_surfaces(|t| {
+                            t.retire_passive_shell_root(root);
+                            binding.close(t);
+                        });
+                        return;
+                    }
+                }
                 registry.entries.borrow_mut().push(Rc::downgrade(&binding));
                 if invalid_output {
                     let _ = state.mutate_surfaces(|t| binding.close(t));
                 }
                 state.layer_surfaces.insert(native.id(), binding);
             } else {
+                if prepared {
+                    let _ = state.mutate_surfaces(|t| t.retire_passive_shell_root(root));
+                }
                 resource.post_error(shell::Error::Role, "surface already has another role");
             }
         }
@@ -1566,6 +2037,12 @@ impl Dispatch<surface::ZwlrLayerSurfaceV1, ()> for ProtocolState {
         else {
             return;
         };
+        if !binding.passive_shell_current() {
+            if let Some(root) = binding.root.get() {
+                let _ = state.mutate_surfaces(|t| t.retire_passive_shell_root(root));
+            }
+            return;
+        }
         match request {
             surface::Request::SetSize { width, height } => {
                 let mut h = binding.handshake.borrow_mut();
@@ -1618,6 +2095,12 @@ impl Dispatch<surface::ZwlrLayerSurfaceV1, ()> for ProtocolState {
                 }
             }
             surface::Request::GetPopup { popup } => {
+                if binding.passive_shell.is_some() {
+                    if let Some(root) = binding.root.get() {
+                        let _ = state.mutate_surfaces(|t| t.retire_passive_shell_root(root));
+                    }
+                    return;
+                }
                 if !popup.client().is_some_and(|c| c.id() == client.id()) {
                     binding.error(StateError::InvalidState);
                     return;
@@ -1644,7 +2127,17 @@ impl Dispatch<surface::ZwlrLayerSurfaceV1, ()> for ProtocolState {
     }
     fn destroyed(state: &mut Self, _: ClientId, resource: &surface::ZwlrLayerSurfaceV1, _: &()) {
         if let Some(binding) = state.layer_surfaces.remove(&resource.id()) {
-            state.surfaces.mutate_when_idle(move |t| binding.destroy(t));
+            state.surfaces.mutate_when_idle(move |t| {
+                if let Some(root) = binding
+                    .root
+                    .get()
+                    .filter(|root| t.is_passive_shell_root(*root))
+                {
+                    t.retire_passive_shell_root(root);
+                } else {
+                    binding.destroy(t);
+                }
+            });
         }
     }
 }
@@ -1655,13 +2148,23 @@ impl ProtocolState {
             .values()
             .find(|s| s.root.get() == Some(id))
         else {
+            if nonnull && self.passive_shell_association(id).is_some() {
+                let _ = self.mutate_surfaces(|t| t.retire_passive_shell_root(id));
+                return false;
+            }
             return true;
         };
         if binding.closed.get() {
             return false;
         }
         if nonnull && !binding.handshake.borrow().configured() {
+            if let Some(owner) = binding.passive_shell.as_ref().and_then(Weak::upgrade) {
+                owner.mark_retired();
+            }
             binding.error(StateError::InvalidState);
+            if binding.passive_shell.is_some() {
+                let _ = self.mutate_surfaces(|t| t.retire_passive_shell_root(id));
+            }
             return false;
         }
         true
@@ -1672,6 +2175,10 @@ impl ProtocolState {
             .values()
             .find(|s| s.root.get() == Some(id))
         else {
+            if self.passive_shell_association(id).is_some() {
+                let _ = self.mutate_surfaces(|t| t.retire_passive_shell_root(id));
+                return false;
+            }
             return true;
         };
         if binding.closed.get() {
@@ -1683,11 +2190,25 @@ impl ProtocolState {
         let result = binding.handshake.borrow_mut().snapshot(attachment);
         match result {
             Ok(commit) => {
+                if let Some(restriction) = &binding.passive_shell
+                    && !restriction
+                        .upgrade()
+                        .is_some_and(|role| role.permits_commit(commit))
+                {
+                    let _ = self.mutate_surfaces(|t| t.retire_passive_shell_root(id));
+                    return false;
+                }
                 binding.requested.set(Some(commit));
                 true
             }
             Err(err) => {
+                if let Some(owner) = binding.passive_shell.as_ref().and_then(Weak::upgrade) {
+                    owner.mark_retired();
+                }
                 binding.error(err);
+                if binding.passive_shell.is_some() {
+                    let _ = self.mutate_surfaces(|t| t.retire_passive_shell_root(id));
+                }
                 false
             }
         }

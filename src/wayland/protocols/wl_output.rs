@@ -722,6 +722,7 @@ impl Dispatch<wl_output::WlOutput, OutputData> for ProtocolState {
         if let Some(output) = state.outputs.get(data.0) {
             output.bindings.borrow_mut().remove(&resource.id());
         }
+        state.check_passive_shell_output_lifetimes();
     }
 }
 

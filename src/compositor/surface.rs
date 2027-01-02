@@ -180,6 +180,24 @@ impl CommitRequest {
         }
     }
 
+    /// Inspect the captured input and effective attachment, never the
+    /// surface's later mutable pending state. An initial bufferless commit
+    /// may omit its input region; content requires an explicitly empty
+    /// one. A pending prepared mapping cannot be reused after detaching.
+    pub(super) fn passive_shell_input(&self, mapped: &mut bool) -> bool {
+        if let Some(attachment) = &self.state.buffer {
+            let next = !attachment.size.is_empty();
+            if *mapped && !next {
+                return false;
+            }
+            *mapped = next;
+        }
+        match &self.state.basic.input_region {
+            Some(region) => region.is_empty(),
+            None => !*mapped,
+        }
+    }
+
     pub(super) fn fences(&self) -> impl Iterator<Item = std::os::fd::BorrowedFd<'_>> {
         self.fences.iter().flat_map(SyncFence::watch_fds)
     }
