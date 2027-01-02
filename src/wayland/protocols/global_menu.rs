@@ -476,13 +476,60 @@ impl GlobalMenuRuntime {
         if self.stopped.get() || !self.dirty.replace(false) {
             return;
         }
-        let Some(revision) = self.revision.get().checked_add(1) else {
+        let previous_revision = self.revision.get();
+        let Some(revision) = previous_revision.checked_add(1) else {
             self.shutdown();
             return;
         };
+        let lifecycle = self.session.last_lifecycle_transition();
         let (title, window, model) = self.current();
+        let title_valid = title.len() <= MAX_STRING && !title.contains('\0');
         self.update_observed(&model);
-        let snapshot = Snapshot::collect(title, window, model);
+        let snapshot = Snapshot::collect(title, window, model.clone());
+
+        // MenuModel collection and its later close callbacks belong to the
+        // retained model, not necessarily to the still-current publication
+        // owner. Recheck the original binding, source and session before
+        // mutating its opened set and again before any wire egress. An
+        // inactive session may still publish its genuine empty snapshot.
+        let still_current = || {
+            let (title, current_window, current_model) = self.current();
+            let same_model = match (&model, &current_model) {
+                (Some(old), Some(current)) => Rc::ptr_eq(old, current),
+                (None, None) => true,
+                _ => false,
+            };
+            let current_title_valid = title.len() <= MAX_STRING && !title.contains('\0');
+            let same_title =
+                title_valid == current_title_valid && (!title_valid || snapshot.title == title);
+            same_model
+                && same_title
+                && current_window == window
+                && !self.stopped.get()
+                && !self.dirty.get()
+                && self.revision.get() == previous_revision
+                && self.session.last_lifecycle_transition() == lifecycle
+                && self
+                    .resource()
+                    .is_some_and(|current| current.id() == resource.id())
+        };
+        let retry = || {
+            // Do not disturb a replacement binding or a nested publication
+            // that already owns a newer revision. The existing coalescing
+            // queue handles a genuine invalidation of this exact binding.
+            if self.revision.get() == previous_revision
+                && self
+                    .resource()
+                    .is_some_and(|current| current.id() == resource.id())
+            {
+                self.invalidate(false);
+            }
+        };
+        if !still_current() {
+            retry();
+            return;
+        }
+
         // If an opened submenu is removed or becomes inaccessible, close it
         // against its retained source even when the application reused an id.
         let removed = {
@@ -508,6 +555,10 @@ impl GlobalMenuRuntime {
         };
         for (id, old) in removed {
             old.closed(id);
+        }
+        if !still_current() {
+            retry();
+            return;
         }
         resource.begin(
             revision,
