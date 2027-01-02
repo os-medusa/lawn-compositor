@@ -5,6 +5,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import runpy
+import stat
+from types import SimpleNamespace
+from unittest.mock import patch
 import subprocess
 import tempfile
 import unittest
@@ -61,6 +65,20 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("0 matched, 1 unpaired", result.stdout)
         self.assertIn("p95=1.500", result.stdout)
 
+    def test_qualified_latencies_and_gpu_elapsed_are_separate(self):
+        def e(name, cookie, ts):
+            return dict(name=name, ph="i", ts=ts, args=dict(output="1", frame="2", cookie=cookie))
+        demand, presented = "frame.demand_selected", "kms.presented"
+        events = [e(demand,"9",2000),e(presented,"9",5000),e(demand,"10",1000),
+                  e(presented,"11",5000),e(demand,"12",6000),e(presented,"12",2000),
+                  dict(name="gpu.render_elapsed_ns",ph="C",ts=5000,args={"value":1_500_000},
+                       lawn={"output":"1","frame":"2"})]
+        result = self.trace(events)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn("Demand latency: 1 matched, 3 observed",result.stdout)
+        self.assertIn("Latest accepted scheduler demand to qualified presentation: n=1  elapsed ms p50=3.000",result.stdout)
+        self.assertIn("GPU renderer timestamp interval (not busy time): n=1  elapsed ms p50=1.500",result.stdout)
+
     def test_empty_incomplete_and_invalid_trace(self):
         self.assertIn("No measured events", self.trace([]).stdout)
         self.assertNotEqual(self.trace([], -1).returncode, 0)
@@ -69,8 +87,26 @@ class ProfileTest(unittest.TestCase):
         invalid = {"name": "render", "ph": "X", "ts": 0, "args": {"output": "1", "frame": "1"}}
         for dur in (-1, float("nan"), "bogus"):
             self.assertNotEqual(self.trace([dict(invalid, dur=dur)]).returncode, 0)
+        self.assertNotEqual(self.trace([dict(invalid,dur=10)],durationUs=0).returncode,0)
+        self.assertNotEqual(self.trace([dict(invalid,dur=1)]*2,capacity=1).returncode,0)
         invalid["args"]["output"] = 2**54
         self.assertNotEqual(self.trace([dict(invalid, dur=1)]).returncode, 0)
+
+    def test_control_metadata_and_reply_are_bounded(self):
+        functions = runpy.run_path(str(CLI))
+        path = self.root / "lawn-profile-2/control.sock"
+        def info(p):
+            mode = stat.S_IFSOCK | 0o755 if p == path else stat.S_IFDIR | 0o700
+            return SimpleNamespace(st_mode=mode, st_uid=os.getuid())
+        with patch.object(Path,"lstat",info):
+            self.assertEqual(functions["private_control_path"](self.root,2),path)
+        with patch.object(Path,"lstat",lambda _:SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=os.getuid())):
+            with self.assertRaises(ValueError):
+                functions["private_control_path"](self.root,2)
+        self.assertEqual(functions["control_reply"]("OK idle capture-2.json\n"),("idle","capture-2.json"))
+        for response in ("ERR stale\n","OK active ../outside.json\n","OK active\n","OK idle capture-1.json"):
+            with self.assertRaises(ValueError):
+                functions["control_reply"](response)
 
     @unittest.skipIf(os.geteuid() == 0, "CPU profiler intentionally does not run as root")
     def test_cpu_exact_process_and_no_overwrite(self):

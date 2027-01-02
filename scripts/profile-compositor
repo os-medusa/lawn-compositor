@@ -3,13 +3,18 @@
 """Summarize a Lawn frame trace or sample userspace CPU hotspots in a running compositor."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 import json
 import math
 import os
 from pathlib import Path
 import re
+import runpy
 import select
 import shutil
+import socket
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -48,23 +53,31 @@ def summary(path):
     if uint(meta.get("version")) != 1 or not isinstance(trace.get("traceEvents"), list):
         raise ValueError("unsupported trace version or invalid event list")
     dropped = uint(meta.get("dropped"))
-    if meta.get("reason") not in ("duration", "shutdown") or uint(meta.get("capacity")) == 0:
+    capacity = uint(meta.get("capacity"))
+    if meta.get("reason") not in ("duration", "shutdown", "stop") or capacity == 0:
         raise ValueError("missing or invalid completed-capture metadata")
     duration_us = uint(meta.get("durationUs"))
     groups = defaultdict(lambda: (defaultdict(list), Counter(), defaultdict(list)))
     transactions = defaultdict(lambda: defaultdict(lambda: ([], [])))
+    demand_receipts = defaultdict(lambda: defaultdict(lambda: ([], [])))
+    count = 0
     for e in trace["traceEvents"]:
         if not isinstance(e, dict):
             raise ValueError("invalid trace event")
         phase = e.get("ph")
         if phase == "M":  # Perfetto track metadata; not a measured event.
             continue
+        count += 1
+        if count > capacity:
+            raise ValueError("recorded events exceed recorder capacity")
         name, args = e.get("name"), e.get("args", {})
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.:/ -]{1,96}", name):
             raise ValueError("invalid trace event name")
         if not isinstance(args, dict):
             raise ValueError("invalid trace event arguments")
         ts = number(e.get("ts"))
+        if ts > duration_us + 1:
+            raise ValueError("trace timestamp outside capture window")
         # Chrome/Perfetto treats *every* C argument as a counter series.
         # The recorder keeps counter identity outside args for that phase.
         ids = e.get("lawn") if phase == "C" else args
@@ -76,15 +89,28 @@ def summary(path):
             identity(args["cookie"])
         durations, points, counters = groups[output]
         if phase == "X":
-            durations[name].append(number(e.get("dur")))
+            dur = number(e.get("dur"))
+            if ts + dur > duration_us + 1:
+                raise ValueError("span outside capture window")
+            durations[name].append(dur)
         elif phase == "i":
             points[name] += 1
             if name in ("kms.commit_accepted", "kms.modeset_accepted", "kms.flip_dispatched"):
                 cookie = identity(args.get("cookie"))
                 pair = transactions[output][(frame, cookie)]
                 pair[name == "kms.flip_dispatched"].append(ts)
+            if name in ("frame.demand_selected", "kms.presented"):
+                # Older traces may have a presentation point without a cookie.
+                # It is valid point evidence, but not pairable demand latency.
+                if "cookie" in args:
+                    cookie = identity(args["cookie"])
+                    pair = demand_receipts[output][(frame, cookie)]
+                    pair[name == "kms.presented"].append(ts)
         elif phase == "C":
-            counters[name].append(number(args.get("value"), signed=True))
+            value = uint(args.get("value")) if name == "gpu.render_elapsed_ns" else number(args.get("value"), signed=True)
+            if name == "gpu.render_elapsed_ns" and value == 0:
+                raise ValueError("GPU duration must be a positive qualified sample")
+            counters[name].append(value)
         else:
             raise ValueError(f"unsupported event phase for {name}")
     lines = [f"Recorder dropped events: {dropped}" + (" (incomplete trace)" if dropped else "")]
@@ -103,11 +129,18 @@ def summary(path):
                          "unpaired/ambiguous keys (not a dropped-frame count)")
             if delays:
                 durations["KMS accept to flip dispatch (software)"] = delays
+        if output in demand_receipts:
+            rows = demand_receipts[output]
+            delays = [end[0]-start[0] for (frame,cookie),(start,end) in rows.items()
+                      if output and frame and cookie and len(start) == len(end) == 1 and end[0] >= start[0]]
+            lines.append(f"  Demand latency: {len(delays)} matched, "
+                         f"{points['kms.presented']} observed qualified presentation points")
+            if delays:
+                durations["Latest accepted scheduler demand to qualified presentation"] = delays
+        else:
+            lines.append("  Demand latency: no qualified pairs")
         for name, values in sorted(durations.items()):
-            values.sort()
-            p = [values[(len(values)*q + 99)//100 - 1]/1000 for q in (50, 95, 99)]
-            lines.append(f"  {name}: n={len(values)}  elapsed ms p50={p[0]:.3f} "
-                         f"p95={p[1]:.3f} p99={p[2]:.3f}")
+            lines.append(percentiles(name, values, 1000))
         # No fixed-mode sample does not mean the compositor hit every deadline:
         # VRR, idle, direct scanout and missing timing evidence are all possible.
         measured = sum(points[n] for n in ("frame.fixed_measured_on_time",
@@ -119,8 +152,19 @@ def summary(path):
         for name, count in sorted(points.items()):
             lines.append(f"  {name}: {count} observed events")
         for name, values in sorted(counters.items()):
-            lines.append(f"  {name}: n={len(values)}  recorded values min={min(values)} max={max(values)}")
+            if name == "gpu.render_elapsed_ns":
+                lines.append(percentiles("GPU renderer timestamp interval (not busy time)", values, 1_000_000))
+            else:
+                lines.append(f"  {name}: n={len(values)}  recorded values min={min(values)} max={max(values)}")
+        if not counters.get("gpu.render_elapsed_ns"):
+            lines.append("  GPU duration: no qualified timestamp pairs")
     return "\n".join(lines)
+
+
+def percentiles(name, values, divisor):
+    values = sorted(values)
+    p = [values[(len(values)*q + 99)//100 - 1] / divisor for q in (50, 95, 99)]
+    return f"  {name}: n={len(values)}  elapsed ms p50={p[0]:.3f} p95={p[1]:.3f} p99={p[2]:.3f}"
 
 
 def is_target(proc, binary):
@@ -141,31 +185,44 @@ def ordinary_session(proc):
                    for a in args.split(b"\0")[1:] if a.startswith(b"-"))
 
 
-def sample_cpu(binary, chosen, seconds, output, call_graph):
-    if os.geteuid() == 0:
+@contextmanager
+def target_process(binary, chosen):
+    if os.geteuid() == 0 or os.getuid() != os.geteuid():
         raise ValueError("run this as the desktop user, not root")
     if not binary.is_file():
         raise ValueError("compositor executable not found; use --binary for a development build")
-    if os.path.lexists(output):
-        raise ValueError("output already exists; choose a new path")
+    if chosen is not None and chosen <= 0:
+        raise ValueError("expected a positive PID")
     proc = Path("/proc")
     targets = [p for p in ([proc / str(chosen)] if chosen else proc.iterdir())
                if p.name.isdecimal() and is_target(p, binary)]
     if len(targets) != 1:
         raise ValueError("expected one running compositor matching --binary; specify its exact --pid")
-    perf = shutil.which("perf")
-    if not perf:
-        raise ValueError("Linux perf is not installed; frame trace summary does not require it")
     target = targets[0]
-    pid = int(target.name)
-    fd = os.pidfd_open(pid)
+    fd = os.pidfd_open(int(target.name))
     try:
         poll = select.poll()
         poll.register(fd, select.POLLIN)
-        if poll.poll(0) or not is_target(target, binary):
-            raise ValueError("compositor changed before sampling")
-        if not ordinary_session(target):
-            raise ValueError("sampling requires an ordinary desktop, not login/recovery")
+
+        def check():
+            if poll.poll(0) or not is_target(target, binary):
+                raise ValueError("compositor exited or changed")
+            if not ordinary_session(target):
+                raise ValueError("sampling requires an ordinary desktop, not login/recovery")
+        check()
+        yield target, check
+    finally:
+        os.close(fd)
+
+
+def sample_cpu(binary, chosen, seconds, output, call_graph):
+    if os.path.lexists(output):
+        raise ValueError("output already exists; choose a new path")
+    perf = shutil.which("perf")
+    if not perf:
+        raise ValueError("Linux perf is not installed; frame trace summary does not require it")
+    with target_process(binary, chosen) as (target, check):
+        pid = int(target.name)
         with tempfile.TemporaryDirectory(dir=output.parent, prefix=".lawn-perf-") as temp:
             recording = Path(temp) / "sample.data"
             # Keep raw samples local. No stack memory dumps and no inherited child tasks.
@@ -173,8 +230,7 @@ def sample_cpu(binary, chosen, seconds, output, call_graph):
                             "-e", "cpu-clock:u", "-F", "99", "-p", str(pid),
                             *(["--call-graph", "fp"] if call_graph else []),
                             "-o", str(recording), "--", "sleep", str(seconds)], check=True)
-            if poll.poll(0) or not is_target(target, binary) or not ordinary_session(target):
-                raise ValueError("compositor exited or changed; discarded the sample")
+            check()
             # Some kernels return success and only synthesize COMM/MMAP records.
             # Count actual PERF_RECORD_SAMPLE records, not bytes in the header.
             stats = subprocess.run([perf, "report", "--stdio", "--stats", "-i", str(recording)],
@@ -186,10 +242,56 @@ def sample_cpu(binary, chosen, seconds, output, call_graph):
                                  "or use the native frame trace")
             recording.chmod(0o600)
             os.link(recording, output)  # No overwrite, including a concurrent creator.
-    finally:
-        os.close(fd)
     print(f"Saved {int(match[1])} userspace CPU samples: {output}")
 
+
+def private_control_path(runtime, pid):
+    if not runtime.is_absolute():
+        raise ValueError("XDG_RUNTIME_DIR must be an absolute path")
+    directory = runtime / f"lawn-profile-{pid}"
+    control_path = directory / "control.sock"
+    for path, kind in ((runtime, stat.S_ISDIR), (directory, stat.S_ISDIR),
+                       (control_path, stat.S_ISSOCK)):
+        st = path.lstat()
+        # Socket access is gated by both private directory modes; the server
+        # also checks peer credentials. Normal umask may create a 0755 socket.
+        if not kind(st.st_mode) or st.st_uid != os.getuid() or (kind == stat.S_ISDIR and st.st_mode & 0o077):
+            raise ValueError("profiling control path is not private and owned")
+    return control_path
+
+
+def control_reply(reply):
+    if re.fullmatch(r"ERR [a-z_]+\n", reply):
+        raise ValueError("recorder refused command: " + reply.strip()[4:])
+    match = re.fullmatch(r"OK (started|active|stopped|idle)(?: (capture-[1-9][0-9]*\.json))?\n", reply)
+    if not match or (match[1] != "idle" and not match[2]):
+        raise ValueError("invalid recorder reply")
+    return match.groups()
+
+
+def control(binary, chosen, command):
+    with target_process(binary, chosen) as (target, check):
+        control_path = private_control_path(Path(os.environ.get("XDG_RUNTIME_DIR", "")), target.name)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(10)
+            sock.connect(str(control_path))
+            peer = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            pid, uid, _ = struct.unpack("3i", peer)
+            if pid != int(target.name) or uid != os.getuid():
+                raise ValueError("profiling control peer is not the selected compositor")
+            check()
+            sock.sendall(("1 " + command + "\n").encode("ascii"))
+            with sock.makefile("rb") as response:
+                reply = response.readline(256).decode("ascii")
+        state, filename = control_reply(reply)
+        check()
+        print(state + (": " + str(control_path.parent / filename) if filename else ""))
+
+
+def target_options(parser):
+    parser.add_argument("--binary", type=Path, default=Path("/usr/bin/compositor"),
+                        help="exact executable to match (default: %(default)s)")
+    parser.add_argument("--pid", type=int, help="select this matching process if several are running")
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -197,22 +299,52 @@ def main():
     frame = modes.add_parser("summary", help="summarize an existing native frame trace")
     frame.add_argument("trace", type=Path)
     cpu = modes.add_parser("cpu", help="sample the running compositor without restarting it")
-    cpu.add_argument("--binary", type=Path, default=Path("/usr/bin/compositor"),
-                     help="exact executable to match (default: %(default)s)")
-    cpu.add_argument("--pid", type=int, help="select this matching process if several are running")
+    target_options(cpu)
     cpu.add_argument("--seconds", type=int, default=10, help="record 1–300 seconds (default: 10)")
     cpu.add_argument("--call-graph", action="store_true",
                      help="record frame-pointer call chains (build with frame pointers for reliable stacks)")
     cpu.add_argument("--output", type=Path, required=True, help="new, private perf.data output path")
+    live = modes.add_parser("trace", help="control a live opt-in native recorder")
+    target_options(live)
+    action = live.add_subparsers(dest="action", required=True)
+    action.add_parser("status")
+    start = action.add_parser("start")
+    start.add_argument("--seconds", type=int, default=10)
+    stop = action.add_parser("stop")
+    stop.add_argument("generation", type=int, help="exact active capture number from status")
+    diag = modes.add_parser("diagnostics", help="collect process and device telemetry read-only")
+    target_options(diag)
+    diagnostics = runpy.run_path(str(Path(__file__).with_name("profile-diagnostics.py")))
+    diagnostics["add_options"](diag)
+    compare = modes.add_parser("compare", help="compare two diagnostics files")
+    compare.add_argument("before", type=Path)
+    compare.add_argument("after", type=Path)
     args = p.parse_args()
     try:
         if args.mode == "summary":
             print(summary(args.trace))
+        elif args.mode == "diagnostics":
+            with target_process(args.binary, args.pid) as (target, check):
+                diagnostics["record"](args, target, check)
+        elif args.mode == "compare":
+            diagnostics["compare"](args.before, args.after)
+        elif args.mode == "trace":
+            if args.action == "start":
+                if not 1 <= args.seconds <= 120:
+                    raise ValueError("expected --seconds 1–120")
+                command = f"START {args.seconds}"
+            elif args.action == "stop":
+                if not 0 < args.generation < 2**64:
+                    raise ValueError("expected positive capture generation")
+                command = f"STOP {args.generation}"
+            else:
+                command = "STATUS"
+            control(args.binary, args.pid, command)
         else:
             if not 1 <= args.seconds <= 300 or (args.pid is not None and args.pid <= 0):
                 raise ValueError("expected --seconds 1–300 and a positive PID")
             sample_cpu(args.binary, args.pid, args.seconds, args.output, args.call_graph)
-    except (KeyError, OSError, ValueError, OverflowError, subprocess.CalledProcessError) as e:
+    except (KeyError, TypeError, IndexError, ZeroDivisionError, OSError, ValueError, OverflowError, subprocess.CalledProcessError) as e:
         print(f"profile-compositor: {e}", file=sys.stderr)
         return 1
     return 0

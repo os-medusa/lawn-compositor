@@ -69,3 +69,95 @@ mean the trace is incomplete; never infer a missed frame from a missing event.
 For battery comparisons and before/after cumulative scheduling counters, use
 the existing [laptop observation tool](frame-plan-laptop-observation.md).
 Neither frame timings nor CPU samples alone measure power.
+
+### Start and stop a trace in the running session
+
+Enable the private control socket once when starting a **normal** Lawn session.
+For example, from the ordinary user's login VT, only when no session is running:
+
+```sh
+env LAWN_PROFILE_CONTROL=1 /usr/bin/lawn-session
+```
+
+Then, in the desktop, from this checkout:
+
+```sh
+./scripts/profile-compositor trace start --seconds 10
+./scripts/profile-compositor trace status
+# Optional: stop the exact active generation early. For capture-1.json:
+./scripts/profile-compositor trace stop 1
+```
+
+The first command returns the generated path; status reports the active capture
+or last completed capture. At the end, pass the returned JSON path to
+`profile-compositor summary`. Wait for export to complete before opening it.
+No restart is needed between captures. Control is optional, local to the
+selected compositor and stored in its private runtime directory. A regular
+desktop session launched without this option has no control socket. Do not
+combine it with the one-shot LAWN_PROFILE_TRACE environment variables.
+Use `trace --pid PID start ...` if several matching processes are running.
+The tool does not launch or replace the compositor.
+
+To exercise the real local control transport without opening a graphical session,
+run the opt-in regression as the ordinary user on a system that permits Unix sockets:
+
+```sh
+cargo test --locked -p compositor --lib live_transport_restarts_and_retires_exact_capture -- --ignored
+```
+
+The trace summary also reports qualified paired GPU timestamp intervals
+(`gpu.render_elapsed_ns`), not GPU utilization, CPU time or allocations.
+These cover actual rendered drawing work and may include waits/preemption.
+Missing/unsupported timer samples are separate point events, not zero-duration
+frames. Latest accepted scheduler-demand-to-qualified-present timing requires
+the same output, frame and KMS cookie in both observations; it is not keyboard
+or application response latency. Coalesced earlier demand may have waited longer.
+
+### Read-only resource comparison (A/B)
+
+Use the [conditions JSON schema in the existing observation guide](frame-plan-laptop-observation.md#read-only-recording)
+to declare real matched display mode(s), scale, nominal refresh, brightness,
+power profile/source, workload identity and background. Start each workload
+yourself after manually selecting the appropriate compositor build and warming
+up the same workload for at least 60 seconds. No test script changes the
+session, hardware, configuration, power policy or running applications.
+
+```sh
+./scripts/profile-compositor diagnostics --scenario idle --conditions conditions.json --seconds 180 --interval 5 --pss --battery --output before.json
+# Manually switch build, repeat the same workload/conditions and warm-up.
+./scripts/profile-compositor diagnostics --scenario idle --conditions conditions.json --seconds 180 --interval 5 --pss --battery --output after.json
+./scripts/profile-compositor compare before.json after.json
+```
+
+Use the same `--pss` mode for both legs, and omit `--battery` when externally
+powered. Other scenarios: `composited` and `fullscreen`. The output is a bounded,
+owner-only JSON file with exact running executable hash and monotonic samples.
+Each metric states its scope:
+
+- Process CPU: all-thread user/system ticks divided by the actual interval,
+  percent of one core. Context switches: counters of threads observed surviving
+  every sample, not short-lived threads between samples.
+- Process memory: sampled RSS and, optionally, PSS from smaps_rollup. Sampling
+  PSS scans mappings and adds overhead; avoid it during short frame-timing
+  captures. Neither memory measure counts allocations; use a separate allocator
+  profiler if investigating allocation churn.
+- Device-wide GPU busy, VRAM/GTT and actual HWMON cumulative energy where
+  readable. Only devices with DRM descriptors held by the selected compositor
+  are considered; this demonstrates device association, **not** exclusive GPU
+  use by the compositor. Missing hardware counters, unknown device identities,
+  reset/wrapped/unchanged energy are not power estimates. Real energy reports
+  watts of the sensor's domain over its interval, not compositor watts.
+- Frame work: reuses the exact existing WindowDebug1.OutputStats parsing and
+  delta checks; battery: reuses the existing discharging energy_now checking.
+  The latter is whole-system battery discharge. Render rates are not physical
+  FPS and missing counter groups are not zero.
+
+The comparison rejects mismatched declared workload, interval, settings,
+topology/refresh or detected mixed power source. Unreadable actual state is
+explicitly marked unverified, permitting only a descriptive comparison for
+the affected measurement. Values for different GPU devices, measurement
+sources or unavailable metrics are not treated as comparable. Check the sample
+counts and repeat if they differ or the run overran the sampling cadence.
+Observe normal desktop behavior, not login/lock/recovery or while entering
+credentials; if the session changes or sleeps, discard the run. The tool does
+not measure thermal/load drift or prove causation from a single A/B pair.

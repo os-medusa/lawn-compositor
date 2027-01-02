@@ -72,7 +72,7 @@ def bus_call(destination, path, interface, method, *args):
                                     path, interface, method, *args], text=True, timeout=10)
 
 
-def owner_identity():
+def owner_identity(expected_pid=None):
     # Pin one exact running compositor service owner. PID/unique bus name are
     # ephemeral private checks only, not written to evidence. Read its running
     # executable hash as the same ordinary user; never inspect its arguments.
@@ -80,6 +80,7 @@ def owner_identity():
     require(len(owner) == 2 and owner[0] == "s" and owner[1].startswith(":"), "no exact service owner")
     pid = shlex.split(bus_call(BUS, BUS_OBJECT, BUS, "GetConnectionUnixProcessID", "s", owner[1]))
     require(len(pid) == 2 and pid[0] == "u" and pid[1].isascii() and pid[1].isdecimal(), "no exact service process")
+    require(expected_pid is None or int(pid[1]) == expected_pid, "service is not the selected compositor")
     return owner[1], pid[1], digest(f"/proc/{int(pid[1])}/exe")
 
 
@@ -220,23 +221,47 @@ def integer_file(path):
     return int(value)
 
 
+def system_supplies(root):
+    for entry in sorted(root.iterdir()):
+        kind = (entry / "type").read_text().strip()
+        # Device-scoped UCSI/peripheral power does not describe system input.
+        scope = entry / "scope"
+        if scope.is_file() and scope.read_text().strip() == "Device":
+            continue
+        if kind == "Battery" and (entry / "present").is_file() and integer_file(entry / "present") == 0:
+            continue
+        yield entry, kind
+
+
+def observed_power_source(root=Path("/sys/class/power_supply")):
+    """External supply presence and system battery status, not estimated watts."""
+    online, statuses = [], []
+    try:
+        for entry, kind in system_supplies(root):
+            if kind == "Battery":
+                statuses.append((entry / "status").read_text().strip())
+            elif (entry / "online").is_file():
+                online.append(integer_file(entry / "online"))
+        if any(v not in (0, 1) for v in online):
+            return None
+        if 1 in online:
+            if "Discharging" in statuses:
+                return "mixed"
+            return "AC"
+        if statuses and all(v == "Discharging" for v in statuses):
+            return "battery"
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def battery_sample(root=Path("/sys/class/power_supply"), stamp=None):
     """Only real energy_now in micro-watt-hours, never charge or GPU busy proxies."""
     result = {"monotonic_ns": time.monotonic_ns() if stamp is None else stamp, "batteries": {}}
-    for entry in sorted(root.iterdir()):
-        kind = (entry / "type").read_text().strip()
-        # UCSI connector source roles and peripheral batteries marked Device
-        # describe that device, not the system's supplying/discharging path.
-        # Missing or unknown scope is NOT proof that an online supply can
-        # be ignored. Keep the existing system-wide fail-closed checks.
-        scope=entry/"scope"
-        if scope.is_file() and scope.read_text().strip()=="Device":
-            continue
+    for entry, kind in system_supplies(root):
         if kind != "Battery":
             if (entry / "online").is_file():
                 require(integer_file(entry / "online") == 0, "external power supply online")
-            continue
-        if (entry / "present").is_file() and integer_file(entry / "present") == 0:
             continue
         require((entry / "status").read_text().strip() == "Discharging", "battery not discharging")
         energy = integer_file(entry / "energy_now")
