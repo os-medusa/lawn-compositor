@@ -189,7 +189,7 @@ impl PanelAppearanceRuntime {
         let resource = init.init(id, ());
         let child_id = resource.id();
         let runtime = Rc::downgrade(self);
-        let retirement = role.on_panel_appearance_retired(move |()| {
+        let retirement = role.on_role_retired(move |()| {
             if let Some(runtime) = runtime.upgrade() {
                 runtime.remove_scoped(&child_id);
             }

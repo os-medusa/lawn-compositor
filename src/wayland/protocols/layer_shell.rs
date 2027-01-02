@@ -279,9 +279,9 @@ pub(super) struct PassiveShellAssociation {
     layer_bound: Cell<bool>,
     applied_passive: Cell<Option<Commit>>,
     accepted: Cell<bool>,
-    // A scoped appearance child must not follow the same layer through a remap.
-    accepted_panel_window: RefCell<Weak<Window>>,
-    panel_appearance_retired: Signal<()>,
+    // Scoped children must not follow the same layer through a remap.
+    accepted_window: RefCell<Weak<Window>>,
+    role_retired: Signal<()>,
     retired: Cell<bool>,
     retirement_queued: Cell<bool>,
 }
@@ -508,11 +508,8 @@ impl PassiveShellAssociation {
         }
     }
 
-    pub(super) fn on_panel_appearance_retired(
-        &self,
-        callback: impl Fn(()) + 'static,
-    ) -> Subscription {
-        self.panel_appearance_retired.connect(callback)
+    pub(super) fn on_role_retired(&self, callback: impl Fn(()) + 'static) -> Subscription {
+        self.role_retired.connect(callback)
     }
 
     pub(super) fn panel_appearance_geometry(&self) -> Option<LayerGeometryObservation> {
@@ -543,7 +540,7 @@ impl PassiveShellAssociation {
         let layer = self.layer.borrow().upgrade()?;
         let window = layer.current_mapped_window(self.root)?;
         let spec = layer.spec.get();
-        if !Rc::ptr_eq(&window, &self.accepted_panel_window.borrow().upgrade()?)
+        if !Rc::ptr_eq(&window, &self.accepted_window.borrow().upgrade()?)
             || spec.zone != 0
             || spec.exclusive_keyboard
             || spec.anchors != 13
@@ -551,6 +548,49 @@ impl PassiveShellAssociation {
             return None;
         }
         Some((self.output, registry.manager.upgrade()?))
+    }
+
+    /// Dock metadata uses the same accepted mapping and actual WM/session
+    /// owner as the canonical list runtime. It is not a task or capture grant.
+    pub(super) fn dock_inventory_current(
+        &self,
+        client: &Client,
+        session: &Rc<SessionController>,
+        windows: &Rc<WindowManager>,
+    ) -> bool {
+        if !self.accepted.get()
+            || self.component != ShellComponent::Dock
+            || !self.wire.live(client)
+            || !self.current_for_admission()
+        {
+            return false;
+        }
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        if !owner
+            .session
+            .upgrade()
+            .is_some_and(|actual| Rc::ptr_eq(&actual, session))
+            || !owner
+                .registry
+                .upgrade()
+                .and_then(|registry| registry.manager.upgrade())
+                .is_some_and(|actual| Rc::ptr_eq(&actual, windows))
+        {
+            return false;
+        }
+        let Some(layer) = self.layer.borrow().upgrade() else {
+            return false;
+        };
+        let spec = layer.spec.get();
+        layer
+            .current_mapped_window(self.root)
+            .zip(self.accepted_window.borrow().upgrade())
+            .is_some_and(|(mapped, accepted)| Rc::ptr_eq(&mapped, &accepted))
+            && spec.zone == 0
+            && !spec.exclusive_keyboard
+            && matches!(spec.anchors, 14 | 2 | 7 | 4 | 11 | 8)
     }
 
     fn host_current(&self) -> bool {
@@ -616,7 +656,15 @@ impl PassiveShellAssociation {
         self.layer
             .borrow()
             .upgrade()
-            .is_some_and(|layer| layer.current_mapped_window(self.root).is_some())
+            .and_then(|layer| layer.current_mapped_window(self.root))
+            .is_some_and(|mapped| {
+                !self.accepted.get()
+                    || self
+                        .accepted_window
+                        .borrow()
+                        .upgrade()
+                        .is_some_and(|accepted| Rc::ptr_eq(&mapped, &accepted))
+            })
     }
 
     /// Only the existing applied-CU continuation can write this witness.
@@ -655,12 +703,10 @@ impl PassiveShellAssociation {
         {
             return;
         }
-        if self.component == ShellComponent::Panel {
-            let Some(window) = layer.current_mapped_window(self.root) else {
-                return;
-            };
-            self.accepted_panel_window.replace(Rc::downgrade(&window));
-        }
+        let Some(window) = layer.current_mapped_window(self.root) else {
+            return;
+        };
+        self.accepted_window.replace(Rc::downgrade(&window));
         self.applied_passive.take();
         self.accepted.set(true);
         self.wire.accepted();
@@ -696,14 +742,14 @@ impl PassiveShellRootOwner for PassiveShellAssociation {
                         .and_then(|r| r.client())
                         .zip(self.root_resource.upgrade().ok().and_then(|r| r.client()))
                         .is_some_and(|(layer, root)| layer.id() == root.id())
-                    && (!self.accepted.get() || layer.current_mapped_window(self.root).is_some())
+                    && (!self.accepted.get() || self.mapped_current())
             })
     }
 
     fn mark_retired(&self) {
         self.applied_passive.take();
         if !self.retired.replace(true) {
-            self.panel_appearance_retired.emit(());
+            self.role_retired.emit(());
             self.wire.revoked();
         }
     }
@@ -1966,6 +2012,15 @@ impl ProtocolState {
             .cloned()
     }
 
+    pub(super) fn dock_inventory_role(&self, id: &ObjectId) -> Option<Rc<PassiveShellAssociation>> {
+        self.passive_shell_owner()?
+            .roots
+            .borrow()
+            .iter()
+            .find(|role| role.component == ShellComponent::Dock && role.wire.id() == *id)
+            .cloned()
+    }
+
     pub(super) fn retire_passive_shell_role(&self, id: &ObjectId, component: ShellComponent) {
         if let Some(owner) = self.passive_shell_owner() {
             owner.retire_role(id, component);
@@ -2036,8 +2091,8 @@ impl ProtocolState {
                 layer_bound: Cell::new(false),
                 applied_passive: Cell::new(None),
                 accepted: Cell::new(false),
-                accepted_panel_window: Default::default(),
-                panel_appearance_retired: Default::default(),
+                accepted_window: Default::default(),
+                role_retired: Default::default(),
                 retired: Cell::new(false),
                 retirement_queued: Cell::new(false),
             });

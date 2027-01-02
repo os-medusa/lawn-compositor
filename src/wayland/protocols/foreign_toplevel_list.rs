@@ -1,4 +1,4 @@
-use super::ProtocolState;
+use super::{ProtocolState, layer_shell::PassiveShellAssociation};
 #[path = "dock_preview.rs"]
 mod dock_preview;
 #[path = "toplevel_task.rs"]
@@ -17,6 +17,7 @@ use crate::{
         window_observer::WindowObserver,
     },
 };
+pub(crate) use dock_preview::wire as dock_preview_protocol;
 use lawn_toolkit::base::{geometry::Rect, signal::Subscription};
 use std::{
     cell::{Cell, RefCell},
@@ -27,7 +28,6 @@ use std::{
 };
 use tasks::TaskRuntime;
 pub use tasks::task_protocol;
-pub(crate) use dock_preview::wire as dock_preview_protocol;
 use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
     ext_foreign_toplevel_handle_v1 as handle, ext_foreign_toplevel_list_v1 as list,
 };
@@ -45,13 +45,20 @@ pub struct GlobalData {
 struct ClientBinding {
     resource: WlWeak<list::ExtForeignToplevelListV1>,
     stopped: Cell<bool>,
+    // A scoped Dock list is not a legacy Dock or capture binding.
+    scope: Option<ScopedDockList>,
 }
-// The issued handle keeps the exact list identity that announced it. This
-// does not change handle lifetime or the canonical owner lookup used by
-// existing task actions/capture/preview; it is roster observation lineage.
+struct ScopedDockList {
+    role: Weak<PassiveShellAssociation>,
+    _retirement: Subscription,
+}
+// The issued handle keeps the exact list identity that announced it.
+// Scoped metadata handles terminate with that list and never resolve
+// to capture. Legacy task/preview/list lineage remains unchanged.
 struct AnnouncedHandle {
     resource: WlWeak<handle::ExtForeignToplevelHandleV1>,
     list_id: ObjectId,
+    scoped: bool,
 }
 struct Entry {
     window: Weak<Window>,
@@ -111,25 +118,204 @@ impl ForeignToplevelList {
     }
     fn allowed_entry(&self, c: &Client, e: &Entry) -> bool {
         if self.tasks.granted(c) {
-            self.dock_authorized(c)
-                && e.dock_listed.get()
-                && e.window
-                    .upgrade()
-                    .is_some_and(|w| !tasks::protected_family(&w))
+            self.dock_authorized(c) && Self::dock_entry(e)
         } else {
             self.capture_authorized(c) && e.listed.get()
         }
     }
+    fn scoped_role_current(&self, client: &Client, role: &PassiveShellAssociation) -> bool {
+        if self.global.borrow().is_none() || !self.tasks.enabled() {
+            return false;
+        }
+        let Some(manager) = self.manager.upgrade() else {
+            return false;
+        };
+        let session = self
+            .session
+            .borrow()
+            .as_ref()
+            .map(|(session, _)| session.clone());
+        session.is_some_and(|session| role.dock_inventory_current(client, &session, &manager))
+    }
+
+    fn scoped_binding_current(&self, binding: &ClientBinding, client: &Client) -> bool {
+        !binding.stopped.get()
+            && binding
+                .resource
+                .upgrade()
+                .ok()
+                .and_then(|resource| resource.client())
+                .is_some_and(|actual| actual.id() == client.id())
+            && binding
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.role.upgrade())
+                .is_some_and(|role| self.scoped_role_current(client, &role))
+    }
+
+    fn binding_is_dock(&self, binding: &ClientBinding, client: &Client) -> bool {
+        binding.scope.is_some() || self.tasks.granted(client)
+    }
+
+    fn dock_entry(e: &Entry) -> bool {
+        e.dock_listed.get()
+            && e.window
+                .upgrade()
+                .is_some_and(|w| !tasks::protected_family(&w))
+    }
+
+    fn scoped_entry(e: &Entry) -> bool {
+        Self::dock_entry(e) && e.window.upgrade().is_some_and(|w| !w.is_retired())
+    }
+
+    fn admitted_binding_entry(
+        &self,
+        binding: &ClientBinding,
+        client: &Client,
+        entry: &Entry,
+    ) -> bool {
+        if binding.scope.is_some() {
+            self.scoped_binding_current(binding, client) && Self::scoped_entry(entry)
+        } else {
+            self.allowed_entry(client, entry)
+        }
+    }
+
+    fn admitted_scoped_handle(&self, list_id: &ObjectId, client: &Client, entry: &Entry) -> bool {
+        let binding = self.clients.borrow().get(list_id).cloned();
+        binding.is_some_and(|binding| {
+            binding.scope.is_some()
+                && self.scoped_binding_current(&binding, client)
+                && Self::scoped_entry(entry)
+        })
+    }
+
+    /// Withdraw the entire scoped lineage before notifying its peer. The
+    /// original capture list and ordinary Dock resources are not affected.
+    fn retire_scoped_list(&self, list_id: &ObjectId, notify_finished: bool) {
+        let binding = self
+            .clients
+            .borrow()
+            .get(list_id)
+            .filter(|binding| binding.scope.is_some())
+            .cloned();
+        let Some(binding) = binding else { return };
+        let first = !binding.stopped.replace(true);
+        self.clients.borrow_mut().remove(list_id);
+        let entries: Vec<_> = self.entries.borrow().values().cloned().collect();
+        let mut handles = Vec::new();
+        for entry in entries {
+            entry.handles.borrow_mut().retain(|issued| {
+                if issued.scoped && issued.list_id == *list_id {
+                    self.handles.borrow_mut().remove(&issued.resource.id());
+                    if let Ok(resource) = issued.resource.upgrade() {
+                        handles.push(resource);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for handle in handles {
+            self.previews.close_handle(&handle.id());
+            self.tasks.close_handle(&handle.id());
+            handle.closed();
+        }
+        if first
+            && notify_finished
+            && let Ok(list) = binding.resource.upgrade()
+        {
+            list.finished();
+        }
+    }
+
+    fn refresh_scoped_lists(&self) {
+        let bindings: Vec<_> = self
+            .clients
+            .borrow()
+            .iter()
+            .filter(|(_, binding)| binding.scope.is_some())
+            .map(|(id, binding)| (id.clone(), binding.clone()))
+            .collect();
+        for (id, binding) in bindings {
+            if !binding
+                .resource
+                .upgrade()
+                .ok()
+                .and_then(|r| r.client())
+                .is_some_and(|client| self.scoped_binding_current(&binding, &client))
+            {
+                self.retire_scoped_list(&id, true);
+            }
+        }
+    }
+
+    fn can_attach_scoped_list(&self, client: &Client, role: &Rc<PassiveShellAssociation>) -> bool {
+        self.scoped_role_current(client, role)
+            && !self.clients.borrow().values().any(|binding| {
+                binding
+                    .scope
+                    .as_ref()
+                    .and_then(|scope| scope.role.upgrade())
+                    .is_some_and(|existing| Rc::ptr_eq(role, &existing))
+            })
+    }
+
+    fn attach_scoped_list(
+        &self,
+        client: &Client,
+        resource: &list::ExtForeignToplevelListV1,
+        role: &Rc<PassiveShellAssociation>,
+    ) {
+        self.refresh_scoped_lists();
+        if !self.can_attach_scoped_list(client, role) {
+            resource.finished();
+            return;
+        }
+        let weak = self.this.clone();
+        let id = resource.id();
+        let list_id = id.clone();
+        let retirement = role.on_role_retired(move |()| {
+            if let Some(owner) = weak.upgrade() {
+                owner.retire_scoped_list(&list_id, true);
+            }
+        });
+        let binding = Rc::new(ClientBinding {
+            resource: resource.downgrade(),
+            stopped: Cell::new(false),
+            scope: Some(ScopedDockList {
+                role: Rc::downgrade(role),
+                _retirement: retirement,
+            }),
+        });
+        self.clients.borrow_mut().insert(id, binding.clone());
+        let entries: Vec<_> = self
+            .entries
+            .borrow()
+            .values()
+            .filter(|entry| entry.dock_listed.get())
+            .cloned()
+            .collect();
+        for entry in entries {
+            self.announce(&binding, &entry);
+        }
+    }
+
     /// Stop existing subscriptions as soon as the owner learns a grant is
     /// revoked, rather than relying on a client to destroy its resources.
     pub fn refresh_authorization(&self) {
         self.tasks.refresh(self);
         self.previews.revoke_unauthorized(self);
+        self.refresh_scoped_lists();
         self.revoke_matching(|client| !self.authorized(client));
     }
     fn revoke_matching(&self, revoked: impl Fn(&Client) -> bool) {
         let clients: Vec<_> = self.clients.borrow().values().cloned().collect();
         for binding in clients {
+            if binding.scope.is_some() {
+                continue;
+            }
             if let Ok(resource) = binding.resource.upgrade() {
                 if resource.client().is_some_and(|client| revoked(&client)) {
                     if !binding.stopped.replace(true) {
@@ -141,6 +327,9 @@ impl ForeignToplevelList {
         let entries: Vec<_> = self.entries.borrow().values().cloned().collect();
         for entry in entries {
             entry.handles.borrow_mut().retain(|issued| {
+                if issued.scoped {
+                    return true;
+                }
                 if let Ok(resource) = issued.resource.upgrade() {
                     if resource.client().is_some_and(|client| revoked(&client)) {
                         self.handles.borrow_mut().remove(&resource.id());
@@ -218,7 +407,7 @@ impl ForeignToplevelList {
                 .ok()
                 .and_then(|r| r.client())
                 .is_some_and(|client| {
-                    if self.tasks.granted(&client) {
+                    if self.binding_is_dock(&c, &client) {
                         dock_added
                     } else {
                         capture_added
@@ -260,7 +449,7 @@ impl ForeignToplevelList {
                     .upgrade()
                     .ok()
                     .and_then(|r| r.client())
-                    .is_some_and(|client| self.tasks.granted(&client))
+                    .is_some_and(|client| self.binding_is_dock(&c, &client))
                 {
                     self.announce(&c, &e);
                 }
@@ -270,7 +459,7 @@ impl ForeignToplevelList {
                 let Ok(r) = issued.resource.upgrade() else {
                     return false;
                 };
-                if r.client().is_some_and(|c| self.tasks.granted(&c)) {
+                if issued.scoped || r.client().is_some_and(|c| self.tasks.granted(&c)) {
                     self.handles.borrow_mut().remove(&r.id());
                     self.previews.close_handle(&r.id());
                     self.tasks.close_handle(&r.id());
@@ -317,11 +506,24 @@ impl ForeignToplevelList {
         let Some(client) = list.client() else {
             return;
         };
-        if !self.authorized(&client) {
+        let authorized = if c.scope.is_some() {
+            self.scoped_binding_current(c, &client)
+        } else {
+            self.authorized(&client)
+        };
+        if !authorized {
             self.refresh_authorization();
             return;
         }
-        if !self.allowed_entry(&client, e) || server.is_client_destroyed(&client.id()) {
+        if !self.admitted_binding_entry(c, &client, e) || server.is_client_destroyed(&client.id()) {
+            return;
+        }
+        if c.scope.is_some()
+            && e.handles
+                .borrow()
+                .iter()
+                .any(|issued| issued.list_id == list.id())
+        {
             return;
         }
         let Ok(r) = client
@@ -336,6 +538,7 @@ impl ForeignToplevelList {
         e.handles.borrow_mut().push(AnnouncedHandle {
             resource: r.downgrade(),
             list_id: list.id(),
+            scoped: c.scope.is_some(),
         });
         self.handles.borrow_mut().insert(r.id(), Rc::downgrade(e));
         list.toplevel(&r);
@@ -423,11 +626,17 @@ impl ForeignToplevelList {
         {
             return None;
         }
-        self.handles
+        let entry = self.handles.borrow().get(&r.id())?.upgrade()?;
+        // Scoped Dock metadata must never resolve to a pixel source.
+        if !entry
+            .handles
             .borrow()
-            .get(&r.id())?
-            .upgrade()
-            .map(|e| e.source.clone())
+            .iter()
+            .any(|issued| !issued.scoped && issued.resource.id() == r.id())
+        {
+            return None;
+        }
+        Some(entry.source.clone())
     }
     pub fn bound_list_count(&self) -> usize {
         self.clients.borrow().len()
@@ -439,6 +648,7 @@ impl ForeignToplevelList {
         let Some(global) = self.global.borrow_mut().take() else {
             return;
         };
+        self.refresh_scoped_lists();
         self.previews.stop(self);
         self.tasks.shutdown(self);
         self.output_visibility.borrow_mut().take();
@@ -474,13 +684,22 @@ impl ForeignToplevelList {
             .handles
             .borrow()
             .iter()
-            .filter_map(|issued| issued.resource.upgrade().ok())
+            .filter_map(|issued| {
+                Some((
+                    issued.resource.upgrade().ok()?,
+                    issued.list_id.clone(),
+                    issued.scoped,
+                ))
+            })
             .collect();
-        for r in handles {
-            if !r
-                .client()
-                .is_some_and(|client| self.allowed_entry(&client, &e))
-            {
+        for (r, list_id, scoped) in handles {
+            if !r.client().is_some_and(|client| {
+                if scoped {
+                    self.admitted_scoped_handle(&list_id, &client, &e)
+                } else {
+                    self.allowed_entry(&client, &e)
+                }
+            }) {
                 continue;
             }
             if title {
@@ -511,6 +730,7 @@ impl crate::session::session_state::SessionObserver for ForeignToplevelList {
         crate::scene::preview_privacy::invalidate();
         self.previews.clear();
         self.tasks.session_transition(self);
+        self.refresh_scoped_lists();
         if state.is_blocked() {
             self.revoke_matching(|_| true);
         } else {
@@ -735,6 +955,35 @@ pub fn create_foreign_toplevel_list_with_tasks(
     })?;
     Ok((global, binding))
 }
+impl ProtocolState {
+    // Reuse the actual singular native list runtime. A capability on a
+    // different server/session/WM or an ambiguous inventory is unavailable.
+    pub(super) fn bind_scoped_dock_list(
+        &mut self,
+        client: &Client,
+        role_id: &ObjectId,
+        new: New<list::ExtForeignToplevelListV1>,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        let candidate = self.dock_inventory_role(role_id).and_then(|role| {
+            let mut owners = self
+                .foreign_toplevel_lists
+                .values()
+                .filter_map(Weak::upgrade)
+                .filter(|owner| owner.scoped_role_current(client, &role));
+            let owner = owners.next()?;
+            owners.next().is_none().then_some((owner, role))
+        });
+        let id = candidate.as_ref().map_or(0, |(owner, _)| owner.id);
+        let resource = init.init(new, id);
+        if let Some((owner, role)) = candidate {
+            owner.attach_scoped_list(client, &resource, &role);
+        } else {
+            resource.finished();
+        }
+    }
+}
+
 impl GlobalDispatch<list::ExtForeignToplevelListV1, GlobalData> for ProtocolState {
     fn can_view(client: Client, data: &GlobalData) -> bool {
         (data.authorize)(&client)
@@ -772,6 +1021,7 @@ impl GlobalDispatch<list::ExtForeignToplevelListV1, GlobalData> for ProtocolStat
             let c = Rc::new(ClientBinding {
                 resource: r.downgrade(),
                 stopped: Cell::new(false),
+                scope: None,
             });
             b.clients.borrow_mut().insert(r.id(), c.clone());
             let entries: Vec<_> = b
@@ -799,8 +1049,11 @@ impl Dispatch<list::ExtForeignToplevelListV1, u64> for ProtocolState {
     ) {
         if let list::Request::Stop = request {
             if let Some(b) = s.foreign_toplevel_lists.get(id).and_then(Weak::upgrade) {
-                if let Some(c) = b.clients.borrow().get(&r.id()) {
-                    if !c.stopped.replace(true) {
+                let binding = b.clients.borrow().get(&r.id()).cloned();
+                if let Some(binding) = binding {
+                    if binding.scope.is_some() {
+                        b.retire_scoped_list(&r.id(), true);
+                    } else if !binding.stopped.replace(true) {
                         r.finished();
                     }
                 }
@@ -809,6 +1062,7 @@ impl Dispatch<list::ExtForeignToplevelListV1, u64> for ProtocolState {
     }
     fn destroyed(s: &mut Self, _: ClientId, r: &list::ExtForeignToplevelListV1, id: &u64) {
         if let Some(b) = s.foreign_toplevel_lists.get(id).and_then(Weak::upgrade) {
+            b.retire_scoped_list(&r.id(), false);
             b.clients.borrow_mut().remove(&r.id());
         }
     }

@@ -315,17 +315,20 @@ impl Dispatch<panel::LawnPanelRoleV1, ()> for ProtocolState {
 
 impl Dispatch<dock::LawnDockRoleV1, ()> for ProtocolState {
     fn request(
-        _: &mut Self,
-        _: &Client,
+        state: &mut Self,
+        client: &Client,
         resource: &dock::LawnDockRoleV1,
         request: dock::Request,
         _: &(),
         _: &DisplayHandle,
-        _: &mut DataInit<'_, Self>,
+        init: &mut DataInit<'_, Self>,
     ) {
         match request {
             dock::Request::Destroy => {}
-            dock::Request::GetToplevelList { .. } | dock::Request::GetPreviewManager { .. } => {
+            dock::Request::GetToplevelList { id } => {
+                state.bind_scoped_dock_list(client, &resource.id(), id, init);
+            }
+            dock::Request::GetPreviewManager { .. } => {
                 resource.post_error(0u32, "unavailable passive Shell service");
             }
         }
