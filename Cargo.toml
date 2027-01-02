@@ -37,13 +37,9 @@ unsafe_op_in_unsafe_fn = "deny"
 # Native Toolkit views for compositor-owned embedded content; no second shell.
 gpui-content = ["dep:gpui", "lawn-toolkit/gpui-fast"]
 gpui-content-test = ["gpui-content", "gpui/test-support"]
-# Explicit candidate build only. Not default, not a runtime selector, and
-# never a substitute for the native supervisor's existing admission checks.
-unified-shell-candidate = []
 
 [dependencies]
 lawn-session = { path = "crates/lawn-session", version = "=0.1.0" }
-lawn-launcher-selection = { git = "https://github.com/os-medusa/lawn-launcher", branch = "main", features = ["bus"] }
 gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false, optional = true }
 lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", branch = "main", default-features = false, features = ["dbus", "native-locale"] }
 libc = "=0.2.192"

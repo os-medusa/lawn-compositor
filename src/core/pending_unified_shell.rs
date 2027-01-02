@@ -1,8 +1,8 @@
-//! Disabled-by-default, native owner-bound single candidate plan. There is
-//! no runtime selector, preview process, mixed shell, or secondary fallback.
-//! The compositor listener remains independent of this optional child.
+//! Native owner-bound startup of the one canonical Lawn Shell.
+//! An installed owner can wait for the actual active session, without
+//! mistaking compositor listener readiness for desktop presentation.
 use super::{
-    external_shell::{ExternalShell, ShellLaunchMode},
+    external_shell::ExternalShell,
     logging::{LogLevel, cf_wayland},
 };
 use crate::{
@@ -53,7 +53,7 @@ impl PendingUnifiedShell {
         // native owner/session and actual registered source lifetime.
         if !owner.pending_geometry_source_matches(service)
             || !external
-                .candidate_original_session(owner)
+                .original_session(owner)
                 .is_some_and(|original| Rc::ptr_eq(&original, session))
         {
             return Err(io::ErrorKind::NotConnected.into());
@@ -119,7 +119,7 @@ impl PendingUnifiedShell {
         if !owner.pending_geometry_source_matches(&source)
             || !self.registration.registration_live()
             || !external
-                .candidate_original_session(&owner)
+                .original_session(&owner)
                 .is_some_and(|actual| Rc::ptr_eq(&actual, &session))
         {
             return None;
@@ -149,35 +149,27 @@ impl PendingUnifiedShell {
             return;
         };
         if !session.allows_supervised_shell()
-            || !external.candidate_current_publisher(&owner, &session, &self.registration)
+            || !external.current_publisher(&owner, &session, &self.registration)
         {
             // Wait for a genuine owner/geometry notification; do not poll,
             // launch a fallback, or attempt the plan while unqualified.
             return;
         }
 
-        // Consume the one deferred candidate plan only after independent
+        // Consume the one deferred Shell plan only after independent
         // strict current publisher observation. Existing preflight still runs.
         let Some(environment) = self.environment.take() else {
             return;
         };
-        let result = external.plan_start_mode(
-            ShellLaunchMode::Unified(Rc::downgrade(&owner)),
-            &self.ev,
-            &self.bindir,
-            environment,
-        );
+        let result =
+            external.plan_start(Rc::downgrade(&owner), &self.ev, &self.bindir, environment);
         match result {
             Ok(()) => {
                 cf_wayland().log(LogLevel::Info, |log| {
-                    log.append(
-                        "Unified candidate shell plan selected; native Shell readiness not established",
-                    );
+                    log.append("Lawn Shell startup planned; desktop presentation not established");
                 });
             }
-            Err(error) => self.fail(&format!(
-                "verified Unified candidate plan rejected: {error}"
-            )),
+            Err(error) => self.fail(&format!("verified Lawn Shell plan rejected: {error}")),
         }
         self.cancel();
     }
@@ -187,9 +179,7 @@ impl PendingUnifiedShell {
             return;
         }
         cf_wayland().log(LogLevel::Warning, |log| {
-            log.append(&format!(
-                "Unified candidate unavailable: {reason}; no separate shell selected"
-            ));
+            log.append(&format!("Lawn Shell unavailable: {reason}"));
         });
         self.cancel();
     }

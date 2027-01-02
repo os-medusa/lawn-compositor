@@ -152,17 +152,6 @@ impl SessionController {
         self.transition_epoch
             .load(std::sync::atomic::Ordering::Acquire)
     }
-    /// Read-only, revocable snapshot for asynchronous ordinary launcher IPC.
-    /// It cannot mutate, retain or reconstruct the session or its authority.
-    pub(crate) fn launcher_epoch_guard(&self) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
-        let epoch = self.transition_epoch();
-        let source = std::sync::Arc::downgrade(&self.transition_epoch);
-        move || {
-            source
-                .upgrade()
-                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) == epoch)
-        }
-    }
     pub(crate) fn last_lifecycle_transition(&self) -> u64 {
         self.last_lifecycle_transition.get()
     }

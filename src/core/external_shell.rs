@@ -1,5 +1,5 @@
-//! Optional external Lawn shell clients. Only an explicitly supervised,
-//! verified installed component receives its own narrow private socket.
+//! The native Lawn session has one supervised external Shell process.
+//! Only the verified installed component receives its narrow private socket.
 //! Ordinary clients never acquire authority by name, executable path or PID.
 use crate::{
     core::logging::{LogLevel, cf_wayland},
@@ -9,9 +9,7 @@ use crate::{
         session_state::{SessionObserver, SessionState},
     },
     wayland::{
-        privileged_client::{
-            ShellComponent, SupervisedShellConnections, SupervisedShellLease, SupervisedTarget,
-        },
+        privileged_client::{SupervisedShellConnections, SupervisedShellLease, SupervisedTarget},
         protocols::{
             ProtocolState,
             layer_shell::{
@@ -42,100 +40,11 @@ mod retry;
 const MAX_FAILURES: u32 = 4;
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
 const STOP_WAIT: Duration = Duration::from_millis(500);
-/// Selected once by the native session owner, never inferred from package
-/// presence, environment or the connecting client's process details.
-pub(super) enum ShellLaunchMode {
-    Separate,
-    // Only an explicit non-default candidate build may defer selection to
-    // the genuine native owner; this is never an environment/argv policy.
-    #[allow(dead_code)]
-    Unified(Weak<PassiveShellSession>),
-}
-
-/// Diagnostic only: none of these observations is a launch qualification.
-/// The installed program and current supervisor are preliminary facts,
-/// while the unified role manager is still not exposed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnifiedStartupPrerequisites {
-    ProgramUnavailable,
-    InstallationUnverified,
-    NativeOwnerUnavailable,
-    SupervisorUnavailable,
-    PreliminaryRoutePresent,
-}
-impl UnifiedStartupPrerequisites {
-    fn status(self) -> &'static str {
-        match self {
-            Self::ProgramUnavailable => "installed lawn-shell executable unavailable",
-            Self::InstallationUnverified => "lawn-shell installation not verified",
-            Self::NativeOwnerUnavailable => "native shell session owner unavailable",
-            Self::SupervisorUnavailable => {
-                "current native supervisor or DisplayConfig publisher unavailable"
-            }
-            Self::PreliminaryRoutePresent => {
-                "installed program and current supervisor observed (not a readiness proof)"
-            }
-        }
-    }
-
-    fn diagnostic(self) -> String {
-        format!(
-            "Shell startup plan: separate lawn-dock/lawn-panel; unified lawn-shell not selected: {}; unified role manager is not exposed",
-            self.status()
-        )
-    }
-}
-enum ShellProgram {
-    Legacy(ShellComponent),
-    Unified(Weak<PassiveShellSession>),
-}
-impl ShellLaunchMode {
-    fn programs(self) -> Vec<ShellProgram> {
-        match self {
-            Self::Separate => vec![
-                ShellProgram::Legacy(ShellComponent::Dock),
-                ShellProgram::Legacy(ShellComponent::Panel),
-            ],
-            Self::Unified(owner) => vec![ShellProgram::Unified(owner)],
-        }
-    }
-}
-impl ShellProgram {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Legacy(ShellComponent::Dock) => "lawn-dock",
-            Self::Legacy(ShellComponent::Panel) => "lawn-panel",
-            Self::Unified(_) => "lawn-shell",
-        }
-    }
-    fn arguments(&self) -> &'static [&'static str] {
-        match self {
-            Self::Legacy(ShellComponent::Dock) => &["--dock"],
-            Self::Legacy(ShellComponent::Panel) => &["--panel"],
-            Self::Unified(_) => &[],
-        }
-    }
-    fn target(&self) -> SupervisedTarget {
-        match self {
-            Self::Legacy(component) => SupervisedTarget::Component(*component),
-            Self::Unified(_) => SupervisedTarget::Unified,
-        }
-    }
-    // Checked both when planning and before each actual spawn/restart.
-    // A current local owner is necessary, not a role grant or readiness.
-    fn supports_route(
-        &self,
-        connections: Option<&SupervisedShellConnections<ProtocolState>>,
-    ) -> bool {
-        match self {
-            Self::Legacy(_) => true,
-            Self::Unified(owner) => owner
-                .upgrade()
-                .zip(connections)
-                .is_some_and(|(owner, connections)| owner.has_supervisor(connections)),
-        }
-    }
-}
+// One fixed native Shell program. It is never an ordinary client or a
+// selection inferred from the environment, packages or client metadata.
+const SHELL_PROGRAM: &str = "lawn-shell";
+const SHELL_ARGUMENTS: &[&str] = &[];
+const SHELL_TARGET: SupervisedTarget = SupervisedTarget::Unified;
 
 fn warn(message: &str) {
     cf_wayland().log(LogLevel::Warning, |log| {
@@ -157,8 +66,8 @@ fn installed(bindir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Privileged Wayland identity requires a system-owned, non-writable
-/// installed executable and its directory chain. A developer's user-owned
-/// bindir still works as an ordinary shell client but gets no capability.
+/// installed executable and its directory chain. A user-owned bindir is
+/// not a supervised Shell installation.
 fn trusted_binary(path: &Path, name: &str) -> bool {
     path.is_absolute()
         && path.file_name().is_some_and(|basename| basename == name)
@@ -178,6 +87,20 @@ fn trusted_bindir(bindir: &Path) -> bool {
                 .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
         })
     })
+}
+
+/// Fail early for a missing or unverified normal Shell installation; the
+/// same checks run again when the original active owner actually plans it.
+pub(super) fn verified_executable(bindir: &Path) -> io::Result<PathBuf> {
+    let executable = installed(bindir, SHELL_PROGRAM)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "lawn-shell not installed"))?;
+    if !trusted_bindir(bindir) || !trusted_binary(&executable, SHELL_PROGRAM) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "lawn-shell installation not verified",
+        ));
+    }
+    Ok(executable)
 }
 
 /// Preserve the session endpoints, locale and normal user configuration,
@@ -233,7 +156,7 @@ fn retry_delay(attempt: u32) -> Option<Duration> {
         .then(|| Duration::from_secs(1 << (attempt - 1)))
 }
 
-// Only a selected Unified component has this observer. Retention of the
+// The Shell component retains this original owner. Retention of the
 // original publisher's registration is not role admission and cannot be
 // exchanged for a new native owner when the current session is inactive.
 struct UnifiedOwner {
@@ -264,58 +187,47 @@ impl From<io::ErrorKind> for StartChildError {
 struct Component {
     this: Weak<Self>,
     ev: Weak<EventLoop>,
-    unified: Option<UnifiedOwner>,
-    program: ShellProgram,
+    unified: UnifiedOwner,
+    owner: Weak<PassiveShellSession>,
     executable: PathBuf,
-    connections: Option<SupervisedShellConnections<ProtocolState>>,
+    connections: SupervisedShellConnections<ProtocolState>,
     terminal_subscription: RefCell<Option<Subscription>>,
     authority: RefCell<Option<SupervisedShellLease<ProtocolState>>>,
     process: Rc<Process>,
     timer: Rc<Timer>,
     started_at: Cell<Option<Instant>>,
-    failures: Cell<u32>,
     stopped: Cell<bool>,
 }
 impl Component {
     fn new(
         ev: &Rc<EventLoop>,
-        program: ShellProgram,
+        owner: Weak<PassiveShellSession>,
         executable: PathBuf,
         environment: Vec<(OsString, OsString)>,
-        connections: Option<SupervisedShellConnections<ProtocolState>>,
+        connections: SupervisedShellConnections<ProtocolState>,
     ) -> io::Result<Rc<Self>> {
-        let unified = match &program {
-            ShellProgram::Legacy(_) => None,
-            ShellProgram::Unified(owner) => {
-                let (session, registration, geometry_service) = owner
-                    .upgrade()
-                    .zip(connections.as_ref())
-                    .and_then(|(owner, connections)| owner.supervisor_registration(connections))
-                    .ok_or(io::ErrorKind::NotConnected)?;
-                Some(UnifiedOwner {
-                    session: Rc::downgrade(&session),
-                    registration,
-                    geometry_service,
-                    geometry_subscription: Default::default(),
-                    observer: Default::default(),
-                    posted: Cell::new(false),
-                    policy: RefCell::new(retry::Policy::new(Instant::now())),
-                })
-            }
+        let (session, registration, geometry_service) = owner
+            .upgrade()
+            .and_then(|owner| owner.supervisor_registration(&connections))
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let unified = UnifiedOwner {
+            session: Rc::downgrade(&session),
+            registration,
+            geometry_service,
+            geometry_subscription: Default::default(),
+            observer: Default::default(),
+            posted: Cell::new(false),
+            policy: RefCell::new(retry::Policy::new(Instant::now())),
         };
         let process = Process::new(ev);
         process.set_output_forwarded(true);
         process.set_oom_protection_dropped(true);
-        process.set_environment(if connections.is_some() {
-            supervised_environment(environment)
-        } else {
-            environment
-        });
+        process.set_environment(supervised_environment(environment));
         let this = Rc::new_cyclic(|weak| Self {
             this: weak.clone(),
             ev: Rc::downgrade(ev),
             unified,
-            program,
+            owner,
             executable,
             connections,
             terminal_subscription: RefCell::default(),
@@ -323,7 +235,6 @@ impl Component {
             process,
             timer: Timer::new(ev),
             started_at: None.into(),
-            failures: 0.into(),
             stopped: false.into(),
         });
         this.timer.set_single_shot(true);
@@ -342,19 +253,14 @@ impl Component {
         Ok(this)
     }
     fn unified_gate(&self) -> retry::Gate {
-        let Some(unified) = self.unified.as_ref() else {
-            return retry::Gate::Terminal;
-        };
+        let unified = &self.unified;
         let Some(session) = unified.session.upgrade() else {
             return retry::Gate::Terminal;
         };
-        let ShellProgram::Unified(owner) = &self.program else {
-            return retry::Gate::Terminal;
-        };
-        let same_owner = owner
+        let same_owner = self
+            .owner
             .upgrade()
-            .zip(self.connections.as_ref())
-            .and_then(|(owner, connections)| owner.supervised_session(connections))
+            .and_then(|owner| owner.supervised_session(&self.connections))
             .is_some_and(|actual| Rc::ptr_eq(&actual, &session));
         if !same_owner
             || !unified.registration.registration_live()
@@ -369,9 +275,7 @@ impl Component {
     }
 
     fn observe_unified_session(self: &Rc<Self>) {
-        let Some(unified) = self.unified.as_ref() else {
-            return;
-        };
+        let unified = &self.unified;
         if unified.registration.registration_live()
             && let Some(service) = unified.geometry_service.upgrade()
         {
@@ -390,19 +294,19 @@ impl Component {
         }
     }
     fn remove_unified_observer(&self) {
-        if let Some(unified) = self.unified.as_ref() {
-            unified.geometry_subscription.take();
-            if let Some((session, id)) = unified.session.upgrade().zip(unified.observer.take()) {
-                session.remove_observer(id);
-            }
-            unified.policy.borrow_mut().stop();
+        let unified = &self.unified;
+        unified.geometry_subscription.take();
+        if let Some((session, id)) = unified.session.upgrade().zip(unified.observer.take()) {
+            session.remove_observer(id);
         }
+        unified.policy.borrow_mut().stop();
     }
 
     fn session_changed(&self) {
-        let Some(unified) = self.unified.as_ref().filter(|_| !self.stopped.get()) else {
+        if self.stopped.get() {
             return;
-        };
+        }
+        let unified = &self.unified;
         // This actual callback records even a rapid inactive/active edge
         // before reaping the withdrawn child. Do not access the publisher,
         // spawn, signal or run native callbacks from this observer turn.
@@ -424,9 +328,7 @@ impl Component {
         let weak = self.this.clone();
         ev.post(move |_| {
             if let Some(this) = weak.upgrade() {
-                if let Some(unified) = this.unified.as_ref() {
-                    unified.posted.set(false);
-                }
+                this.unified.posted.set(false);
                 // Existing native session and DisplayConfig observers finish
                 // the actual transition before fresh admission is sampled.
                 this.start();
@@ -460,10 +362,8 @@ impl Component {
             self.terminal_unified();
             return;
         }
-        if gate == retry::Gate::Inactive
-            && let Some(unified) = self.unified.as_ref()
-        {
-            unified.policy.borrow_mut().inactive();
+        if gate == retry::Gate::Inactive {
+            self.unified.policy.borrow_mut().inactive();
         }
         // Losing the private host may be the consequence of a direct child
         // crash before the Process reaper ran. Reap/terminate only that exact
@@ -503,41 +403,38 @@ impl Component {
         if self.stopped.get() {
             return;
         }
-        if let Some(unified) = self.unified.as_ref() {
-            let decision = unified
-                .policy
-                .borrow_mut()
-                .next(self.unified_gate(), Instant::now());
-            match decision {
-                retry::Start::Stop => {
-                    self.terminal_unified();
-                    return;
-                }
-                retry::Start::Wait => {
-                    self.timer.stop();
-                    return;
-                }
-                retry::Start::Withdraw => {
-                    self.reap_withdrawn_child();
-                    return;
-                }
-                retry::Start::After(delay) => {
-                    if !self.timer.is_active()
-                        && let Err(error) = self.timer.start_with(delay)
-                    {
-                        warn(&format!("Cannot schedule lawn-shell restart: {error}"));
-                        self.terminal_unified();
-                    }
-                    return;
-                }
-                retry::Start::Launch => self.timer.stop(),
-            }
-            // Never start a second direct child while the actual owner is
-            // awaiting reap, even if a session notification is repeated.
-            if self.process.is_running() {
+        let unified = &self.unified;
+        let decision = unified
+            .policy
+            .borrow_mut()
+            .next(self.unified_gate(), Instant::now());
+        match decision {
+            retry::Start::Stop => {
+                self.terminal_unified();
                 return;
             }
-        } else if self.process.is_running() || self.timer.is_active() {
+            retry::Start::Wait => {
+                self.timer.stop();
+                return;
+            }
+            retry::Start::Withdraw => {
+                self.reap_withdrawn_child();
+                return;
+            }
+            retry::Start::After(delay) => {
+                if !self.timer.is_active()
+                    && let Err(error) = self.timer.start_with(delay)
+                {
+                    warn(&format!("Cannot schedule lawn-shell restart: {error}"));
+                    self.terminal_unified();
+                }
+                return;
+            }
+            retry::Start::Launch => self.timer.stop(),
+        }
+        // Never start a second direct child while the actual owner is
+        // awaiting reap, even if a session notification is repeated.
+        if self.process.is_running() {
             return;
         }
         self.started_at.set(Some(Instant::now()));
@@ -547,15 +444,18 @@ impl Component {
                 self.started_at.take();
                 if self.unified_gate() == retry::Gate::Terminal {
                     self.terminal_unified();
-                } else if let Some(unified) = self.unified.as_ref() {
+                } else {
                     // No direct child existed: wait for a real activity or
                     // settled geometry notification, not a speculative
                     // restart timer or a fresh crash-budget charge.
-                    unified.policy.borrow_mut().defer_unstarted(Instant::now());
+                    self.unified
+                        .policy
+                        .borrow_mut()
+                        .defer_unstarted(Instant::now());
                 }
             }
             Err(StartChildError::Failed(error)) => {
-                warn(&format!("Cannot start {}: {error}", self.program.name()));
+                warn(&format!("Cannot start lawn-shell: {error}"));
                 if self.process.is_running() {
                     // A successful spawn without a resolvable live pidfd is not
                     // authorized; kill the direct child and let its reap retry.
@@ -566,41 +466,35 @@ impl Component {
             }
         }
     }
+    fn supports_route(&self) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| owner.has_supervisor(&self.connections))
+    }
+
     fn start_child(&self) -> Result<(), StartChildError> {
-        if self.unified.is_some()
-            && (self.unified_gate() != retry::Gate::Active
-                || !self.program.supports_route(self.connections.as_ref()))
-        {
+        if self.unified_gate() != retry::Gate::Active || !self.supports_route() {
             return Err(StartChildError::Deferred);
         }
-        if !self.program.supports_route(self.connections.as_ref()) {
+        // Recheck the actual original owner before preparing the child.
+        if !self.supports_route() {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        let name = self.program.name();
-        let arguments = self.program.arguments();
-        let Some(connections) = self.connections.as_ref() else {
-            return self
-                .process
-                .start(&self.executable, arguments)
-                .map_err(Into::into);
-        };
-        if !trusted_binary(&self.executable, name) {
+        let connections = &self.connections;
+        if !trusted_binary(&self.executable, SHELL_PROGRAM) {
             return Err(
                 io::Error::new(io::ErrorKind::PermissionDenied, "shell install changed").into(),
             );
         }
-        let (peer, lease) = connections.create_for(self.program.target())?;
-        if self.unified.is_some()
-            && (self.unified_gate() != retry::Gate::Active
-                || !self.program.supports_route(self.connections.as_ref()))
-        {
+        let (peer, lease) = connections.create_for(SHELL_TARGET)?;
+        if self.unified_gate() != retry::Gate::Active || !self.supports_route() {
             // No Process exists and the pending private lease is dropped.
             return Err(StartChildError::Deferred);
         }
         let started = self
             .process
             .set_inherited_fd(Some(peer.as_fd()))
-            .and_then(|_| self.process.start(&self.executable, arguments));
+            .and_then(|_| self.process.start(&self.executable, SHELL_ARGUMENTS));
         // The Toolkit owns a CLOEXEC duplicate. Closing both parent copies
         // is essential: only the actual supervised child's peer may survive.
         let _ = self.process.set_inherited_fd(None);
@@ -610,26 +504,21 @@ impl Component {
         // If the session changed during the verified spawn, never activate
         // the child on a closed or retired owner. The existing caller kills
         // the unadmitted exact child and waits for its actual reap.
-        if self.unified.is_some()
-            && (self.unified_gate() != retry::Gate::Active
-                || !self.program.supports_route(self.connections.as_ref()))
-        {
+        if self.unified_gate() != retry::Gate::Active || !self.supports_route() {
             return Err(io::ErrorKind::NotConnected.into());
         }
         lease.activate(pid)?;
-        if let ShellProgram::Unified(owner) = &self.program {
-            let owner = owner.upgrade().ok_or(io::ErrorKind::NotConnected)?;
-            lease.install_passive_availability(&owner, connections)?;
-            let weak = self.this.clone();
-            let terminal = lease
-                .on_passive_terminal(move |event| {
-                    if let Some(this) = weak.upgrade() {
-                        this.passive_terminal(event);
-                    }
-                })
-                .ok_or(io::ErrorKind::NotConnected)?;
-            self.terminal_subscription.replace(Some(terminal));
-        }
+        let owner = self.owner.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        lease.install_passive_availability(&owner, connections)?;
+        let weak = self.this.clone();
+        let terminal = lease
+            .on_passive_terminal(move |event| {
+                if let Some(this) = weak.upgrade() {
+                    this.passive_terminal(event);
+                }
+            })
+            .ok_or(io::ErrorKind::NotConnected)?;
+        self.terminal_subscription.replace(Some(terminal));
         self.authority.replace(Some(lease));
         Ok(())
     }
@@ -639,61 +528,36 @@ impl Component {
         if self.stopped.get() {
             return;
         }
-        if let Some(unified) = self.unified.as_ref() {
-            let decision = unified.policy.borrow_mut().ended(
-                self.unified_gate(),
-                uptime.is_some_and(|since| since.elapsed() >= STABLE_UPTIME),
-                Instant::now(),
-            );
-            match decision {
-                retry::Exit::Retry {
-                    interrupted: true, ..
-                } => {
-                    // A real native lifecycle withdrawal is not a crash.
-                    // Preserve any prior genuine failure budget and delay;
-                    // do not schedule a child while inactive.
-                    self.start();
-                }
-                retry::Exit::Retry {
-                    interrupted: false,
-                    delay,
-                } => {
-                    warn(&format!(
-                        "lawn-shell exited ({code}, signaled={signal}); restarting in {}s",
-                        delay.as_secs()
-                    ));
-                    self.start();
-                }
-                retry::Exit::Exhausted => {
-                    warn("lawn-shell unavailable after repeated startup failures")
-                }
-                retry::Exit::Terminal => self.terminal_unified(),
-                retry::Exit::Ignored => {}
+        let unified = &self.unified;
+        let decision = unified.policy.borrow_mut().ended(
+            self.unified_gate(),
+            uptime.is_some_and(|since| since.elapsed() >= STABLE_UPTIME),
+            Instant::now(),
+        );
+        match decision {
+            retry::Exit::Retry {
+                interrupted: true, ..
+            } => {
+                // A real native lifecycle withdrawal is not a crash.
+                // Preserve any prior genuine failure budget and delay;
+                // do not schedule a child while inactive.
+                self.start();
             }
-            return;
-        }
-        if uptime.is_some_and(|since| since.elapsed() >= STABLE_UPTIME) {
-            self.failures.set(0);
-        }
-        let attempts = self.failures.get().saturating_add(1);
-        self.failures.set(attempts);
-        if let Some(delay) = retry_delay(attempts) {
-            warn(&format!(
-                "{} exited ({code}, signaled={signal}); restarting in {}s",
-                self.program.name(),
-                delay.as_secs()
-            ));
-            if let Err(error) = self.timer.start_with(delay) {
+            retry::Exit::Retry {
+                interrupted: false,
+                delay,
+            } => {
                 warn(&format!(
-                    "Cannot schedule {} restart: {error}",
-                    self.program.name()
+                    "lawn-shell exited ({code}, signaled={signal}); restarting in {}s",
+                    delay.as_secs()
                 ));
+                self.start();
             }
-        } else {
-            warn(&format!(
-                "{} unavailable after repeated startup failures",
-                self.program.name()
-            ));
+            retry::Exit::Exhausted => {
+                warn("lawn-shell unavailable after repeated startup failures")
+            }
+            retry::Exit::Terminal => self.terminal_unified(),
+            retry::Exit::Ignored => {}
         }
     }
     fn begin_stop(&self) {
@@ -737,13 +601,13 @@ impl Drop for Component {
     }
 }
 
-/// No compulsory executable or failure on an absent optional package.
-/// Startup is posted after the named listener is available so the source
-/// compositor readiness byte does not depend on optional GPUI clients.
+/// One mandatory installed Shell. Actual child startup is posted after the
+/// listener is available and the original native owner is active; compositor
+/// listener readiness is not evidence of a presented desktop.
 #[derive(Default)]
 pub struct ExternalShell {
     connections: RefCell<Option<SupervisedShellConnections<ProtocolState>>>,
-    components: RefCell<Vec<Rc<Component>>>,
+    component: RefCell<Option<Rc<Component>>>,
     planned: Cell<bool>,
     stopped: Cell<bool>,
 }
@@ -758,8 +622,7 @@ impl ExternalShell {
     }
     /// Read the actual installed supervisor/session identity even while
     /// inactive. This is not active admission or a launch decision.
-    #[cfg(feature = "unified-shell-candidate")]
-    pub(super) fn candidate_original_session(
+    pub(super) fn original_session(
         &self,
         owner: &PassiveShellSession,
     ) -> Option<Rc<crate::session::session_controller::SessionController>> {
@@ -775,8 +638,7 @@ impl ExternalShell {
     /// An independently obtained strict active observation must agree with
     /// the original registration held by the deferred plan. Planning still
     /// runs its existing installation, supervisor and active checks again.
-    #[cfg(feature = "unified-shell-candidate")]
-    pub(super) fn candidate_current_publisher(
+    pub(super) fn current_publisher(
         &self,
         owner: &PassiveShellSession,
         session: &Rc<crate::session::session_controller::SessionController>,
@@ -794,56 +656,9 @@ impl ExternalShell {
             })
     }
 
-    fn unified_startup_prerequisites(
-        &self,
-        bindir: &Path,
-        owner: Option<&Rc<PassiveShellSession>>,
-    ) -> UnifiedStartupPrerequisites {
-        let Some(executable) = installed(bindir, "lawn-shell") else {
-            return UnifiedStartupPrerequisites::ProgramUnavailable;
-        };
-        if !trusted_bindir(bindir) || !trusted_binary(&executable, "lawn-shell") {
-            return UnifiedStartupPrerequisites::InstallationUnverified;
-        }
-        let Some(owner) = owner else {
-            return UnifiedStartupPrerequisites::NativeOwnerUnavailable;
-        };
-        if !self
-            .connections
-            .borrow()
-            .as_ref()
-            .is_some_and(|connections| owner.has_supervisor(connections))
-        {
-            return UnifiedStartupPrerequisites::SupervisorUnavailable;
-        }
-        UnifiedStartupPrerequisites::PreliminaryRoutePresent
-    }
-
-    pub(super) fn log_separate_startup(
-        &self,
-        bindir: &Path,
-        owner: Option<&Rc<PassiveShellSession>>,
-    ) {
-        let diagnostic = self
-            .unified_startup_prerequisites(bindir, owner)
-            .diagnostic();
-        cf_wayland().log(LogLevel::Info, |log| {
-            log.append(&diagnostic);
-        });
-    }
-
-    pub fn plan_start(
+    pub(super) fn plan_start(
         self: &Rc<Self>,
-        ev: &Rc<EventLoop>,
-        bindir: &Path,
-        environment: Vec<(OsString, OsString)>,
-    ) {
-        let _ = self.plan_start_mode(ShellLaunchMode::Separate, ev, bindir, environment);
-    }
-
-    pub(super) fn plan_start_mode(
-        self: &Rc<Self>,
-        mode: ShellLaunchMode,
+        owner: Weak<PassiveShellSession>,
         ev: &Rc<EventLoop>,
         bindir: &Path,
         environment: Vec<(OsString, OsString)>,
@@ -854,57 +669,35 @@ impl ExternalShell {
         if self.planned.get() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let mut components = Vec::new();
-        for program in mode.programs() {
-            let name = program.name();
-            if let Some(executable) = installed(bindir, name) {
-                let connections = self
-                    .connections
-                    .borrow()
-                    .as_ref()
-                    .filter(|_| trusted_bindir(bindir) && trusted_binary(&executable, name))
-                    .cloned();
-                // The unified program is never started as an ordinary client.
-                // Preflight failure commits nothing. Only the session owner
-                // may explicitly choose another plan, never this code.
-                if !program.supports_route(connections.as_ref()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "lawn-shell has no verified installed supervisor route",
-                    ));
-                }
-                if connections.is_none() && self.connections.borrow().is_some() {
-                    warn(&format!(
-                        "{name} is not a trusted system installation; ordinary Wayland only"
-                    ));
-                }
-                components.push(Component::new(
-                    ev,
-                    program,
-                    executable,
-                    environment.clone(),
-                    connections,
-                )?);
-            } else if matches!(program, ShellProgram::Unified(_)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "lawn-shell not installed",
-                ));
-            }
-        }
+        let executable = verified_executable(bindir)?;
+        let connections = self
+            .connections
+            .borrow()
+            .as_ref()
+            .filter(|connections| {
+                owner
+                    .upgrade()
+                    .is_some_and(|owner| owner.has_supervisor(connections))
+            })
+            .cloned()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "lawn-shell has no verified installed supervisor route",
+                )
+            })?;
+        let component = Component::new(ev, owner, executable, environment, connections)?;
         self.planned.set(true);
-        self.components.replace(components);
+        self.component.replace(Some(component.clone()));
         // Register only the accepted plan; the SessionController retains
-        // weak observers. Its synchronous seed queues (not starts) Unified.
-        for component in self.components.borrow().iter() {
-            component.observe_unified_session();
-        }
+        // weak observers. Its synchronous seed queues, not starts, Shell.
+        component.observe_unified_session();
         let weak: Weak<Self> = Rc::downgrade(self);
         ev.post(move |_| {
-            if let Some(this) = weak.upgrade().filter(|this| !this.stopped.get()) {
-                for component in this.components.borrow().iter() {
-                    component.start();
-                }
+            if let Some(this) = weak.upgrade().filter(|this| !this.stopped.get())
+                && let Some(component) = this.component.borrow().clone()
+            {
+                component.start();
             }
         });
         Ok(())
@@ -914,12 +707,9 @@ impl ExternalShell {
             return;
         }
         self.connections.take();
-        let components = self.components.take();
-        // Revoke restarts and signal every direct child before bounded waits.
-        for component in &components {
+        if let Some(component) = self.component.take() {
+            // Revoke the one exact direct child before bounded wait.
             component.begin_stop();
-        }
-        for component in &components {
             component.finish_stop();
         }
     }
@@ -933,7 +723,7 @@ impl Drop for ExternalShell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, thread};
+    use std::{fs, os::unix::fs::PermissionsExt};
     struct Temp(PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
@@ -941,124 +731,66 @@ mod tests {
         }
     }
     #[test]
-    fn unified_startup_diagnoses_missing_and_unverified_installations() {
-        let root = Temp(std::env::temp_dir().join(format!(
-            "lawn-shell-diagnostics-{}",
-            lawn_toolkit::base::uuid::Uuid::generate()
-        )));
-        fs::create_dir(&root.0).unwrap();
-        // This directory cannot qualify as a trusted installation even
-        // when the test happens to run as root.
-        fs::set_permissions(&root.0, fs::Permissions::from_mode(0o770)).unwrap();
-        let shell = ExternalShell::default();
-        assert_eq!(
-            shell.unified_startup_prerequisites(&root.0, None),
-            UnifiedStartupPrerequisites::ProgramUnavailable
-        );
-        let path = root.0.join("lawn-shell");
-        fs::write(&path, b"not a program").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(
-            shell.unified_startup_prerequisites(&root.0, None),
-            UnifiedStartupPrerequisites::InstallationUnverified
-        );
-        assert!(!shell.planned.get());
-        assert!(shell.components.borrow().is_empty());
-    }
-
-    #[test]
-    fn unified_startup_diagnostic_never_claims_qualification() {
-        for observation in [
-            UnifiedStartupPrerequisites::ProgramUnavailable,
-            UnifiedStartupPrerequisites::InstallationUnverified,
-            UnifiedStartupPrerequisites::NativeOwnerUnavailable,
-            UnifiedStartupPrerequisites::SupervisorUnavailable,
-            UnifiedStartupPrerequisites::PreliminaryRoutePresent,
-        ] {
-            let line = observation.diagnostic();
-            assert!(line.contains("separate lawn-dock/lawn-panel"));
-            assert!(line.contains("unified lawn-shell not selected"));
-            assert!(line.contains("unified role manager is not exposed"));
-            assert!(line.contains(observation.status()));
-        }
-    }
-
-    #[test]
-    fn selected_plan_binds_argv_and_identity_to_the_same_executable() {
-        let separate = ShellLaunchMode::Separate.programs();
-        let description = |p: &ShellProgram| (p.name(), p.arguments(), p.target());
-        assert_eq!(
-            separate.iter().map(description).collect::<Vec<_>>(),
-            [
-                (
-                    "lawn-dock",
-                    &["--dock"][..],
-                    SupervisedTarget::Component(ShellComponent::Dock)
-                ),
-                (
-                    "lawn-panel",
-                    &["--panel"][..],
-                    SupervisedTarget::Component(ShellComponent::Panel)
-                ),
-            ]
-        );
-        let unified = ShellLaunchMode::Unified(Weak::new()).programs();
-        assert_eq!(
-            unified.iter().map(description).collect::<Vec<_>>(),
-            [("lawn-shell", &[][..], SupervisedTarget::Unified),]
-        );
-        assert!(!unified[0].supports_route(None));
-    }
-
-    #[test]
-    fn missing_unified_owner_neither_plans_an_ordinary_shell_nor_falls_back() {
-        let root = Temp(std::env::temp_dir().join(format!(
-            "lawn-shell-unified-plan-{}",
-            lawn_toolkit::base::uuid::Uuid::generate()
-        )));
-        fs::create_dir(&root.0).unwrap();
-        for name in ["lawn-shell", "lawn-dock", "lawn-panel"] {
-            let path = root.0.join(name);
-            fs::write(&path, b"not a program").unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let ev = EventLoop::new().unwrap();
-        let shell = Rc::new(ExternalShell::default());
-        let unified =
-            || shell.plan_start_mode(ShellLaunchMode::Unified(Weak::new()), &ev, &root.0, vec![]);
-        assert_eq!(
-            unified().unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        assert!(!shell.planned.get());
-        assert!(shell.components.borrow().is_empty());
-        // Explicit recovery before a single child is posted. Once one plan
-        // is committed, a second plan cannot start alongside it.
-        shell
-            .plan_start_mode(ShellLaunchMode::Separate, &ev, &root.0, vec![])
-            .unwrap();
-        assert_eq!(shell.components.borrow().len(), 2);
-        assert_eq!(unified().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        shell.stop();
-    }
-
-    #[test]
-    fn optional_components_use_only_installed_executable_and_bounded_retry() {
+    fn normal_shell_requires_the_fixed_verified_installation() {
         let root = Temp(std::env::temp_dir().join(format!(
             "lawn-shell-discovery-{}",
             lawn_toolkit::base::uuid::Uuid::generate()
         )));
         fs::create_dir(&root.0).unwrap();
-        assert!(installed(&root.0, "lawn-dock").is_none());
-        fs::write(root.0.join("lawn-panel"), b"not executable").unwrap();
-        fs::set_permissions(root.0.join("lawn-panel"), fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(installed(&root.0, "lawn-panel").is_none());
-        assert!(installed(Path::new("."), "lawn-panel").is_none());
+        fs::set_permissions(&root.0, fs::Permissions::from_mode(0o770)).unwrap();
+        // Previously installed separate apps cannot satisfy the mandatory
+        // canonical Shell program, even with executable file permissions.
+        for name in ["lawn-dock", "lawn-panel", "lawn-launcher"] {
+            let path = root.0.join(name);
+            fs::write(&path, b"not a program").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(
+            verified_executable(&root.0).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let path = root.0.join(SHELL_PROGRAM);
+        fs::write(&path, b"not a program").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            verified_executable(&root.0).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            verified_executable(&root.0).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(installed(Path::new("."), SHELL_PROGRAM).is_none());
         assert!(!trusted_bindir(&root.0));
-        assert!(!trusted_binary(&root.0.join("lawn-panel"), "lawn-panel"));
-        assert_eq!(retry_delay(1), Some(Duration::from_secs(1)));
-        assert_eq!(retry_delay(MAX_FAILURES), Some(Duration::from_secs(8)));
-        assert_eq!(retry_delay(MAX_FAILURES + 1), None);
+        assert!(!trusted_binary(&path, SHELL_PROGRAM));
+        assert_eq!(
+            (SHELL_PROGRAM, SHELL_ARGUMENTS, SHELL_TARGET),
+            ("lawn-shell", &[][..], SupervisedTarget::Unified)
+        );
+    }
+
+    #[test]
+    fn missing_or_unverified_shell_never_commits_or_falls_back() {
+        let root = Temp(std::env::temp_dir().join(format!(
+            "lawn-shell-plan-{}",
+            lawn_toolkit::base::uuid::Uuid::generate()
+        )));
+        fs::create_dir(&root.0).unwrap();
+        fs::set_permissions(&root.0, fs::Permissions::from_mode(0o770)).unwrap();
+        let ev = EventLoop::new().unwrap();
+        let shell = Rc::new(ExternalShell::default());
+        let plan = || shell.plan_start(Weak::new(), &ev, &root.0, vec![]);
+        assert_eq!(plan().unwrap_err().kind(), io::ErrorKind::NotFound);
+        let path = root.0.join(SHELL_PROGRAM);
+        fs::write(&path, b"not a program").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(plan().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!shell.planned.get());
+        assert!(shell.component.borrow().is_none());
+        shell.stop();
+        assert_eq!(plan().unwrap_err().kind(), io::ErrorKind::NotConnected);
+        assert!(shell.component.borrow().is_none());
     }
     #[test]
     fn supervised_environment_drops_ambient_loader_and_socket_authority() {
@@ -1120,98 +852,5 @@ mod tests {
             let env = supervised_environment(vars);
             assert!(env.iter().all(|(name, _)| name != "XDG_DATA_DIRS"));
         }
-    }
-    #[test]
-    fn owned_child_gets_exact_environment_and_argument_then_stops_without_restart() {
-        let root = Temp(std::env::temp_dir().join(format!(
-            "lawn-shell-process-{}",
-            lawn_toolkit::base::uuid::Uuid::generate()
-        )));
-        fs::create_dir(&root.0).unwrap();
-        let child = root.0.join("lawn-dock");
-        let observed = root.0.join("observed");
-        fs::write(&child, b"#!/bin/sh\nprintf '%s|%s|%s|%s' \"$1\" \"$WAYLAND_DISPLAY\" \"${DISPLAY-unset}\" \"${WAYLAND_SOCKET-unset}\" > \"$OBSERVED\"\nexec /bin/sleep 60\n").unwrap();
-        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
-        let ev = EventLoop::new().unwrap();
-        let shell = Rc::new(ExternalShell::default());
-        shell.plan_start(
-            &ev,
-            &root.0,
-            vec![
-                ("WAYLAND_DISPLAY".into(), "private-lawn".into()),
-                ("OBSERVED".into(), observed.clone().into_os_string()),
-            ],
-        );
-        // Optional start is truly deferred.
-        assert!(!observed.exists());
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while !observed.is_file() || fs::read(&observed).unwrap_or_default().is_empty() {
-            ev.dispatch().unwrap();
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(
-            fs::read_to_string(&observed).unwrap(),
-            "--dock|private-lawn|unset|unset"
-        );
-        let component = shell.components.borrow().first().unwrap().clone();
-        assert!(component.process.is_running());
-        shell.stop();
-        assert!(!component.process.is_running());
-        assert!(!component.timer.is_active());
-        shell.plan_start(&ev, &root.0, vec![]);
-        ev.dispatch().unwrap();
-        assert!(!component.process.is_running());
-    }
-
-    #[test]
-    fn unexpected_exit_restarts_once_and_shutdown_cancels_deferred_start() {
-        let root = Temp(std::env::temp_dir().join(format!(
-            "lawn-shell-restart-{}",
-            lawn_toolkit::base::uuid::Uuid::generate()
-        )));
-        fs::create_dir(&root.0).unwrap();
-        let child = root.0.join("lawn-panel");
-        let marker = root.0.join("marker");
-        fs::write(
-            &child,
-            br#"#!/bin/sh
-if [ ! -e "$MARKER" ]; then
-    printf first > "$MARKER"
-    exit 9
-fi
-printf second > "$MARKER"
-exec /bin/sleep 60
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
-        let ev = EventLoop::new().unwrap();
-        let env = vec![
-            ("WAYLAND_DISPLAY".into(), "test-lawn".into()),
-            ("MARKER".into(), marker.clone().into_os_string()),
-        ];
-        let cancelled = Rc::new(ExternalShell::default());
-        cancelled.plan_start(&ev, &root.0, env.clone());
-        cancelled.stop();
-        ev.dispatch().unwrap();
-        assert!(
-            !marker.exists(),
-            "a cancelled start must never create a child"
-        );
-        let shell = Rc::new(ExternalShell::default());
-        shell.plan_start(&ev, &root.0, env);
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while fs::read_to_string(&marker).unwrap_or_default() != "second" {
-            ev.dispatch().unwrap();
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(2));
-        }
-        let component = shell.components.borrow().first().unwrap().clone();
-        assert_eq!(component.failures.get(), 1);
-        assert!(component.process.is_running());
-        shell.stop();
-        assert!(!component.process.is_running());
-        assert!(!component.timer.is_active());
     }
 }

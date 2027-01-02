@@ -1,7 +1,8 @@
 # Maintainer: os-medusa maintainers
 # Build from this recipe with LAWN_SOURCE_COMMIT set to the verified compositor
 # commit. This package intentionally does not replace Cutefish.
-pkgname=compositor
+pkgbase=compositor
+pkgname=('compositor')
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Medusa OS Wayland compositor and selectable Lawn desktop session"
@@ -52,7 +53,9 @@ check() {
   cargo check --locked --workspace --all-targets
   cargo test --locked --workspace --all-targets --no-fail-fast
 }
-package() {
+package_compositor() {
+  # The supervised Shell is required at runtime, not to compile compositor.
+  depends+=('lawn-shell')
   cd "$srcdir/lawn-compositor"
   bash packaging/stage-package.sh "$pkgdir" target/release arch
   bash packaging/verify-stage.sh "$pkgdir"

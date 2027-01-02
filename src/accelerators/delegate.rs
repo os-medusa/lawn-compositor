@@ -13,7 +13,6 @@ impl DelegateCall {
     pub fn for_action(action: Action) -> Option<Self> {
         use Action::*;
         let (service, path, method, flag) = match action {
-            ToggleAppList => ("org.cutefish.Launchpad", "/Launchpad", "toggle", None),
             TakeScreenshot | TakeScreenshotToClipboard => (
                 "org.cutefish.Screenshot",
                 "/Screenshot",

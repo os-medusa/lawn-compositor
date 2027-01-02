@@ -214,10 +214,9 @@ impl Drop for PublisherWatch {
 }
 
 /// Negative lifetime observation for an original native registration
-/// while a candidate plan waits for the actual ordinary session to become
+/// while the Shell plan waits for the actual ordinary session to become
 /// active. It has no labels, active lifecycle proof, bus owner API or
 /// operation/role grant. The strict publisher observation is still required.
-#[cfg(feature = "unified-shell-candidate")]
 pub(crate) struct DisplayConfigRegistrationLifetime {
     service: Weak<DisplayConfigService>,
     session: Weak<SessionController>,
@@ -225,7 +224,6 @@ pub(crate) struct DisplayConfigRegistrationLifetime {
     terminal: Cell<bool>,
 }
 
-#[cfg(feature = "unified-shell-candidate")]
 impl DisplayConfigRegistrationLifetime {
     pub(crate) fn registration_live(&self) -> bool {
         if self.terminal.get() {
@@ -776,7 +774,6 @@ impl DisplayConfigService {
     /// Observe the exact registered native lifetime only, including a
     /// genuinely inactive/locked session. This does not return or weaken
     /// an active publisher observation.
-    #[cfg(feature = "unified-shell-candidate")]
     pub(crate) fn registration_lifetime(
         self: &Rc<Self>,
         session: &Rc<SessionController>,
@@ -1739,7 +1736,7 @@ mod publisher_observation_tests {
 #[path = "display_config_service_tests.rs"]
 pub(crate) mod tests;
 
-#[cfg(all(test, feature = "unified-shell-candidate"))]
+#[cfg(test)]
 mod pending_registration_lifetime_tests {
     use super::*;
 

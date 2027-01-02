@@ -42,16 +42,15 @@ flowchart TD
         runtime --> wallpaper
         runtime --> services["SessionServicesRuntime: external shell supervision"]
     end
-    services --> dock["Optional lawn-dock process"]
-    services --> panel["Optional lawn-panel process"]
-    dock -->|Wayland| wm
-    panel -->|Wayland| wm
+    services --> shell["lawn-shell process"]
+    shell -->|Wayland| wm
     scene --> hardware["EGL/GLES and DRM/KMS outputs"]
-    future["Planned unified Lawn Shell: one external process"] -.->|Future integration| wm
 ```
 
-The separate Dock and Panel are the current implementation; a single external
-Lawn Shell is the intended direction, not an existing unified runtime.
+The native desktop starts one verified installed Lawn Shell process. It
+waits for the original active session; no standalone Dock or Panel is started.
+The current Shell contract admits passive Dock/Panel roles; presentation
+and interactive parity require native qualification.
 Wallpaper selection, its shared picture cache and retained scene stay in the
 compositor. See the [ordinary wallpaper revision contract](docs/ordinary-wallpaper-revision-contract.md),
 [external shell contract](docs/external-shell-contract.md), and
@@ -63,15 +62,15 @@ login/lock continuity or physical display qualification.
 
 The executable selects a backend, not a second window manager: both the native
 and `--no-drm` paths use the same [session owner](src/core/session_runtime.rs).
-Lawn Dock and Panel are optional Wayland processes in the native user session.
+Lawn Shell is the external Wayland process in the native user session.
 The compositor owns stacking, work areas, input routing and lock policy. Only
 [verified, supervised shell components](src/core/external_shell.rs) receive
-their role-specific private connection.
+the single supervised private connection.
 
 ```mermaid
 flowchart TD
     apps["Wayland apps and optional XWayland"] --> runtime["SessionRuntime: protocols, WM, input and session state"]
-    shell["External lawn-panel and lawn-dock"] --> runtime
+    shell["External lawn-shell"] --> runtime
     runtime --> surfaces["SurfaceHierarchy: ordered commits and acquire dependencies"]
     surfaces --> scene["Retained scene and per-output damage"]
     scene --> plan["Native: OutputFrameBinding and FramePlan"]
@@ -213,10 +212,6 @@ baseline.
 See the historical [port status](docs/port-status.md) and [source inventory](docs/source-inventory.tsv); the pointer acceleration entries are superseded by the [licensing migration](docs/licensing.md).
 
 ### Application launcher shortcut
-In the native user session the application-launcher shortcut uses the same
-Classic/FullScreen preference as Lawn Dock (Lawn Settings → Dock & Desktop).
-The provider opens an ordinary Wayland window, not a privileged compositor
-overlay. Outstanding activation is rechecked against the lock, seat, sleep
-and session generation. An explicitly chosen provider is never replaced with
-the old Launchpad. With no saved preference and no Classic activation service,
-the compositor can still toggle an already-owned legacy Launchpad service.
+The normal session does not activate the retired standalone launcher providers.
+The shortcut reports that the Shell launcher is unavailable until its native
+UI route is integrated. Ordinary application launching remains independent.

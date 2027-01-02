@@ -33,13 +33,6 @@ fn delegate_sends_original_no_reply_message_path_member_and_body() {
         let mut rx = MessageStream::from(&peer);
         for (a, service, path, method, flag) in [
             (
-                ToggleAppList,
-                "org.cutefish.Launchpad",
-                "/Launchpad",
-                "toggle",
-                None,
-            ),
-            (
                 TakeScreenshot,
                 "org.cutefish.Screenshot",
                 "/Screenshot",
@@ -193,4 +186,9 @@ fn delegate_sends_original_no_reply_message_path_member_and_body() {
             }
         }
     });
+}
+
+#[test]
+fn launcher_shortcut_has_no_standalone_bus_provider() {
+    assert!(DelegateCall::for_action(ToggleAppList).is_none());
 }

@@ -28,7 +28,6 @@ with open("Cargo.toml", "rb") as manifest:
 with open("Cargo.lock", "rb") as lockfile:
     packages = tomllib.load(lockfile)["package"]
 for name, url in (
-    ("lawn-launcher-selection", "https://github.com/os-medusa/lawn-launcher"),
     ("lawn-toolkit", "https://github.com/os-medusa/lawn-toolkit.git"),
 ):
     dependency = dependencies.get(name)

@@ -1,16 +1,19 @@
 # Native Lawn shell consumer contract
 
 The compositor owns window identity, applied geometry, focus, work areas,
-status-item surfaces, session security and rendering. Lawn Dock and Lawn Panel
-are separate optional Wayland clients. Existing Cutefish application-facing
+status-item surfaces, session security and rendering. The normal desktop
+starts one supervised Lawn Shell process, with currently passive Dock and Panel
+roles. Existing Cutefish application-facing
 protocol names are unchanged; ordinary clients can use layer-shell v1, but do
 not gain consumer privileges from a namespace, app ID, UID, or process name.
 
 ## Supervised connections
 
-The native session supervisor accepts installed, root-controlled binaries at
-fixed paths. Each component receives a separate inherited WAYLAND_SOCKET,
-with a narrow Dock or Panel capability on that exact server-owned connection.
+The native session supervisor accepts the verified installed, root-controlled
+lawn-shell at its fixed path. It receives one inherited WAYLAND_SOCKET.
+The currently admitted scopes are passive on that exact server-owned connection;
+there is no standalone or ordinary-client fallback. The rest of this document
+describes existing protocol contracts, not interactive parity of the unified Shell.
 Its direct process lifetime is monitored via pidfd. No general shell,
 clipboard, screen-capture, input-injection, or desktop-placement authority is
 granted. Restart or shutdown retires the old connection and its capabilities.

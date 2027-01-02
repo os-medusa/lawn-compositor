@@ -491,9 +491,8 @@ impl PassiveShellSession {
         }
     }
 
-    /// Exact original attached source identity for an inactive candidate
+    /// Exact original attached source identity for an inactive Shell
     /// plan, not a publisher or role admission.
-    #[cfg(feature = "unified-shell-candidate")]
     pub(crate) fn pending_geometry_source_matches(
         &self,
         source: &Rc<DisplayConfigService>,

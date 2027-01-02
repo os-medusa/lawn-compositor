@@ -1,12 +1,9 @@
 //! Actual non-rendering session owners shared by the compositor. The
-//! optional external shell uses narrowly supervised private connections;
+//! native Shell uses a narrowly supervised private connection;
 //! renderer/UI services are not claimed without their real presenter.
-#[cfg(not(feature = "unified-shell-candidate"))]
-use super::external_shell::ShellLaunchMode;
-#[cfg(feature = "unified-shell-candidate")]
 use super::pending_unified_shell::PendingUnifiedShell;
 use super::{
-    external_shell::ExternalShell,
+    external_shell::{ExternalShell, verified_executable},
     logging::{LogLevel, cf_wayland},
     process_environment::{child_environment, session_environment},
     wayland_initialization::WaylandInitialization,
@@ -243,13 +240,10 @@ pub struct SessionServicesRuntime {
     launch: Rc<LaunchContext>,
     launcher: Rc<ApplicationLauncher>,
     external: Rc<ExternalShell>,
-    launcher_request: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     global_menu: RefCell<Option<Rc<GlobalMenuRuntime>>>,
     passive_shell: RefCell<Option<Rc<PassiveShellSession>>>,
-    #[cfg(feature = "unified-shell-candidate")]
-    candidate_geometry_source:
+    shell_geometry_source:
         RefCell<Option<Weak<crate::ipc::display_config_service::DisplayConfigService>>>,
-    #[cfg(feature = "unified-shell-candidate")]
     pending_unified_shell: RefCell<Option<Rc<PendingUnifiedShell>>>,
     mpris: RefCell<Option<Rc<MprisManager>>>,
     screenshot: RefCell<Option<Rc<dyn Fn(Action)>>>,
@@ -296,12 +290,9 @@ impl SessionServicesRuntime {
             launch,
             launcher,
             external: Rc::new(ExternalShell::default()),
-            launcher_request: RefCell::new(Some(Default::default())),
             global_menu: Default::default(),
             passive_shell: Default::default(),
-            #[cfg(feature = "unified-shell-candidate")]
-            candidate_geometry_source: Default::default(),
-            #[cfg(feature = "unified-shell-candidate")]
+            shell_geometry_source: Default::default(),
             pending_unified_shell: Default::default(),
             mpris: Default::default(),
             screenshot: Default::default(),
@@ -350,89 +341,22 @@ impl SessionServicesRuntime {
             legacy,
         })
     }
-    /// Super uses the same preference and D-Bus routing as the Dock. Only an
-    /// active native user session may initiate this ordinary (unprivileged)
-    /// window; neither the input thread nor the renderer waits for D-Bus.
+    /// Until the canonical Shell owns a live launcher UI route, report
+    /// unavailability instead of activating a retired standalone provider.
     fn toggle_selected_launcher(&self) {
-        use lawn_launcher_selection::{self as prefs, bus::Dispatch};
-        use std::sync::{Arc, atomic::Ordering};
-        if !self.native || self.login || self.stopped.get() {
-            return;
+        if self.native
+            && !self.login
+            && !self.stopped.get()
+            && self.launch.admitted()
+            && self
+                .launch
+                .session
+                .borrow()
+                .upgrade()
+                .is_some_and(|session| session.allows_supervised_shell())
+        {
+            warn("Lawn Shell application launcher unavailable");
         }
-        let Some(session) = self
-            .launch
-            .session
-            .borrow()
-            .upgrade()
-            .filter(|s| s.allows_supervised_shell() && self.launch.admitted())
-        else {
-            return;
-        };
-        let (Some(bus), Some(lifetime)) =
-            (self.bus.clone(), self.launcher_request.borrow().clone())
-        else {
-            return;
-        };
-        if lifetime.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let gate = session.launcher_epoch_guard();
-        let live = Arc::downgrade(&lifetime);
-        bus.clone()
-            .native()
-            .executor()
-            .spawn(
-                async move {
-                    let allowed = || live.strong_count() != 0 && gate();
-                    let outcome: Result<(), String> = async {
-                        if !allowed() {
-                            return Ok(());
-                        }
-                        let selected = prefs::read().map_err(|e| e.to_string())?;
-                        match prefs::bus::toggle(bus.native(), selected, &allowed)
-                            .await
-                            .map_err(|e| e.to_string())?
-                        {
-                            Dispatch::Sent => Ok(()),
-                            Dispatch::UninstalledDefault => {
-                                // Transitional only: never auto-start Cutefish or turn an
-                                // explicit selection, timeout or broken provider into a
-                                // second UI. Address only an already registered owner.
-                                let daemon = bus.proxy(
-                                    "org.freedesktop.DBus",
-                                    "/org/freedesktop/DBus",
-                                    "org.freedesktop.DBus",
-                                );
-                                let unique = daemon
-                                    .call::<_, String>("GetNameOwner", &("org.cutefish.Launchpad",))
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                if !allowed() {
-                                    return Ok(());
-                                }
-                                if !unique.starts_with(':') {
-                                    return Err("invalid legacy launcher owner".into());
-                                }
-                                bus.proxy(&unique, "/Launchpad", "org.cutefish.Launchpad")
-                                    .call::<_, ()>("toggle", &())
-                                    .await
-                                    .map_err(|e| e.to_string())
-                            }
-                        }
-                    }
-                    .await;
-                    if let Some(done) = live.upgrade() {
-                        done.store(false, Ordering::Release);
-                    }
-                    if let Err(error) = outcome
-                        && allowed()
-                    {
-                        warn(&format!("Selected Lawn launcher unavailable: {error}"));
-                    }
-                },
-                "lawn-selected-launcher",
-            )
-            .detach();
     }
     /// Register source services against the already-existing owner graph.
     /// None of these registrations advertises UI which cannot be shown.
@@ -630,9 +554,8 @@ impl SessionServicesRuntime {
             && let Some(owner) = self.passive_shell.borrow().as_ref()
         {
             owner.attach_geometry_service(service);
-            #[cfg(feature = "unified-shell-candidate")]
-            if self.candidate_geometry_source.borrow().is_none() {
-                self.candidate_geometry_source
+            if self.shell_geometry_source.borrow().is_none() {
+                self.shell_geometry_source
                     .replace(Some(Rc::downgrade(service)));
             }
         }
@@ -650,63 +573,47 @@ impl SessionServicesRuntime {
             return Ok(());
         }
         if self.native && !self.login {
-            // The supervisor gives only verified installed components their
-            // own narrow private Wayland endpoints, never parent X11 state.
-            // Absent packages and user-owned ordinary clients remain normal.
-            // Change the owner-selected mode only together with the complete
-            // native GPUI/role route; installing lawn-shell is not a switch.
+            // The one required Shell is supervised by the exact original
+            // native owner. A Locked session waits for its real activation.
+            // No alternate or parallel shell process is selected.
+            verified_executable(&self.bindir).inspect_err(|error| {
+                warn(&format!("Cannot start Lawn Shell: {error}"));
+            })?;
             let environment =
                 session_environment(child_environment(), OsStr::new(&socket), None, "");
-            #[cfg(not(feature = "unified-shell-candidate"))]
-            {
-                self.external.plan_start_mode(
-                    ShellLaunchMode::Separate,
-                    &self.ev,
-                    &self.bindir,
-                    environment,
-                )?;
-                self.external
-                    .log_separate_startup(&self.bindir, self.passive_shell.borrow().as_ref());
-            }
-            #[cfg(feature = "unified-shell-candidate")]
-            {
-                // One candidate plan, never a parallel or fallback separate
-                // shell. The actual native owner may still be Locked here;
-                // defer until the same original registration is genuinely
-                // active without delaying the compositor listener.
-                let original = self
-                    .passive_shell
-                    .borrow()
-                    .clone()
-                    .zip(self.launch.session.borrow().upgrade())
-                    .zip(
-                        self.candidate_geometry_source
-                            .borrow()
-                            .as_ref()
-                            .and_then(Weak::upgrade),
-                    );
-                let result = original
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
-                    .and_then(|((owner, session), service)| {
-                        PendingUnifiedShell::install(
-                            &self.ev,
-                            &self.external,
-                            &owner,
-                            &session,
-                            &service,
-                            &self.bindir,
-                            environment,
-                        )
-                    });
-                match result {
-                    Ok(pending) => {
-                        self.pending_unified_shell.replace(Some(pending));
-                    }
-                    Err(error) => warn(&format!(
-                        "Unified candidate unavailable: {error}; no separate shell selected"
-                    )),
-                }
-            }
+            let original = self
+                .passive_shell
+                .borrow()
+                .clone()
+                .zip(self.launch.session.borrow().upgrade())
+                .zip(
+                    self.shell_geometry_source
+                        .borrow()
+                        .as_ref()
+                        .and_then(Weak::upgrade),
+                );
+            let result = original
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "original native Shell owner or DisplayConfig service unavailable",
+                    )
+                })
+                .and_then(|((owner, session), service)| {
+                    PendingUnifiedShell::install(
+                        &self.ev,
+                        &self.external,
+                        &owner,
+                        &session,
+                        &service,
+                        &self.bindir,
+                        environment,
+                    )
+                });
+            let pending = result.inspect_err(|error| {
+                warn(&format!("Cannot start Lawn Shell: {error}"));
+            })?;
+            self.pending_unified_shell.replace(Some(pending));
             if self.bus.is_some() {
                 self.mpris
                     .replace(Some(MprisManager::new(&self.ev, self.bus.clone())));
@@ -721,11 +628,9 @@ impl SessionServicesRuntime {
         if self.stopped.replace(true) {
             return;
         }
-        #[cfg(feature = "unified-shell-candidate")]
         if let Some(pending) = self.pending_unified_shell.take() {
             pending.cancel();
         }
-        self.launcher_request.take();
         self.launch.socket.take();
         self.launch.x11.take();
         self.launch.activation.take();
@@ -860,5 +765,36 @@ mod screenshot_shortcut_tests {
         assert!(session.request_lock());
         delegate.invoke_key(Action::TakeScreenshot, Accelerator::new(KEY_Print, SHIFT));
         assert_eq!(actions.borrow().len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod normal_shell_startup_tests {
+    use super::*;
+
+    #[test]
+    fn normal_desktop_requires_installation_but_diagnostic_and_login_routes_do_not() {
+        let ev = EventLoop::new().unwrap();
+        let root = lawn_toolkit::base::file::temporary_directory(
+            &std::env::temp_dir(),
+            "lawn-shell-mandatory-",
+        )
+        .unwrap();
+        // Directly exercise the session-owner entry's pure planning disposition.
+        // No listener, bus, child or native session is created by this fixture.
+        let normal = SessionServicesRuntime::new(&ev, None, root.path(), true, false);
+        normal.bound.set(true);
+        let result = normal.start_after_listen("fixture".into(), None);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!normal.started.get());
+        assert!(normal.pending_unified_shell.borrow().is_none());
+        assert!(normal.launch.socket.borrow().is_none());
+        for (native, login) in [(false, false), (true, true)] {
+            let runtime = SessionServicesRuntime::new(&ev, None, root.path(), native, login);
+            runtime.bound.set(true);
+            runtime.start_after_listen("fixture".into(), None).unwrap();
+            assert!(runtime.started.get());
+            assert!(runtime.pending_unified_shell.borrow().is_none());
+        }
     }
 }
