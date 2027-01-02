@@ -213,6 +213,55 @@ impl Drop for PublisherWatch {
     }
 }
 
+/// Negative lifetime observation for an original native registration
+/// while a candidate plan waits for the actual ordinary session to become
+/// active. It has no labels, active lifecycle proof, bus owner API or
+/// operation/role grant. The strict publisher observation is still required.
+#[cfg(feature = "unified-shell-candidate")]
+pub(crate) struct DisplayConfigRegistrationLifetime {
+    service: Weak<DisplayConfigService>,
+    session: Weak<SessionController>,
+    registration: SyncWeak<AtomicBool>,
+    terminal: Cell<bool>,
+}
+
+#[cfg(feature = "unified-shell-candidate")]
+impl DisplayConfigRegistrationLifetime {
+    pub(crate) fn registration_live(&self) -> bool {
+        if self.terminal.get() {
+            return false;
+        }
+        let current = self
+            .service
+            .upgrade()
+            .zip(self.session.upgrade())
+            .is_some_and(|(service, session)| {
+                service
+                    .publisher
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|registration| {
+                        SyncWeak::ptr_eq(&self.registration, &Arc::downgrade(&registration.live))
+                            && service.publisher_registration_live(registration, &session)
+                    })
+            });
+        if !current {
+            self.terminal.set(true);
+        }
+        current
+    }
+
+    /// Compare only with an independently obtained strict active observation;
+    /// the pending registration witness cannot produce one.
+    pub(crate) fn matches_active(&self, active: &DisplayConfigPublisherObservation) -> bool {
+        self.registration_live()
+            && Weak::ptr_eq(&self.service, &active.service)
+            && Weak::ptr_eq(&self.session, &active.session)
+            && SyncWeak::ptr_eq(&self.registration, &active.registration)
+            && active.is_current()
+    }
+}
+
 /// Advisory correlation only: no service connection, authority, role grant
 /// or session owner is retained by this observation.
 #[derive(Clone)]
@@ -722,6 +771,27 @@ impl DisplayConfigService {
                 .is_some_and(|source| Weak::ptr_eq(&source.session, &Rc::downgrade(session)))
             && registration.live.load(Ordering::Acquire)
             && !native.is_closed()
+    }
+
+    /// Observe the exact registered native lifetime only, including a
+    /// genuinely inactive/locked session. This does not return or weaken
+    /// an active publisher observation.
+    #[cfg(feature = "unified-shell-candidate")]
+    pub(crate) fn registration_lifetime(
+        self: &Rc<Self>,
+        session: &Rc<SessionController>,
+    ) -> Option<DisplayConfigRegistrationLifetime> {
+        let publisher = self.publisher.borrow();
+        let registration = publisher.as_ref()?;
+        if !self.publisher_registration_live(registration, session) {
+            return None;
+        }
+        Some(DisplayConfigRegistrationLifetime {
+            service: Rc::downgrade(self),
+            session: Rc::downgrade(session),
+            registration: Arc::downgrade(&registration.live),
+            terminal: Cell::new(false),
+        })
     }
 
     /// Read the original production registration on the compositor owner
@@ -1668,3 +1738,21 @@ mod publisher_observation_tests {
 #[cfg(test)]
 #[path = "display_config_service_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(all(test, feature = "unified-shell-candidate"))]
+mod pending_registration_lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn absent_original_registration_is_terminal_not_pending_readiness() {
+        let missing = DisplayConfigRegistrationLifetime {
+            service: Weak::new(),
+            session: Weak::new(),
+            registration: SyncWeak::new(),
+            terminal: Cell::new(false),
+        };
+        assert!(!missing.registration_live());
+        assert!(missing.terminal.get());
+        assert!(!missing.registration_live());
+    }
+}

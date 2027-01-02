@@ -30,6 +30,8 @@ pub mod session_runtime;
 pub mod wallpaper_runtime;
 
 mod external_shell;
+#[cfg(feature = "unified-shell-candidate")]
+mod pending_unified_shell;
 pub mod session_services_runtime;
 
 pub mod session_supervision;

@@ -491,6 +491,20 @@ impl PassiveShellSession {
         }
     }
 
+    /// Exact original attached source identity for an inactive candidate
+    /// plan, not a publisher or role admission.
+    #[cfg(feature = "unified-shell-candidate")]
+    pub(crate) fn pending_geometry_source_matches(
+        &self,
+        source: &Rc<DisplayConfigService>,
+    ) -> bool {
+        !self.stopped.get()
+            && self
+                .geometry_service
+                .borrow()
+                .ptr_eq(&Rc::downgrade(source))
+    }
+
     /// Called only by the already verified Unified child lease. All fallible
     /// checks run before registering either passive interface. The original
     /// active owner, exact host, and actual publisher must all agree.

@@ -1,8 +1,12 @@
 //! Actual non-rendering session owners shared by the compositor. The
 //! optional external shell uses narrowly supervised private connections;
 //! renderer/UI services are not claimed without their real presenter.
+#[cfg(not(feature = "unified-shell-candidate"))]
+use super::external_shell::ShellLaunchMode;
+#[cfg(feature = "unified-shell-candidate")]
+use super::pending_unified_shell::PendingUnifiedShell;
 use super::{
-    external_shell::{ExternalShell, ShellLaunchMode},
+    external_shell::ExternalShell,
     logging::{LogLevel, cf_wayland},
     process_environment::{child_environment, session_environment},
     wayland_initialization::WaylandInitialization,
@@ -242,6 +246,11 @@ pub struct SessionServicesRuntime {
     launcher_request: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     global_menu: RefCell<Option<Rc<GlobalMenuRuntime>>>,
     passive_shell: RefCell<Option<Rc<PassiveShellSession>>>,
+    #[cfg(feature = "unified-shell-candidate")]
+    candidate_geometry_source:
+        RefCell<Option<Weak<crate::ipc::display_config_service::DisplayConfigService>>>,
+    #[cfg(feature = "unified-shell-candidate")]
+    pending_unified_shell: RefCell<Option<Rc<PendingUnifiedShell>>>,
     mpris: RefCell<Option<Rc<MprisManager>>>,
     screenshot: RefCell<Option<Rc<dyn Fn(Action)>>>,
     applications: RefCell<Option<Rc<ApplicationsService>>>,
@@ -290,6 +299,10 @@ impl SessionServicesRuntime {
             launcher_request: RefCell::new(Some(Default::default())),
             global_menu: Default::default(),
             passive_shell: Default::default(),
+            #[cfg(feature = "unified-shell-candidate")]
+            candidate_geometry_source: Default::default(),
+            #[cfg(feature = "unified-shell-candidate")]
+            pending_unified_shell: Default::default(),
             mpris: Default::default(),
             screenshot: Default::default(),
             applications: Default::default(),
@@ -617,6 +630,11 @@ impl SessionServicesRuntime {
             && let Some(owner) = self.passive_shell.borrow().as_ref()
         {
             owner.attach_geometry_service(service);
+            #[cfg(feature = "unified-shell-candidate")]
+            if self.candidate_geometry_source.borrow().is_none() {
+                self.candidate_geometry_source
+                    .replace(Some(Rc::downgrade(service)));
+            }
         }
     }
 
@@ -637,14 +655,58 @@ impl SessionServicesRuntime {
             // Absent packages and user-owned ordinary clients remain normal.
             // Change the owner-selected mode only together with the complete
             // native GPUI/role route; installing lawn-shell is not a switch.
-            self.external.plan_start_mode(
-                ShellLaunchMode::Separate,
-                &self.ev,
-                &self.bindir,
-                session_environment(child_environment(), OsStr::new(&socket), None, ""),
-            )?;
-            self.external
-                .log_separate_startup(&self.bindir, self.passive_shell.borrow().as_ref());
+            let environment =
+                session_environment(child_environment(), OsStr::new(&socket), None, "");
+            #[cfg(not(feature = "unified-shell-candidate"))]
+            {
+                self.external.plan_start_mode(
+                    ShellLaunchMode::Separate,
+                    &self.ev,
+                    &self.bindir,
+                    environment,
+                )?;
+                self.external
+                    .log_separate_startup(&self.bindir, self.passive_shell.borrow().as_ref());
+            }
+            #[cfg(feature = "unified-shell-candidate")]
+            {
+                // One candidate plan, never a parallel or fallback separate
+                // shell. The actual native owner may still be Locked here;
+                // defer until the same original registration is genuinely
+                // active without delaying the compositor listener.
+                let original = self
+                    .passive_shell
+                    .borrow()
+                    .clone()
+                    .zip(self.launch.session.borrow().upgrade())
+                    .zip(
+                        self.candidate_geometry_source
+                            .borrow()
+                            .as_ref()
+                            .and_then(Weak::upgrade),
+                    );
+                let result = original
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
+                    .and_then(|((owner, session), service)| {
+                        PendingUnifiedShell::install(
+                            &self.ev,
+                            &self.external,
+                            &owner,
+                            &session,
+                            &service,
+                            &self.bindir,
+                            environment,
+                        )
+                    });
+                match result {
+                    Ok(pending) => {
+                        self.pending_unified_shell.replace(Some(pending));
+                    }
+                    Err(error) => warn(&format!(
+                        "Unified candidate unavailable: {error}; no separate shell selected"
+                    )),
+                }
+            }
             if self.bus.is_some() {
                 self.mpris
                     .replace(Some(MprisManager::new(&self.ev, self.bus.clone())));
@@ -658,6 +720,10 @@ impl SessionServicesRuntime {
     pub fn stop(&self) {
         if self.stopped.replace(true) {
             return;
+        }
+        #[cfg(feature = "unified-shell-candidate")]
+        if let Some(pending) = self.pending_unified_shell.take() {
+            pending.cancel();
         }
         self.launcher_request.take();
         self.launch.socket.take();

@@ -46,7 +46,8 @@ const STOP_WAIT: Duration = Duration::from_millis(500);
 /// presence, environment or the connecting client's process details.
 pub(super) enum ShellLaunchMode {
     Separate,
-    // No selector exists until the required native role paths are ready.
+    // Only an explicit non-default candidate build may defer selection to
+    // the genuine native owner; this is never an environment/argv policy.
     #[allow(dead_code)]
     Unified(Weak<PassiveShellSession>),
 }
@@ -755,6 +756,44 @@ impl ExternalShell {
             self.connections.replace(Some(connections));
         }
     }
+    /// Read the actual installed supervisor/session identity even while
+    /// inactive. This is not active admission or a launch decision.
+    #[cfg(feature = "unified-shell-candidate")]
+    pub(super) fn candidate_original_session(
+        &self,
+        owner: &PassiveShellSession,
+    ) -> Option<Rc<crate::session::session_controller::SessionController>> {
+        if self.stopped.get() || self.planned.get() {
+            return None;
+        }
+        self.connections
+            .borrow()
+            .as_ref()
+            .and_then(|connections| owner.supervised_session(connections))
+    }
+
+    /// An independently obtained strict active observation must agree with
+    /// the original registration held by the deferred plan. Planning still
+    /// runs its existing installation, supervisor and active checks again.
+    #[cfg(feature = "unified-shell-candidate")]
+    pub(super) fn candidate_current_publisher(
+        &self,
+        owner: &PassiveShellSession,
+        session: &Rc<crate::session::session_controller::SessionController>,
+        original: &crate::ipc::display_config_service::DisplayConfigRegistrationLifetime,
+    ) -> bool {
+        if self.stopped.get() || self.planned.get() {
+            return false;
+        }
+        self.connections
+            .borrow()
+            .as_ref()
+            .and_then(|connections| owner.supervisor_registration(connections))
+            .is_some_and(|(actual_session, active, _)| {
+                Rc::ptr_eq(&actual_session, session) && original.matches_active(&active)
+            })
+    }
+
     fn unified_startup_prerequisites(
         &self,
         bindir: &Path,
