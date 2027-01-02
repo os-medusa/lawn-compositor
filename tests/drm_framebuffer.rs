@@ -3819,12 +3819,22 @@ fn profile_tracks_exact_output_transactions_without_observing_protected_frames()
         let mut c = OutputFixture::new(true, true);
         c.enable();
         c.flip(1, 1); // the blocking modeset owns scanout, not a pending draw
-        let clock = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-        let stamp = clock.tv_sec * NS_SECOND + clock.tv_nsec / 1000 * 1000;
+        let real_now = lawn_compositor::render::output_scheduler::monotonic_now;
+        c.now.set(real_now());
+        c.request();
+        c.request(); // coalesced, most recent admitted request owns the sample
+        // The mock DRM wire truncates timestamps to microseconds. Wait for
+        // that representation boundary, not for real presentation.
+        let minimum = real_now() + 1000;
+        let stamp = loop {
+            let now = real_now() / 1000 * 1000;
+            if now >= minimum {
+                break now;
+            }
+        };
         c.now.set(stamp);
         c.host.drawn_at = Some(stamp);
-        c.request();
-        c.draw_due(); // normal nonblocking commit owns the pending draw sample
+        c.driver.wakeup(&mut c.host); // preserves clock sampled after demand
         c.flip(2, 2);
         c.host.drawn_at = None;
         c.request();
@@ -3920,6 +3930,20 @@ fn profile_tracks_exact_output_transactions_without_observing_protected_frames()
     assert_eq!(renderer["args"]["output"], c);
     assert_eq!(renderer["args"]["frame"], "2");
     assert_eq!(renderer["ts"], first["ts"]); // both injected stamps were identical
+    let selected: Vec<_> = events
+        .iter()
+        .filter(|e| e["name"] == "frame.demand_selected")
+        .collect();
+    assert_eq!(selected.len(), 1); // no fake stamp, idle, queue or protected sample
+    let selected = selected[0];
+    assert_eq!(selected["args"], first["args"]); // exact cookie and frame
+    let requests: Vec<_> = events
+        .iter()
+        .filter(|e| e["name"] == "demand.scene" && e["args"]["output"] == c)
+        .collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(selected["ts"], requests[1]["ts"]); // latest coalesced request, not newest event at completion
+    assert!(selected["ts"].as_f64().unwrap() <= first["ts"].as_f64().unwrap());
     assert!(!events.iter().any(|e| e["name"] == "gpu.draw_complete"));
 
     assert_eq!(issued.len(), 9);

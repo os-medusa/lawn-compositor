@@ -322,6 +322,9 @@ pub struct EglContext {
     gl_info: RefCell<GlInfo>,
     gl: OnceCell<glow::Context>,
     observed_loss: Cell<bool>,
+    // Shared by every timer pool on this exact GL context. The EXT disjoint
+    // flag is destructive on observation, so a pool-local generation is unsafe.
+    timer_epoch: Cell<u64>,
     window_configs: RefCell<BTreeMap<u32, Option<egl::Config>>>,
     retirement: RefCell<Option<EglSurface>>,
 }
@@ -476,6 +479,7 @@ impl EglContext {
             gl_info: RefCell::new(info),
             gl: OnceCell::new(),
             observed_loss: Cell::new(false),
+            timer_epoch: Cell::new(0),
             window_configs: RefCell::default(),
             retirement: RefCell::default(),
         }))
@@ -709,7 +713,24 @@ impl EglContext {
         };
         self.record_gl_error(unsafe { gl.get_error() })
     }
+    pub(super) fn timer_epoch(&self) -> u64 {
+        self.timer_epoch.get()
+    }
+    pub(super) fn observe_timer_disjoint(&self, disjoint: bool) {
+        let epoch = self.timer_epoch();
+        if epoch == 0 || disjoint {
+            self.timer_epoch.set(epoch.saturating_add(1));
+        }
+    }
+    // Only the opt-in profiler needs affirmative robustness support.
+    // Do not drain GL errors belonging to the renderer's normal operations.
+    pub(super) fn profile_timer_healthy(&self) -> bool {
+        self.reset_status_impl(true, false)
+    }
     fn reset_status_clean(&self) -> bool {
+        self.reset_status_impl(false, true)
+    }
+    fn reset_status_impl(&self, require_query: bool, check_gl_error: bool) -> bool {
         if self.observed_loss.get() || !self.is_current() {
             return false;
         }
@@ -718,7 +739,7 @@ impl EglContext {
             && !self.info().version.starts_with("OpenGL ES 3.2")
         {
             // No robustness query: known EGL/GL context loss is still sticky.
-            return true;
+            return !require_query;
         }
         let query = [
             (
@@ -745,7 +766,7 @@ impl EglContext {
             self.observed_loss.set(true);
             return false;
         }
-        self.checked_gl_error() == glow::NO_ERROR
+        !check_gl_error || self.checked_gl_error() == glow::NO_ERROR
     }
     pub fn flush(&self) -> bool {
         if self.observed_loss.get() {

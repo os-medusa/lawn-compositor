@@ -21,6 +21,7 @@ use crate::core::frame_profile as profile;
 use crate::render::{
     color_transform::ColorTransform,
     cursor_sink::CursorImage,
+    gpu_timer::GpuDurationSample,
     output_scheduler::{Duration, OutputScheduler, Reason, SECOND, Time, WakeHint},
     presentation::{PresentationOutput, PresentationSubmission},
     refresh_mode::RefreshMode,
@@ -48,6 +49,8 @@ pub struct DrawRequest {
     pub allow_promotion: bool,
     /// Exact output-owner secure route, including locking/unlocking cover.
     pub secure_scanout: bool,
+    /// Exact ordinary capture generation; zero disables any additional queries.
+    profile_scope: Option<DrawProfileScope>,
     pub retry: bool,
     pub force_full_repaint: bool,
     pub previous_composited: PlaneContent,
@@ -56,6 +59,26 @@ pub struct DrawRequest {
     /// Source encoded-value tint only when KMS cannot apply it.
     pub software_tint: ColorTransform,
 }
+// Recheck the original shared admission revision at the actual render
+// boundary. A reentrant prepare callback may have started a lock transition.
+struct DrawProfileScope {
+    generation: u64,
+    revision: u64,
+    gate: Rc<Cell<VrrAdmission>>,
+}
+impl DrawRequest {
+    pub(crate) fn profile_generation(&self) -> u64 {
+        self.profile_scope
+            .as_ref()
+            .filter(|scope| {
+                profile::generation() == scope.generation
+                    && scope.gate.get().revision == scope.revision
+                    && !scope.gate.get().secure
+            })
+            .map_or(0, |scope| scope.generation)
+    }
+}
+
 /// The result of source renderAttempt, before acceptance into an output slot.
 pub struct PreparedFrame {
     pub planes: Vec<PlaneContent>,
@@ -336,7 +359,8 @@ struct OutputCounters {
 struct FlipToken {
     cookie: u64,
     // A secure commit must not appear later as ordinary work after unlock.
-    profile_ordinary: bool,
+    profile_generation: u64,
+    profile_secure_epoch: u64,
     acquires: Vec<Rc<SyncFence>>,
     topology_epoch: u64,
     clock_epoch: u64,
@@ -363,6 +387,7 @@ pub(crate) struct VrrAdmission {
     pub(crate) topology: bool,
     pub(crate) mapping: bool,
     pub(crate) secure: bool,
+    secure_epoch: u64,
     topology_epoch: u64,
     request_epoch: u64,
     revision: u64,
@@ -417,6 +442,7 @@ impl VrrAdmission {
     pub(crate) fn set_secure(&mut self, blocked: bool) {
         if self.secure != blocked {
             self.secure = blocked;
+            self.secure_epoch = self.secure_epoch.checked_add(1).expect("secure epoch");
             self.revise();
         }
     }
@@ -439,6 +465,44 @@ impl Drop for ProfileSpan {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProfileDemand {
+    serial: u64,
+    time: Time,
+    generation: u64,
+    secure_epoch: u64,
+}
+impl ProfileDemand {
+    fn selected(
+        self,
+        generation: u64,
+        secure_epoch: u64,
+        consumed: u64,
+        snapshot: u64,
+    ) -> Option<Time> {
+        (self.generation == generation
+            && self.secure_epoch == secure_epoch
+            && self.serial > consumed
+            && self.serial <= snapshot)
+            .then_some(self.time)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProfileFrame {
+    serial: u64,
+    generation: u64,
+    secure_epoch: u64,
+    demand: Option<Time>,
+}
+#[derive(Default)]
+struct OutputProfile {
+    demand: Option<ProfileDemand>,
+    // At most the current attempt and the existing bounded queue. Retain
+    // entries across scheduler suspension until their owner discards them.
+    frames: Vec<ProfileFrame>,
+}
+
 struct CommitReceipt {
     fence: SyncFence,
     presentation: PresentationCommitState,
@@ -459,6 +523,7 @@ pub struct DrmOutputFrames {
     // CRTC alone (multi-device), pointer address, or a reusable connector.
     profile_output: u64,
     profile_private_through: u64,
+    profile_frames: Option<Box<OutputProfile>>,
     presentation_output: Option<Rc<PresentationOutput>>,
     now: Rc<dyn Fn() -> Time>,
     session_active: Box<dyn Fn() -> bool>,
@@ -557,6 +622,7 @@ impl DrmOutputFrames {
                 0
             },
             profile_private_through: 0,
+            profile_frames: profile::configured().then(|| Box::new(OutputProfile::default())),
             presentation_output: None,
             now,
             session_active: Box::new(session_active),
@@ -1256,7 +1322,7 @@ impl DrmOutputFrames {
     ) {
         debug_assert!(self.configuring);
         self.timeout_deadline = None;
-        self.scheduler.suspend();
+        self.suspend_profiled();
         self.set_vrr_drain(false);
         self.vrr_force_frame = false;
         self.frames.discard_queued();
@@ -1565,6 +1631,9 @@ impl DrmOutputFrames {
         // Discard/queue/reassert hooks may run after unlock. Do not label an
         // already issued serial as ordinary simply because the gate reopened.
         self.profile_private_through = self.scheduler.last_issued_serial();
+        if let Some(profiler) = &mut self.profile_frames {
+            profiler.demand = None;
+        }
         self.sync_adaptive_queue_depth();
         self.reconcile_vrr_admission();
         self.withdraw_secure_presentation();
@@ -1693,30 +1762,106 @@ impl DrmOutputFrames {
     }
     // The gate changes synchronously; application of secure scanout may be deferred.
     // Check both so profiling never observes work in either half of a transition.
-    fn trace_output(&self, frame: u64) -> Option<u64> {
-        (self.profile_output != 0
-            && (frame == 0 || frame > self.profile_private_through)
-            && !self.secure_scanout
-            && !self.vrr_admission.get().secure)
-            .then_some(self.profile_output)
+    fn trace_generation(&self, frame: u64) -> u64 {
+        if self.profile_output == 0 || self.secure_scanout || self.vrr_admission.get().secure {
+            return 0;
+        }
+        let generation = profile::generation();
+        if frame == 0 || generation == 0 {
+            return generation;
+        }
+        if frame <= self.profile_private_through {
+            return 0;
+        }
+        self.profile_frame(frame)
+            .filter(|mark| {
+                mark.generation == generation
+                    && mark.secure_epoch == self.vrr_admission.get().secure_epoch
+            })
+            .map_or(0, |mark| mark.generation)
+    }
+    fn profile_frame(&self, frame: u64) -> Option<ProfileFrame> {
+        self.profile_frames
+            .as_ref()?
+            .frames
+            .iter()
+            .find(|mark| mark.serial == frame)
+            .copied()
+    }
+    fn forget_profile_frame(&mut self, frame: u64) {
+        if let Some(owner) = &mut self.profile_frames {
+            owner.frames.retain(|mark| mark.serial != frame);
+        }
     }
     fn trace_instant(&self, name: &'static str, frame: u64) {
-        if let Some(output) = self.trace_output(frame) {
-            profile::instant(name, output, frame);
+        let generation = self.trace_generation(frame);
+        if generation != 0 {
+            profile::instant_for(generation, name, self.profile_output, frame);
         }
     }
     fn trace_span(&self, name: &'static str, frame: u64) -> Option<ProfileSpan> {
-        if !profile::enabled() {
-            return None;
-        }
-        self.trace_output(frame).map(|output| ProfileSpan {
-            elapsed: Some(profile::span(name, output, frame)),
+        let generation = self.trace_generation(frame);
+        (generation != 0).then(|| ProfileSpan {
+            elapsed: Some(profile::span_for(
+                generation,
+                name,
+                self.profile_output,
+                frame,
+            )),
             revision: self.vrr_admission.get().revision,
             gate: Rc::clone(&self.vrr_admission),
         })
     }
-    fn trace_flip_output(&self, token: &FlipToken) -> Option<u64> {
-        self.trace_output(0).filter(|_| token.profile_ordinary)
+    fn trace_flip_generation(&self, frame: u64, token: &FlipToken) -> u64 {
+        let generation = self.trace_generation(0);
+        if generation != 0
+            && generation == token.profile_generation
+            && token.profile_secure_epoch == self.vrr_admission.get().secure_epoch
+            && frame > self.profile_private_through
+        {
+            generation
+        } else {
+            0
+        }
+    }
+    fn begin_profiled(&mut self, select_demand: bool) -> u64 {
+        if self.profile_output == 0 {
+            return self.scheduler.begin();
+        }
+        let generation = self.trace_generation(0);
+        let secure_epoch = self.vrr_admission.get().secure_epoch;
+        let frame = self.scheduler.begin();
+        if frame == 0 {
+            return frame;
+        }
+        let (consumed, snapshot) = self.scheduler.demand_selection();
+        if let Some(owner) = &mut self.profile_frames {
+            owner.frames.retain(|mark| {
+                self.outstanding.contains(&mark.serial) || self.tokens.contains_key(&mark.serial)
+            });
+            if generation != 0 {
+                let demand = select_demand
+                    .then(|| {
+                        owner.demand.and_then(|demand| {
+                            demand.selected(generation, secure_epoch, consumed, snapshot)
+                        })
+                    })
+                    .flatten();
+                owner.frames.push(ProfileFrame {
+                    serial: frame,
+                    generation,
+                    secure_epoch,
+                    demand,
+                });
+            }
+        }
+        frame
+    }
+    fn suspend_profiled(&mut self) {
+        if let Some(owner) = &mut self.profile_frames {
+            owner.demand = None;
+        }
+        self.scheduler.suspend();
     }
     pub fn schedule_frame(&mut self, reason: Reason, full_repaint: bool) {
         self.schedule_frame_with_hint(reason, full_repaint, WakeHint::Unknown);
@@ -1730,17 +1875,6 @@ impl DrmOutputFrames {
         if !self.accepts_frame_requests() {
             return;
         }
-        // Requests may coalesce or wait across a suspend; they have no frame ID yet.
-        self.trace_instant(
-            match reason {
-                Reason::Startup => "demand.startup",
-                Reason::Resume => "demand.resume",
-                Reason::Scene => "demand.scene",
-                Reason::Surface => "demand.surface",
-                Reason::Decoration => "demand.decoration",
-            },
-            0,
-        );
         if matches!(reason, Reason::Startup | Reason::Resume) {
             self.force_frame = true;
         }
@@ -1748,6 +1882,26 @@ impl DrmOutputFrames {
             .full_repaint_query
             .as_ref()
             .is_some_and(|query| query());
+        // Timestamp the request at actual scheduler admission, not a
+        // particular user event or external hierarchy notification.
+        let generation = self.trace_generation(0);
+        let demand = (generation != 0).then(|| {
+            let time = crate::render::output_scheduler::monotonic_now();
+            profile::instant_at_for(
+                generation,
+                match reason {
+                    Reason::Startup => "demand.startup",
+                    Reason::Resume => "demand.resume",
+                    Reason::Scene => "demand.scene",
+                    Reason::Surface => "demand.surface",
+                    Reason::Decoration => "demand.decoration",
+                },
+                self.profile_output,
+                0,
+                time,
+            );
+            (time, self.vrr_admission.get().secure_epoch)
+        });
         if !full_repaint
             && !scene_full
             && !self.force_frame
@@ -1761,6 +1915,16 @@ impl DrmOutputFrames {
             }
         } else {
             self.scheduler.request(reason, full_repaint || scene_full);
+        }
+        if let Some((time, secure_epoch)) = demand
+            && let Some(owner) = &mut self.profile_frames
+        {
+            owner.demand = Some(ProfileDemand {
+                generation,
+                secure_epoch,
+                time,
+                serial: self.scheduler.request_serial(),
+            });
         }
     }
     pub fn warm_up(&mut self) {
@@ -1928,15 +2092,16 @@ impl DrmOutputFrames {
         );
         drop(submit_span);
         let (token, issued_at) = token.zip(issued_at)?;
-        let profile_output = self.trace_output(frame);
-        if let Some(output) = profile_output {
-            profile::transaction(
+        let profile_generation = self.trace_generation(frame);
+        if profile_generation != 0 {
+            profile::transaction_for(
+                profile_generation,
                 if modeset {
                     "kms.modeset_accepted"
                 } else {
                     "kms.commit_accepted"
                 },
-                output,
+                self.profile_output,
                 frame,
                 token,
             );
@@ -1955,7 +2120,12 @@ impl DrmOutputFrames {
             frame,
             FlipToken {
                 cookie: token,
-                profile_ordinary: profile_output.is_some(),
+                profile_generation,
+                profile_secure_epoch: if profile_generation != 0 {
+                    self.vrr_admission.get().secure_epoch
+                } else {
+                    0
+                },
                 acquires: planes
                     .iter()
                     .filter_map(|plane| plane.acquire_fence.clone())
@@ -2009,12 +2179,12 @@ impl DrmOutputFrames {
             && let Some(retained) = self.frames.retained_planes().map(<[PlaneContent]>::to_vec)
         {
             self.scheduler.resume();
-            let frame = self.scheduler.begin();
+            let frame = self.begin_profiled(false);
             let receipt = (frame != 0)
                 .then(|| self.commit(&retained, true, frame, None))
                 .flatten();
             let Some(receipt) = receipt else {
-                self.scheduler.suspend();
+                self.suspend_profiled();
                 return false;
             };
             let presentation = receipt.presentation;
@@ -2030,14 +2200,14 @@ impl DrmOutputFrames {
         }
         self.enabled = true;
         self.scheduler.resume();
-        let frame = self.scheduler.begin();
+        let frame = self.begin_profiled(false);
         if frame == 0 || !self.render_frame(frame, true, None, host) {
             if frame != 0 {
                 self.discard(frame);
             }
             self.protect_without_reader(); // Reader may have failed inside TEST_ONLY.
             self.enabled = false;
-            self.scheduler.suspend();
+            self.suspend_profiled();
             return false;
         }
         self.route_proof = RouteProof::Configured;
@@ -2052,6 +2222,7 @@ impl DrmOutputFrames {
     }
     fn record_discard(&mut self, frame: u64) {
         self.trace_instant("frame.discarded", frame);
+        self.forget_profile_frame(frame);
         self.events.push(OutputFrameEvent::Discarded { frame });
     }
     fn attempt(
@@ -2074,6 +2245,7 @@ impl DrmOutputFrames {
             return false;
         }
         let blended = self.blends_color_transform();
+        let generation = self.trace_generation(frame);
         let request = DrawRequest {
             mode_blob: self.mode_blob,
             frame,
@@ -2082,6 +2254,11 @@ impl DrmOutputFrames {
             modeset,
             allow_promotion,
             secure_scanout: self.secure_scanout,
+            profile_scope: (generation != 0).then(|| DrawProfileScope {
+                generation,
+                revision: self.vrr_admission.get().revision,
+                gate: self.vrr_admission.clone(),
+            }),
             retry,
             force_full_repaint: self.retry_full_repaint || retry || self.untinted_repaints > 0,
             hdr_active: self.hdr_active(),
@@ -2254,7 +2431,7 @@ impl DrmOutputFrames {
             return;
         }
         self.reconcile_vrr_admission();
-        let frame = self.scheduler.begin();
+        let frame = self.begin_profiled(true);
         if frame == 0 {
             return;
         }
@@ -2482,8 +2659,15 @@ impl DrmOutputFrames {
             .remove(&frame)
             .expect("matching native flip owner");
         // This is dispatch time, not the time photons reached the display.
-        if let Some(output) = self.trace_flip_output(&token) {
-            profile::transaction("kms.flip_dispatched", output, frame, token.cookie);
+        let generation = self.trace_flip_generation(frame, &token);
+        if generation != 0 {
+            profile::transaction_for(
+                generation,
+                "kms.flip_dispatched",
+                self.profile_output,
+                frame,
+                token.cookie,
+            );
         }
         let presented = self.observe_flip_clock(&token, event);
         self.frames
@@ -2541,10 +2725,11 @@ impl DrmOutputFrames {
         self.sync_refresh_clock_authority();
         // Consume the native query/fence once, irrespective of profiling. A
         // completion is a point on the monotonic timeline, not elapsed GPU time.
-        let drawn = self
+        let observed_generation = self.trace_flip_generation(frame, token);
+        let (drawn, duration) = self
             .frames
-            .pending_draw_observation(frame)
-            .filter(|seen| self.scheduler.accept_draw_observation(frame, *seen));
+            .pending_profiled_draw_observation(frame, observed_generation);
+        let drawn = drawn.filter(|seen| self.scheduler.accept_draw_observation(frame, *seen));
         if self.frames.advance_observed_scanout(frame) {
             self.commit_queued();
         }
@@ -2553,24 +2738,62 @@ impl DrmOutputFrames {
         let paced_stamp = presented
             .filter(|_| self.accepted_refresh_mode().is_some())
             .map(PresentationTimestamp::nanos);
-        let output = self.trace_flip_output(token).unwrap_or(0);
-        if self.scheduler.complete_profiled(frame, paced_stamp, output) {
-            if output != 0 && profile::enabled() {
-                if let Some((name, done)) = drawn.and_then(|draw| {
+        let generation = self.trace_flip_generation(frame, token);
+        let output = if generation == 0 {
+            0
+        } else {
+            self.profile_output
+        };
+        if self
+            .scheduler
+            .complete_profiled(frame, paced_stamp, output, generation)
+        {
+            if generation != 0 {
+                let mark = drawn.and_then(|draw| {
                     draw.profile_marker(presented.map(PresentationTimestamp::nanos))
-                }) {
-                    profile::instant_at(name, output, frame, done);
+                });
+                if let Some((name, done)) = mark {
+                    profile::instant_at_for(generation, name, output, frame, done);
+                }
+                if generation == observed_generation
+                    && let Some(duration) = duration
+                {
+                    // A GPU interval needs both the original paired proof and
+                    // this accepted draw observation; do not use fallback time.
+                    let duration = match duration {
+                        GpuDurationSample::Measured(_)
+                            if !mark.is_some_and(|(name, _)| name == "gpu.draw_complete") =>
+                        {
+                            GpuDurationSample::Unavailable
+                        }
+                        other => other,
+                    };
+                    duration.emit(generation, output, frame);
                 }
                 if let Some(stamp) = presented {
-                    profile::transaction_at(
+                    profile::transaction_at_for(
+                        generation,
                         "kms.presented",
                         output,
                         frame,
                         token.cookie,
                         stamp.nanos(),
                     );
+                    if let Some(demand) = self.profile_frame(frame).and_then(|mark| mark.demand)
+                        && stamp.nanos() >= demand
+                    {
+                        profile::transaction_at_for(
+                            generation,
+                            "frame.demand_selected",
+                            output,
+                            frame,
+                            token.cookie,
+                            demand,
+                        );
+                    }
                 }
             }
+            self.forget_profile_frame(frame);
             self.outstanding.retain(|f| *f != frame);
             self.events.push(OutputFrameEvent::ImagePresented {
                 frame,
@@ -2587,7 +2810,7 @@ impl DrmOutputFrames {
             self.invalidate_vrr_clock();
             self.route_proof = RouteProof::Unknown;
             self.frames.withdraw_secure();
-            self.scheduler.suspend();
+            self.suspend_profiled();
             // Feedback is invalidated immediately, but scanout/pending
             // buffers are retained until KMS confirms a replacement.
             self.frames.abandon_presentation();
@@ -2753,7 +2976,7 @@ impl DrmOutputFrames {
         self.set_vrr_drain(false);
         self.vrr_force_frame = false;
         self.timeout_deadline = None;
-        self.scheduler.suspend();
+        self.suspend_profiled();
         self.hide_cursor();
         if !(self.session_active)() {
             return Err(io::ErrorKind::NotConnected.into());
@@ -2788,7 +3011,7 @@ impl DrmOutputFrames {
         self.set_vrr_drain(false);
         self.vrr_force_frame = false;
         self.timeout_deadline = None;
-        self.scheduler.suspend();
+        self.suspend_profiled();
         if let Some(cursor) = &self.cursor {
             cursor.borrow_mut().abandon_removed_device();
         }
@@ -2825,7 +3048,7 @@ impl DrmOutputFrames {
             self.scheduler.set_refresh_mode(RefreshMode::Fixed);
         }
         self.timeout_deadline = None;
-        self.scheduler.suspend();
+        self.suspend_profiled();
         self.set_vrr_drain(false);
         self.vrr_force_frame = false;
         self.frames.discard_queued();
@@ -2866,5 +3089,27 @@ impl Drop for DrmOutputFrames {
         }
         // A failed/inactive disable leaves committed frames unproven.
         // SubmittedFrame::drop quarantines those storage owners.
+    }
+}
+
+#[cfg(test)]
+mod profile_demand_tests {
+    use super::ProfileDemand;
+
+    #[test]
+    fn selects_only_a_request_consumed_by_that_attempt_and_capture() {
+        let latest = ProfileDemand {
+            serial: 11,
+            time: 120,
+            generation: 2,
+            secure_epoch: 4,
+        };
+        // Requests 9..11 coalesced; latest accepted request belongs to the
+        // real scheduler snapshot, not a time-nearest prepared image.
+        assert_eq!(latest.selected(2, 4, 8, 11), Some(120));
+        assert_eq!(latest.selected(2, 4, 8, 10), None); // request after begin
+        assert_eq!(latest.selected(2, 4, 11, 12), None); // consumed/skipped earlier
+        assert_eq!(latest.selected(3, 4, 8, 11), None); // prior capture
+        assert_eq!(latest.selected(2, 5, 8, 11), None); // secure transition
     }
 }

@@ -7,7 +7,7 @@ use super::{
     scanout_controller::PlaneContent,
 };
 use crate::render::{
-    gpu_timer::GpuMark,
+    gpu_timer::{GpuDurationSample, GpuMark},
     output_scheduler::{DrawObservation, DrawRoute, DrawTimeSource},
     presentation::PresentationSubmission,
     scanout::ScanoutDeviceId,
@@ -158,11 +158,14 @@ impl SubmittedFrame {
     pub fn set_drawn_mark(&mut self, mark: GpuMark) {
         self.drawn_mark = mark;
     }
-    fn take_draw_observation(&mut self) -> Option<DrawObservation> {
+    fn take_draw_observation(
+        &mut self,
+        generation: u64,
+    ) -> (Option<DrawObservation>, Option<GpuDurationSample>) {
         let mark = std::mem::take(&mut self.drawn_mark);
         let timestamp = self.drawn_at.take();
-        let evidence = mark
-            .reached()
+        let (reached, duration) = mark.observe_for(generation);
+        let evidence = reached
             .map(|done| (done, DrawTimeSource::GpuMark))
             .or(timestamp.map(|done| (done, DrawTimeSource::RendererTimestamp)))
             .or_else(|| {
@@ -172,17 +175,22 @@ impl SubmittedFrame {
             });
         drop(mark);
         self.drawn_fence.reset();
-        let (done, source) = evidence?;
+        if evidence.is_none() && duration.is_none() {
+            return (None, None);
+        }
         let route = PresentRoute::from_prepared_planes(&self.planes).map(|route| match route {
             PresentRoute::Composited => DrawRoute::Composited,
             PresentRoute::CompositedWithOverlays { .. } => DrawRoute::Hybrid,
             PresentRoute::DirectScanout { .. } => DrawRoute::Direct,
         });
-        Some(DrawObservation {
+        let observation = evidence.map(|(done, source)| DrawObservation {
             done,
             source,
             route,
-        })
+        });
+        let duration =
+            duration.filter(|_| matches!(route, Some(DrawRoute::Composited | DrawRoute::Hybrid)));
+        (observation, duration)
     }
     fn release(&mut self, fence: &SyncFence) {
         self.committed = false;
@@ -395,10 +403,19 @@ impl OutputFrames {
             .map(|sample| sample.done)
     }
     pub fn pending_draw_observation(&mut self, frame: u64) -> Option<DrawObservation> {
+        self.pending_profiled_draw_observation(frame, 0).0
+    }
+    pub(crate) fn pending_profiled_draw_observation(
+        &mut self,
+        frame: u64,
+        generation: u64,
+    ) -> (Option<DrawObservation>, Option<GpuDurationSample>) {
         self.pending
             .as_mut()
             .filter(|p| p.frame == frame)
-            .and_then(SubmittedFrame::take_draw_observation)
+            .map_or((None, None), |pending| {
+                pending.take_draw_observation(generation)
+            })
     }
     /// The actual output can use the same buffer advancement for a confirmed
     /// event or the source's explicit lost-flip timeout path.

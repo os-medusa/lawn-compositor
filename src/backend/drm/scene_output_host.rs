@@ -15,7 +15,7 @@ use crate::{
         color_transform::ColorTransform,
         egl_render_target::EglGbmTarget,
         egl_renderer::EglRenderer,
-        gpu_timer::GpuMark,
+        gpu_timer::{GpuMark, GpuProfileStart},
         output_render_context::OutputRenderContext,
         presentation::PresentationSubmission,
         renderer::{Renderer, TextureUploader},
@@ -67,6 +67,11 @@ pub trait NativeFrameRenderer: Renderer + TextureUploader + 'static {
     /// A command-buffer backend can instead return its actual completion from
     /// `CompositedTarget::finish_with_completion` after successful submission.
     fn before_target_finish(&mut self) -> DrawCompletion;
+    // Timing belongs to the actual scene composition branch, after the
+    // direct plane decision; generic renderers never manufacture a duration.
+    fn profile_draw_start(&self, generation: u64) -> GpuProfileStart {
+        GpuProfileStart::unsupported(generation)
+    }
 }
 
 /// Optional feedback for scheduler timing. This is not KMS presentation proof,
@@ -92,6 +97,9 @@ impl NativeFrameRenderer for EglRenderer {
     }
     fn tint_frame(&mut self, transform: ColorTransform) {
         EglRenderer::tint_frame(self, transform);
+    }
+    fn profile_draw_start(&self, generation: u64) -> GpuProfileStart {
+        EglRenderer::profile_draw_start(self, generation)
     }
     fn before_target_finish(&mut self) -> DrawCompletion {
         if self.marks_drawn() {
@@ -613,6 +621,16 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                     !req.secure_scanout && !auth_ui_required && capture_idle,
                     &self.scene,
                 );
+                let generation = req.profile_generation();
+                let start = if generation != 0
+                    && !req.secure_scanout
+                    && !auth_ui_required
+                    && capture_idle
+                {
+                    renderer.profile_draw_start(generation)
+                } else {
+                    GpuProfileStart::default()
+                };
                 let damage_scene_epoch = Node::control_mutation_epoch();
                 binding.render_scene(&self.scene, &mut *renderer);
                 if auth_ui_required && !renderer.state().auth_ui_painted {
@@ -632,6 +650,9 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                     self.target.finish_with_completion(&mut renderer)
                 };
                 completion = finished.completion;
+                if generation != 0 && req.profile_generation() == generation {
+                    completion.drawn_mark.attach_profile_start(start);
+                }
                 self.composited_swapped = finished.swapped;
                 if finished.swapped {
                     self.composited_overlays = overlays;

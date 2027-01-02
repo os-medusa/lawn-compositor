@@ -6,9 +6,16 @@ use super::{
     egl_context::EglContext,
     output_scheduler::{Time, monotonic_now},
 };
+use crate::core::frame_profile as profile;
 use glow::HasContext;
-use std::{cell::RefCell, num::NonZeroU32, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    num::NonZeroU32,
+    rc::Rc,
+};
 
+const MAX_PROFILE_START_QUERIES: usize = 8;
+const QUERY_COUNTER_BITS_EXT: u32 = 0x8864;
 const TIMESTAMP_EXT: u32 = 0x8e28;
 const QUERY_RESULT_EXT: u32 = 0x8866;
 const QUERY_RESULT_AVAILABLE_EXT: u32 = 0x8867;
@@ -17,8 +24,15 @@ type Gen = unsafe extern "system" fn(i32, *mut u32);
 type Get32 = unsafe extern "system" fn(u32, u32, *mut u32);
 type Get64 = unsafe extern "system" fn(u32, u32, *mut u64);
 type Counter = unsafe extern "system" fn(u32, u32);
+type GetQuery = unsafe extern "system" fn(u32, u32, *mut i32);
 
 trait Queries {
+    fn timestamp_bits(&self, _: &EglContext) -> i32 {
+        0
+    }
+    fn profile_healthy(&self, context: &EglContext) -> bool {
+        context.profile_timer_healthy()
+    }
     fn generate(&self) -> Option<NonZeroU32>;
     fn counter(&self, query: NonZeroU32);
     fn ready(&self, query: NonZeroU32) -> bool;
@@ -61,6 +75,15 @@ impl NativeQueries {
     }
 }
 impl Queries for NativeQueries {
+    fn timestamp_bits(&self, context: &EglContext) -> i32 {
+        let Some(proc) = context.proc_address("glGetQueryivEXT") else {
+            return 0;
+        };
+        let get: GetQuery = unsafe { std::mem::transmute(proc) };
+        let mut bits = 0;
+        unsafe { get(TIMESTAMP_EXT, QUERY_COUNTER_BITS_EXT, &mut bits) };
+        bits
+    }
     fn generate(&self) -> Option<NonZeroU32> {
         let mut name = 0;
         unsafe {
@@ -105,12 +128,20 @@ struct Pool {
     context: Rc<EglContext>,
     queries: Box<dyn Queries>,
     idle: RefCell<Vec<NonZeroU32>>,
+    profile_idle: RefCell<Vec<NonZeroU32>>,
+    profile_allocated: Cell<usize>,
+    profile_support: Cell<Option<bool>>,
 }
 impl Drop for Pool {
     fn drop(&mut self) {
         if let Ok(_scope) = self.context.scoped_current() {
             if let Some(gl) = self.context.gl() {
-                for query in self.idle.get_mut().drain(..) {
+                for query in self
+                    .idle
+                    .get_mut()
+                    .drain(..)
+                    .chain(self.profile_idle.get_mut().drain(..))
+                {
                     self.queries.delete(gl, query);
                 }
             }
@@ -124,10 +155,83 @@ fn calibrate(gpu_reached: u64, gpu_now: i64, cpu_now: Time) -> Option<Time> {
     cpu_now.checked_sub(gpu_now.checked_sub(reached)?)
 }
 
+/// A start marker for one accepted ordinary composition attempt. Never shared
+/// with other draws or reused as a completion query.
+#[derive(Default)]
+pub struct GpuProfileStart {
+    generation: u64,
+    state: StartState,
+}
+
+#[derive(Default)]
+enum StartState {
+    #[default]
+    Disabled,
+    Unsupported,
+    Unavailable,
+    Query(StartQuery),
+}
+
+struct StartQuery {
+    pool: Rc<Pool>,
+    query: NonZeroU32,
+    epoch: u64,
+    issued_at: Time,
+}
+impl Drop for StartQuery {
+    fn drop(&mut self) {
+        self.pool.profile_idle.borrow_mut().push(self.query);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GpuDurationSample {
+    Measured(u64),
+    Unsupported,
+    Unavailable,
+}
+
+impl GpuDurationSample {
+    pub(crate) fn emit(self, generation: u64, output: u64, frame: u64) {
+        match self {
+            Self::Measured(ns) => {
+                profile::counter_for(generation, "gpu.render_elapsed_ns", output, frame, ns)
+            }
+            Self::Unsupported => {
+                profile::instant_for(generation, "gpu.timer_unsupported", output, frame)
+            }
+            Self::Unavailable => {
+                profile::instant_for(generation, "gpu.timer_sample_unavailable", output, frame)
+            }
+        }
+    }
+}
+
+impl GpuProfileStart {
+    pub fn unsupported(generation: u64) -> Self {
+        Self {
+            generation,
+            state: StartState::Unsupported,
+        }
+    }
+
+    fn sample_for(&self, generation: u64) -> Option<GpuDurationSample> {
+        if generation == 0 || generation != self.generation {
+            return None;
+        }
+        match self.state {
+            StartState::Disabled => None,
+            StartState::Unsupported => Some(GpuDurationSample::Unsupported),
+            StartState::Unavailable | StartState::Query(_) => Some(GpuDurationSample::Unavailable),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct GpuMark {
     pool: Option<Rc<Pool>>,
     query: Option<NonZeroU32>,
+    profile_start: GpuProfileStart,
 }
 impl GpuMark {
     pub fn is_valid(&self) -> bool {
@@ -136,20 +240,75 @@ impl GpuMark {
     /// Resolve only once the EXT query reports available. The original
     /// renderer selects its owning current context before this read.
     pub fn reached(&self) -> Option<Time> {
-        let pool = self.pool.as_ref()?;
-        let query = self.query?;
-        let _scope = pool.context.scoped_current().ok()?;
-        let gl = pool.context.gl()?;
+        self.observe_for(0).0
+    }
+
+    pub fn attach_profile_start(&mut self, start: GpuProfileStart) {
+        self.profile_start = start;
+    }
+
+    /// Keep the scheduler's existing observation independent. Read the
+    /// additional start result only for the same current capture and only
+    /// when BOTH queries are ready; consume disjoint once for this context.
+    pub(crate) fn observe_for(&self, generation: u64) -> (Option<Time>, Option<GpuDurationSample>) {
+        self.observe(if generation != 0 && profile::generation() == generation {
+            generation
+        } else {
+            0
+        })
+    }
+    fn observe(&self, generation: u64) -> (Option<Time>, Option<GpuDurationSample>) {
+        let status = self.profile_start.sample_for(generation);
+        let Some(pool) = self.pool.as_ref() else {
+            return (None, status);
+        };
+        let Some(query) = self.query else {
+            return (None, status);
+        };
+        let Ok(_scope) = pool.context.scoped_current() else {
+            return (None, status);
+        };
+        let Some(gl) = pool.context.gl() else {
+            return (None, status);
+        };
         if !pool.queries.ready(query) {
-            return None;
+            return (None, status);
         }
+
+        let start = match (&self.profile_start.state, status) {
+            (StartState::Query(start), Some(_))
+                if Rc::ptr_eq(&start.pool, pool)
+                    && start.epoch == pool.context.timer_epoch()
+                    && pool.queries.profile_healthy(&pool.context)
+                    && pool.queries.ready(start.query) =>
+            {
+                Some((start, pool.queries.result(start.query)))
+            }
+            _ => None,
+        };
         let reached = pool.queries.result(query);
-        if pool.queries.disjoint(gl) {
-            return None;
+        let disjoint = pool.queries.disjoint(gl);
+        pool.context.observe_timer_disjoint(disjoint);
+        if disjoint {
+            return (None, status);
         }
         let gpu_now = pool.queries.gpu_now(gl);
         let cpu_now = monotonic_now();
-        calibrate(reached, gpu_now, cpu_now)
+        let calibrated = calibrate(reached, gpu_now, cpu_now);
+        let duration = start.and_then(|(start, begin)| {
+            let elapsed = reached.checked_sub(begin)?;
+            let wall_bound = u64::try_from(cpu_now.checked_sub(start.issued_at)?).ok()?;
+            // Equal timestamps on tile-based hardware may not resolve any work.
+            (begin != 0
+                && elapsed != 0
+                && elapsed <= wall_bound
+                && start.epoch == pool.context.timer_epoch()
+                && !pool.context.observed_loss()
+                && pool.queries.profile_healthy(&pool.context)
+                && calibrated.is_some_and(|done| start.issued_at <= done && done <= cpu_now))
+            .then_some(GpuDurationSample::Measured(elapsed))
+        });
+        (calibrated, duration.or(status))
     }
 }
 impl Drop for GpuMark {
@@ -173,6 +332,9 @@ impl GpuTimer {
                     context,
                     queries: Box::new(queries),
                     idle: RefCell::default(),
+                    profile_idle: RefCell::default(),
+                    profile_allocated: Cell::new(0),
+                    profile_support: Cell::new(None),
                 })
             }),
         }
@@ -196,8 +358,68 @@ impl GpuTimer {
         GpuMark {
             pool: Some(pool.clone()),
             query: Some(query),
+            profile_start: GpuProfileStart::default(),
         }
     }
+    pub(crate) fn profile_start(&self, generation: u64) -> GpuProfileStart {
+        if generation == 0 || profile::generation() != generation {
+            return GpuProfileStart::default();
+        }
+        self.begin_profile_probe(generation)
+    }
+    fn begin_profile_probe(&self, generation: u64) -> GpuProfileStart {
+        let unavailable = || GpuProfileStart {
+            generation,
+            state: StartState::Unavailable,
+        };
+        let Some(pool) = self.pool.as_ref() else {
+            return GpuProfileStart::unsupported(generation);
+        };
+        if !pool.context.is_current() || pool.context.observed_loss() {
+            return unavailable();
+        }
+        // Never clear the EXT disjoint flag here: an earlier in-flight end
+        // query might need that evidence. Wait for the existing timer read
+        // to establish a known context epoch instead.
+        let epoch = pool.context.timer_epoch();
+        let supported = pool.profile_support.get().unwrap_or_else(|| {
+            // Narrow, wrapping timestamp counters cannot reliably establish
+            // a duration for arbitrary queued frames.
+            let supported = pool.queries.timestamp_bits(&pool.context) == 64;
+            pool.profile_support.set(Some(supported));
+            supported
+        });
+        if !supported {
+            return GpuProfileStart::unsupported(generation);
+        }
+        if epoch == 0 || epoch == u64::MAX || !pool.queries.profile_healthy(&pool.context) {
+            return unavailable();
+        }
+        let name = pool.profile_idle.borrow_mut().pop().or_else(|| {
+            let count = pool.profile_allocated.get();
+            if count == MAX_PROFILE_START_QUERIES {
+                return None;
+            }
+            let query = pool.queries.generate()?;
+            pool.profile_allocated.set(count + 1);
+            Some(query)
+        });
+        let Some(query) = name else {
+            return unavailable();
+        };
+        let issued_at = monotonic_now();
+        pool.queries.counter(query);
+        GpuProfileStart {
+            generation,
+            state: StartState::Query(StartQuery {
+                pool: pool.clone(),
+                query,
+                epoch,
+                issued_at,
+            }),
+        }
+    }
+
     pub fn reached(&self, mark: &GpuMark) -> Option<Time> {
         if !self
             .pool
@@ -233,8 +455,18 @@ mod tests {
         reads: Cell<u32>,
         disjoint: Cell<bool>,
         deleted: Cell<u32>,
+        bits: Cell<i32>,
+        healthy: Cell<bool>,
+        unavailable: Cell<u32>,
+        results: RefCell<std::collections::BTreeMap<u32, u64>>,
     }
     impl Queries for Rc<Recording> {
+        fn timestamp_bits(&self, _: &EglContext) -> i32 {
+            self.bits.get()
+        }
+        fn profile_healthy(&self, _: &EglContext) -> bool {
+            self.healthy.get()
+        }
         fn generate(&self) -> Option<NonZeroU32> {
             let n = self.generated.get() + 1;
             self.generated.set(n);
@@ -243,15 +475,19 @@ mod tests {
         fn counter(&self, _: NonZeroU32) {
             self.issued.set(self.issued.get() + 1);
         }
-        fn ready(&self, _: NonZeroU32) -> bool {
-            self.ready.get()
+        fn ready(&self, query: NonZeroU32) -> bool {
+            self.ready.get() && self.unavailable.get() != query.get()
         }
-        fn result(&self, _: NonZeroU32) -> u64 {
+        fn result(&self, query: NonZeroU32) -> u64 {
             self.reads.set(self.reads.get() + 1);
-            1000
+            self.results
+                .borrow()
+                .get(&query.get())
+                .copied()
+                .unwrap_or(1000)
         }
         fn disjoint(&self, _: &glow::Context) -> bool {
-            self.disjoint.get()
+            self.disjoint.replace(false)
         }
         fn gpu_now(&self, _: &glow::Context) -> i64 {
             2000
@@ -269,11 +505,145 @@ mod tests {
                     context,
                     queries: Box::new(record.clone()),
                     idle: RefCell::default(),
+                    profile_idle: RefCell::default(),
+                    profile_allocated: Cell::new(0),
+                    profile_support: Cell::new(None),
                 })),
             },
             record,
         )
     }
+    fn profile_recording() -> (GpuTimer, Rc<Recording>) {
+        let (timer, record) = recording();
+        record.bits.set(64);
+        record.healthy.set(true);
+        record.ready.set(true);
+        // The scheduler's ordinary completion must establish the disjoint epoch.
+        assert!(timer.mark().reached().is_some());
+        (timer, record)
+    }
+    fn recorded_pair(timer: &GpuTimer, record: &Recording) -> (GpuMark, u32) {
+        let mut start = timer.begin_profile_probe(7);
+        let StartState::Query(query) = &mut start.state else {
+            panic!("start missing")
+        };
+        query.issued_at = monotonic_now() - 1_000_000;
+        let start_name = query.query.get();
+        let mut end = timer.mark();
+        record.results.borrow_mut().insert(start_name, 1000);
+        record
+            .results
+            .borrow_mut()
+            .insert(end.query.unwrap().get(), 1500);
+        end.attach_profile_start(start);
+        (end, start_name)
+    }
+    #[test]
+    fn profile_pair_reads_both_ready_queries_and_never_relabels_another_capture() {
+        let (timer, record) = profile_recording();
+        let (mark, _) = recorded_pair(&timer, &record);
+        let before = record.reads.get();
+        assert_eq!(mark.observe(8).1, None);
+        assert_eq!(record.reads.get() - before, 1);
+        let before = record.reads.get();
+        let (point, duration) = mark.observe(7);
+        assert!(point.is_some());
+        assert_eq!(duration, Some(GpuDurationSample::Measured(500)));
+        assert_eq!(record.reads.get() - before, 2);
+    }
+    #[test]
+    fn profile_pair_rejects_unready_or_disjoint_and_preserves_scheduler_read() {
+        let (timer, record) = profile_recording();
+        let (mark, start) = recorded_pair(&timer, &record);
+        let before = record.reads.get();
+        record.ready.set(false);
+        assert_eq!(
+            mark.observe(7),
+            (None, Some(GpuDurationSample::Unavailable))
+        );
+        assert_eq!(record.reads.get(), before);
+        record.ready.set(true);
+        record.unavailable.set(start);
+        assert!(mark.observe(7).0.is_some());
+        assert_eq!(record.reads.get() - before, 1);
+        record.unavailable.set(0);
+        // Another ordinary mark consumes the destructive disjoint flag.
+        record.disjoint.set(true);
+        let other = timer.mark();
+        assert_eq!(other.reached(), None);
+        let before = record.reads.get();
+        assert_eq!(mark.observe(7).1, Some(GpuDurationSample::Unavailable));
+        assert_eq!(record.reads.get() - before, 1);
+    }
+    #[test]
+    fn profile_pair_rejects_wrong_context_reset_and_reversed_timestamps() {
+        let (timer, record) = profile_recording();
+        let (mark, start) = recorded_pair(&timer, &record);
+        record.healthy.set(false);
+        assert_eq!(mark.observe(7).1, Some(GpuDurationSample::Unavailable));
+        record.healthy.set(true);
+        record.results.borrow_mut().insert(start, 1600);
+        assert_eq!(mark.observe(7).1, Some(GpuDurationSample::Unavailable));
+        record.results.borrow_mut().insert(start, 1000);
+
+        // Two pools associated with the same GL context must not exchange
+        // start/end query objects, even if their generation matches.
+        let pool = timer.pool.as_ref().unwrap();
+        let mut other = GpuTimer {
+            pool: Some(Rc::new(Pool {
+                context: pool.context.clone(),
+                queries: Box::new(record.clone()),
+                idle: RefCell::default(),
+                profile_idle: RefCell::default(),
+                profile_allocated: Cell::new(0),
+                profile_support: Cell::new(None),
+            })),
+        };
+        let mut end = other.mark();
+        end.attach_profile_start(timer.begin_profile_probe(7));
+        assert_eq!(end.observe(7).1, Some(GpuDurationSample::Unavailable));
+        // Keep the owner through the native read; no query reuse in another pool.
+        drop(end);
+        drop(other.pool.take());
+    }
+    #[test]
+    fn profile_start_has_explicit_support_and_bounded_extra_queries() {
+        let (timer, record) = recording();
+        assert_eq!(
+            timer.begin_profile_probe(7).sample_for(7),
+            Some(GpuDurationSample::Unsupported)
+        );
+        assert_eq!(record.issued.get(), 0);
+
+        let (timer, record) = profile_recording();
+        let allocated = record.generated.get();
+        let starts: Vec<_> = (0..MAX_PROFILE_START_QUERIES)
+            .map(|_| timer.begin_profile_probe(7))
+            .collect();
+        assert!(
+            starts
+                .iter()
+                .all(|start| matches!(start.state, StartState::Query(_)))
+        );
+        assert_eq!(
+            record.generated.get() - allocated,
+            MAX_PROFILE_START_QUERIES as u32
+        );
+        assert!(matches!(
+            timer.begin_profile_probe(7).state,
+            StartState::Unavailable
+        ));
+        drop(starts);
+        assert!(matches!(
+            timer.begin_profile_probe(7).state,
+            StartState::Query(_)
+        ));
+        assert_eq!(
+            record.generated.get() - allocated,
+            MAX_PROFILE_START_QUERIES as u32
+        );
+    }
+
     #[test]
     fn timestamp_calibration_is_source_signed_monotonic_nanoseconds() {
         assert_eq!(calibrate(80, 100, 200), Some(180));

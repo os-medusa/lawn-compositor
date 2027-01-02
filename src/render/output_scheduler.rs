@@ -317,6 +317,14 @@ impl OutputScheduler {
         );
         line
     }
+    // Profiling observes the real consumption boundary; it never changes
+    // what was requested, coalesced or selected by the planner.
+    pub(crate) fn request_serial(&self) -> u64 {
+        self.requested
+    }
+    pub(crate) fn demand_selection(&self) -> (u64, u64) {
+        (self.consumed, self.snapshot)
+    }
     pub(crate) fn last_issued_serial(&self) -> u64 {
         self.serial
     }
@@ -784,13 +792,14 @@ impl OutputScheduler {
         })
     }
     pub fn complete(&mut self, frame: u64, presented: Option<Time>) -> bool {
-        self.complete_profiled(frame, presented, 0)
+        self.complete_profiled(frame, presented, 0, 0)
     }
     pub(crate) fn complete_profiled(
         &mut self,
         frame: u64,
         presented: Option<Time>,
         profile_output: u64,
+        capture: u64,
     ) -> bool {
         if frame == 0
             || self.pending.front().is_none_or(|p| p.frame != frame)
@@ -840,7 +849,8 @@ impl OutputScheduler {
         let missed = landed >= expected + self.period / 2;
         if stamp.is_some() && known_aim {
             if profile_output != 0 {
-                crate::core::frame_profile::instant(
+                crate::core::frame_profile::instant_for(
+                    capture,
                     match (missed, front.punctual) {
                         (false, _) => "frame.fixed_measured_on_time",
                         (true, false) => "frame.fixed_measured_late_demand",

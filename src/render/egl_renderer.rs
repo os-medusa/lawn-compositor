@@ -16,7 +16,7 @@ use super::{
     gl_program::{GlProgram, ProgramError, clipped_fragment},
     gl_render_pass::GlRenderPass,
     gl_texture::GlTextureUploader,
-    gpu_timer::{GpuMark, GpuTimer},
+    gpu_timer::{GpuMark, GpuProfileStart, GpuTimer},
     output_render_context::OutputRenderContext,
     renderer::{RenderState, TextureUploader},
     rounded_shape::RoundedShape,
@@ -329,6 +329,13 @@ impl EglRenderer {
     }
     pub fn marks_drawn(&self) -> bool {
         self.timer.available()
+    }
+    pub fn profile_draw_start(&self, generation: u64) -> GpuProfileStart {
+        if self.current.is_some() {
+            self.timer.profile_start(generation)
+        } else {
+            GpuProfileStart::default()
+        }
     }
     pub fn mark_drawn(&self) -> GpuMark {
         if self.current.is_some() {
