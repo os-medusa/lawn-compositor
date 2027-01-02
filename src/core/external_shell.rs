@@ -36,6 +36,40 @@ pub(super) enum ShellLaunchMode {
     #[allow(dead_code)]
     Unified(Weak<PassiveShellSession>),
 }
+
+/// Diagnostic only: none of these observations is a launch qualification.
+/// The installed program and current supervisor are preliminary facts,
+/// while the unified role manager is still not exposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnifiedStartupPrerequisites {
+    ProgramUnavailable,
+    InstallationUnverified,
+    NativeOwnerUnavailable,
+    SupervisorUnavailable,
+    PreliminaryRoutePresent,
+}
+impl UnifiedStartupPrerequisites {
+    fn status(self) -> &'static str {
+        match self {
+            Self::ProgramUnavailable => "installed lawn-shell executable unavailable",
+            Self::InstallationUnverified => "lawn-shell installation not verified",
+            Self::NativeOwnerUnavailable => "native shell session owner unavailable",
+            Self::SupervisorUnavailable => {
+                "current native supervisor or DisplayConfig publisher unavailable"
+            }
+            Self::PreliminaryRoutePresent => {
+                "installed program and current supervisor observed (not a readiness proof)"
+            }
+        }
+    }
+
+    fn diagnostic(self) -> String {
+        format!(
+            "Shell startup plan: separate lawn-dock/lawn-panel; unified lawn-shell not selected: {}; unified role manager is not exposed",
+            self.status()
+        )
+    }
+}
 enum ShellProgram {
     Legacy(ShellComponent),
     Unified(Weak<PassiveShellSession>),
@@ -351,6 +385,44 @@ impl ExternalShell {
             self.connections.replace(Some(connections));
         }
     }
+    fn unified_startup_prerequisites(
+        &self,
+        bindir: &Path,
+        owner: Option<&Rc<PassiveShellSession>>,
+    ) -> UnifiedStartupPrerequisites {
+        let Some(executable) = installed(bindir, "lawn-shell") else {
+            return UnifiedStartupPrerequisites::ProgramUnavailable;
+        };
+        if !trusted_bindir(bindir) || !trusted_binary(&executable, "lawn-shell") {
+            return UnifiedStartupPrerequisites::InstallationUnverified;
+        }
+        let Some(owner) = owner else {
+            return UnifiedStartupPrerequisites::NativeOwnerUnavailable;
+        };
+        if !self
+            .connections
+            .borrow()
+            .as_ref()
+            .is_some_and(|connections| owner.has_supervisor(connections))
+        {
+            return UnifiedStartupPrerequisites::SupervisorUnavailable;
+        }
+        UnifiedStartupPrerequisites::PreliminaryRoutePresent
+    }
+
+    pub(super) fn log_separate_startup(
+        &self,
+        bindir: &Path,
+        owner: Option<&Rc<PassiveShellSession>>,
+    ) {
+        let diagnostic = self
+            .unified_startup_prerequisites(bindir, owner)
+            .diagnostic();
+        cf_wayland().log(LogLevel::Info, |log| {
+            log.append(&diagnostic);
+        });
+    }
+
     pub fn plan_start(
         self: &Rc<Self>,
         ev: &Rc<EventLoop>,
@@ -454,6 +526,49 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn unified_startup_diagnoses_missing_and_unverified_installations() {
+        let root = Temp(std::env::temp_dir().join(format!(
+            "lawn-shell-diagnostics-{}",
+            lawn_toolkit::base::uuid::Uuid::generate()
+        )));
+        fs::create_dir(&root.0).unwrap();
+        // This directory cannot qualify as a trusted installation even
+        // when the test happens to run as root.
+        fs::set_permissions(&root.0, fs::Permissions::from_mode(0o770)).unwrap();
+        let shell = ExternalShell::default();
+        assert_eq!(
+            shell.unified_startup_prerequisites(&root.0, None),
+            UnifiedStartupPrerequisites::ProgramUnavailable
+        );
+        let path = root.0.join("lawn-shell");
+        fs::write(&path, b"not a program").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            shell.unified_startup_prerequisites(&root.0, None),
+            UnifiedStartupPrerequisites::InstallationUnverified
+        );
+        assert!(!shell.planned.get());
+        assert!(shell.components.borrow().is_empty());
+    }
+
+    #[test]
+    fn unified_startup_diagnostic_never_claims_qualification() {
+        for observation in [
+            UnifiedStartupPrerequisites::ProgramUnavailable,
+            UnifiedStartupPrerequisites::InstallationUnverified,
+            UnifiedStartupPrerequisites::NativeOwnerUnavailable,
+            UnifiedStartupPrerequisites::SupervisorUnavailable,
+            UnifiedStartupPrerequisites::PreliminaryRoutePresent,
+        ] {
+            let line = observation.diagnostic();
+            assert!(line.contains("separate lawn-dock/lawn-panel"));
+            assert!(line.contains("unified lawn-shell not selected"));
+            assert!(line.contains("unified role manager is not exposed"));
+            assert!(line.contains(observation.status()));
+        }
+    }
+
     #[test]
     fn selected_plan_binds_argv_and_identity_to_the_same_executable() {
         let separate = ShellLaunchMode::Separate.programs();

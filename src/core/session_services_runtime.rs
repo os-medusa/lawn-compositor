@@ -643,6 +643,8 @@ impl SessionServicesRuntime {
                 &self.bindir,
                 session_environment(child_environment(), OsStr::new(&socket), None, ""),
             )?;
+            self.external
+                .log_separate_startup(&self.bindir, self.passive_shell.borrow().as_ref());
             if self.bus.is_some() {
                 self.mpris
                     .replace(Some(MprisManager::new(&self.ev, self.bus.clone())));
