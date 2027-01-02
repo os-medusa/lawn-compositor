@@ -6,7 +6,9 @@
 #![allow(unsafe_code)]
 
 use super::{
+    blik_samples::{BlikImportedTexture, FrameSamples},
     color_description::ColorDescription,
+    foreign_storage::ForeignStorageClaims,
     glass::{BackdropItem, GlassParams},
     output_render_context::OutputRenderContext,
     renderer::{Color, RenderState, Renderer, ShadowLobe, TextureUploader},
@@ -59,6 +61,15 @@ pub struct BlikSceneRecorder {
     context: Option<OutputRenderContext>,
     list: Option<DisplayList>,
     failure: Option<&'static str>,
+    foreign_claims: Option<Rc<ForeignStorageClaims>>,
+    samples: FrameSamples,
+}
+
+/// A complete scene recording and its exact moved input owners. Dropping
+/// it before submission rolls back unsubmitted sample preparations.
+pub struct BlikRecordedFrame {
+    pub(super) list: DisplayList,
+    pub(super) samples: FrameSamples,
 }
 
 impl BlikSceneRecorder {
@@ -69,7 +80,18 @@ impl BlikSceneRecorder {
             context: None,
             list: None,
             failure: None,
+            foreign_claims: None,
+            samples: FrameSamples::default(),
         }
+    }
+
+    pub(super) fn with_foreign_claims(
+        factory: TextureFactory,
+        claims: Rc<ForeignStorageClaims>,
+    ) -> Self {
+        let mut recorder = Self::new(factory);
+        recorder.foreign_claims = Some(claims);
+        recorder
     }
 
     /// Full-frame qualification only; no physical presentation token.
@@ -106,18 +128,33 @@ impl BlikSceneRecorder {
         self.state.presentation_submission = None;
         self.state.auth_ui_painted = false;
         self.context = Some(context);
+        self.samples = FrameSamples::default();
         self.failure = None;
         self.list = Some(DisplayList::new(BlikColor::TRANSPARENT));
         Ok(())
     }
 
-    /// The list is consumable only after complete supported recording.
+    /// The ordinary list path cannot discard live input-owner obligations.
     pub fn finish(&mut self) -> io::Result<DisplayList> {
+        let recorded = self.finish_recorded()?;
+        if !recorded.samples.is_empty() {
+            return Err(io::Error::other(
+                "external samples require a recorded output submission",
+            ));
+        }
+        Ok(recorded.list)
+    }
+
+    /// Transfer the sample owners and the paint together, or roll back
+    /// every never-submitted input on a failed recording.
+    pub fn finish_recorded(&mut self) -> io::Result<BlikRecordedFrame> {
         let _ = self.valid();
         let list = self
             .list
             .take()
             .ok_or_else(|| io::Error::other("no Blik recording"))?;
+        let mut samples = std::mem::take(&mut self.samples);
+        samples.prune_unused();
         if !self.state.rounded_clips().is_empty() {
             self.fail("unbalanced Blik clips");
         }
@@ -128,7 +165,7 @@ impl BlikSceneRecorder {
         if let Some(reason) = self.failure.take() {
             return Err(io::Error::other(reason));
         }
-        Ok(list)
+        Ok(BlikRecordedFrame { list, samples })
     }
 
     fn fail(&mut self, reason: &'static str) {
@@ -223,14 +260,22 @@ impl BlikSceneRecorder {
         if !self.valid() || target.is_empty() {
             return;
         }
-        let Some(texture) = texture.downcast_ref::<BlikTexture>() else {
+        let gpu = if let Some(local) = texture.downcast_ref::<BlikTexture>() {
+            local.gpu.clone()
+        } else if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
+            let Some(gpu) = self.samples.texture(imported) else {
+                self.fail("imported texture without exact prepared sample lease");
+                return;
+            };
+            gpu
+        } else {
             self.fail("foreign or unqualified sample texture");
             return;
         };
-        if !self.factory.owns(&texture.gpu)
+        if !self.factory.owns(&gpu)
             || !alpha.is_finite()
             || !(0.0..=1.0).contains(&alpha)
-            || (texture.format.has_alpha() && texture.metadata.content_opaque.get())
+            || (texture.format().has_alpha() && texture.metadata().content_opaque.get())
         {
             self.fail("unsupported Blik texture/alpha semantics");
             return;
@@ -242,8 +287,8 @@ impl BlikSceneRecorder {
             self.fail("unsupported Blik texture mapping");
             return;
         }
-        let w = f64::from(texture.size.width);
-        let h = f64::from(texture.size.height);
+        let w = f64::from(texture.size().width);
+        let h = f64::from(texture.size().height);
         let texels = [
             mapping.dx() * w,
             mapping.dy() * h,
@@ -267,7 +312,7 @@ impl BlikSceneRecorder {
         let Some(clip) = self.device_clip() else {
             return;
         };
-        let sprite = TextureSprite::new(texture.gpu.clone(), bounds)
+        let sprite = TextureSprite::new(gpu, bounds)
             .with_source(SourceRect::new(
                 texels[0] as u32,
                 texels[1] as u32,
@@ -281,6 +326,9 @@ impl BlikSceneRecorder {
             return;
         }
         self.list.as_mut().unwrap().push_texture(sprite);
+        if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
+            self.samples.mark_drawn(imported);
+        }
     }
 
     fn upload(
@@ -340,6 +388,7 @@ impl Renderer for BlikSceneRecorder {
             // draws are no longer visible. Unsupported earlier draws still
             // latch failure and cannot be hidden by clear.
             self.list = Some(DisplayList::new(color));
+            self.samples = FrameSamples::default();
         }
     }
     fn fill_rect(&mut self, rect: Rect, color: Color) {
@@ -510,10 +559,20 @@ impl Renderer for BlikSceneRecorder {
     }
     fn retain_gpu_sample(
         &mut self,
-        _: &Rc<crate::compositor::dmabuf_buffer::PreparedSample>,
+        sample: &Rc<crate::compositor::dmabuf_buffer::PreparedSample>,
     ) -> bool {
-        self.fail("client DMA-BUF sampling not qualified");
-        false
+        if !self.valid() {
+            return false;
+        }
+        let Some(claims) = self.foreign_claims.as_ref() else {
+            self.fail("no native sample owner");
+            return false;
+        };
+        if self.samples.retain(&self.factory, claims, sample).is_err() {
+            self.fail("unqualified or unavailable trusted Blik sample");
+            return false;
+        }
+        true
     }
     fn record_presentation(
         &mut self,

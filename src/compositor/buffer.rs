@@ -520,6 +520,14 @@ pub struct SampledBufferLease {
     capture_write: bool,
 }
 impl SampledBufferLease {
+    #[cfg(feature = "blik")]
+    pub(super) fn duplicate_reader(&self) -> Self {
+        assert!(!self.capture_write);
+        self.buffer
+            .as_ref()
+            .expect("live sample claim")
+            .lease_sampled()
+    }
     pub fn complete(mut self, fence: SyncFence) {
         if let Some(buffer) = self.buffer.take() {
             buffer.sampled_finished(fence, self.capture_write);
@@ -618,6 +626,29 @@ impl ShmBuffer {
 #[cfg(test)]
 mod capture_write_tests {
     use super::*;
+    #[cfg(feature = "blik")]
+    #[test]
+    fn duplicate_sample_readers_release_out_of_order_and_uncertain_drop_quarantines() {
+        let buffer = Buffer::new(true);
+        buffer.on_attach(false);
+        let scene = buffer.lease_sampled();
+        let older = scene.duplicate_reader();
+        let newer = scene.duplicate_reader();
+        buffer.on_detach(false);
+        scene.complete(SyncFence::default());
+        newer.complete(SyncFence::default());
+        assert!(!buffer.is_released());
+        older.complete(SyncFence::default());
+        assert!(buffer.is_released());
+
+        buffer.on_attach(false);
+        let scene = buffer.lease_sampled();
+        let failed = scene.duplicate_reader();
+        buffer.on_detach(false);
+        scene.complete(SyncFence::default());
+        drop(failed);
+        assert!(!buffer.is_released());
+    }
     #[test]
     fn destination_requires_no_other_compositor_users_and_real_completion() {
         let buffer = Buffer::new(true);

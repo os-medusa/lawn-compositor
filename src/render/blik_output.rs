@@ -5,7 +5,10 @@
 #![allow(unsafe_code)]
 
 use super::{
+    blik_samples::{BlikImportedTexture, SubmittedSamples},
+    blik_scene::{BlikRecordedFrame, BlikSceneRecorder},
     dmabuf::{DmaBufAttributes, DmaBufFormats},
+    foreign_storage::{ForeignStorageClaims, ForeignStorageKey},
     sync_fence::{FenceStatus, SyncFence},
     vulkan_dmabuf::packed_format,
     vulkan_sync_fd::{ReservationAccess, reservation_dependencies, validate_dma_buf_fd},
@@ -13,8 +16,8 @@ use super::{
 use ash::vk;
 use blik_drm::{
     DmaBufSubmission, DrmColorFormat, DrmDevice, DrmImageFormat, DrmImageUsage, DrmNodeId,
-    ForeignAcquireLayout, ForeignReleaseLayout, PackedDmaBufLayout, ReleasedDmaBufImage, SyncFile,
-    UnacquiredDmaBufImage,
+    DrmSampleEncoding, ForeignAcquireLayout, ForeignReleaseLayout, PackedDmaBufLayout,
+    ReleasedDmaBufImage, SyncFile, UnacquiredDmaBufImage,
 };
 use blik_runtime::{Atlas, DisplayList, TargetFrameRenderer, TextureFactory};
 use lawn_toolkit::base::geometry::Size;
@@ -109,6 +112,7 @@ pub struct BlikOutputRenderer {
     drm: DrmDevice,
     renderer: TargetFrameRenderer,
     atlas: Atlas,
+    foreign_claims: Rc<ForeignStorageClaims>,
 }
 impl BlikOutputRenderer {
     pub fn new(fd: BorrowedFd<'_>) -> io::Result<Self> {
@@ -130,11 +134,84 @@ impl BlikOutputRenderer {
             drm,
             renderer,
             atlas,
+            foreign_claims: Rc::new(ForeignStorageClaims::default()),
         })
     }
 
     pub fn texture_factory(&self) -> TextureFactory {
         self.renderer.texture_factory()
+    }
+
+    /// Scene recorder on this exact output/texture owner, sharing the
+    /// existing native foreign storage arbiter.
+    pub fn scene_recorder(&self) -> BlikSceneRecorder {
+        BlikSceneRecorder::with_foreign_claims(self.texture_factory(), self.foreign_claims.clone())
+    }
+
+    /// Import only an independently identified trusted non-Vulkan sample
+    /// producer. This is not general linux-dmabuf Wayland admission.
+    ///
+    /// # Safety
+    /// Exact producer, FOREIGN/GENERAL synchronization agreement, actual
+    /// accessible layout and distinct backing across unknown exporter aliases
+    /// must be independently proved. Native producer/consumer owners retain
+    /// storage throughout their operations; arbitrary client metadata alone
+    /// is insufficient.
+    pub unsafe fn import_trusted_sample_buffer(
+        &self,
+        attrs: DmaBufAttributes,
+    ) -> io::Result<Rc<crate::compositor::dmabuf_buffer::DmaBufBuffer>> {
+        if attrs.plane_count() != 1 || attrs.y_inverted() || attrs.size().is_empty() {
+            return Err(invalid(
+                "Blik trusted sample requires one non-inverted memory plane",
+            ));
+        }
+        let packed = packed_format(attrs.format())
+            .ok_or_else(|| invalid("unsupported sampled packed FourCC"))?;
+        let format = color_format(attrs.format())
+            .ok_or_else(|| invalid("unsupported sampled Vulkan color format"))?;
+        let pixel_format = packed.pixels;
+        let encoding = if pixel_format.has_alpha() {
+            DrmSampleEncoding::Premultiplied
+        } else {
+            DrmSampleEncoding::Opaque
+        };
+        let plane = attrs
+            .planes()
+            .next()
+            .ok_or_else(|| invalid("missing sample plane"))?;
+        let key = ForeignStorageKey::validated_dma_buf(plane.fd).map_err(io::Error::other)?;
+        let layout = PackedDmaBufLayout {
+            extent: target_extent(attrs.size())?,
+            modifier: attrs.modifier(),
+            offset: plane.offset.into(),
+            row_pitch: plane.stride.into(),
+            usage: DrmImageUsage::Sampled,
+        };
+        // SAFETY: caller establishes actual provenance and exact layout;
+        // the adapter verifies selected format/modifier and image requirements.
+        let image = unsafe {
+            self.drm.import_sampled_dma_buf(
+                plane.fd.try_clone_to_owned()?,
+                format,
+                layout,
+                encoding,
+            )
+        }
+        .map_err(io::Error::other)?;
+        let texture = BlikImportedTexture::new(
+            image,
+            self.foreign_claims.clone(),
+            key,
+            attrs.size(),
+            pixel_format,
+        );
+        Ok(Rc::new(
+            crate::compositor::dmabuf_buffer::DmaBufBuffer::from_imported_texture(
+                Box::new(texture),
+                attrs,
+            ),
+        ))
     }
 
     /// Intersection with the exact primary plane IN_FORMATS table, *not*
@@ -206,6 +283,44 @@ pub struct BlikOutputImage {
 }
 impl BlikOutputImage {
     /// # Safety
+    /// Same independent native producer/consumer ownership contract as submit.
+    pub unsafe fn submit_recorded(
+        self,
+        owner: &mut BlikOutputRenderer,
+        mut recorded: BlikRecordedFrame,
+        producer_release: &SyncFence,
+    ) -> io::Result<BlikOutputSubmission> {
+        if owner.foreign_claims.is_withdrawn() {
+            return Err(invalid("Blik foreign graphics owner withdrawn"));
+        }
+        if recorded.samples.is_empty() {
+            return unsafe { self.submit(owner, &recorded.list, producer_release) };
+        }
+        let sync = producer_sync(&self.attrs, producer_release)?;
+        let samples = recorded.samples.take_for_submit()?;
+        // SAFETY: all PreparedSample dependencies revalidated and exact
+        // foreign claims retained by recorded.samples. Target proof supplied.
+        let (receipt, sample_receipt) = unsafe {
+            self.image.submit_with_samples(
+                &mut owner.renderer,
+                &recorded.list,
+                &owner.atlas,
+                samples,
+                sync,
+                ForeignAcquireLayout::DiscardContents,
+                ForeignReleaseLayout::General,
+            )
+        }
+        .map_err(io::Error::other)?;
+        Ok(BlikOutputSubmission {
+            attrs: self.attrs,
+            receipt,
+            exported: false,
+            samples: Some(SubmittedSamples::new(recorded.samples, sample_receipt)),
+        })
+    }
+
+    /// # Safety
     /// Caller proves actual producer ownership, no concurrent backing
     /// access, permission to fully overwrite it and guaranteed successful
     /// producer completion. Native backing remains retained independently.
@@ -232,6 +347,7 @@ impl BlikOutputImage {
             attrs: self.attrs,
             receipt,
             exported: false,
+            samples: None,
         })
     }
 }
@@ -240,12 +356,16 @@ pub struct BlikOutputSubmission {
     attrs: Rc<DmaBufAttributes>,
     receipt: DmaBufSubmission,
     exported: bool,
+    samples: Option<SubmittedSamples>,
 }
 impl BlikOutputSubmission {
     /// Actual accepted Vulkan write fence, not physical presentation or
     /// consumer retirement. Pass it to an explicit-fence native consumer.
     /// An error must not hand off the backing or retry the export.
     pub fn export_for_consumer(&mut self) -> io::Result<SyncFence> {
+        if let Some(samples) = self.samples.as_mut() {
+            samples.export()?;
+        }
         let sync = self
             .receipt
             .export_release_sync()
@@ -266,15 +386,21 @@ impl BlikOutputSubmission {
         if !self.exported {
             return Err(invalid("Blik output release sync not exported"));
         }
-        self.receipt
+        let ready = self
+            .receipt
             .poll(&mut owner.renderer)
-            .map(|ready| {
-                ready.map(|image| BlikReleasedOutput {
-                    attrs: self.attrs.clone(),
-                    image,
-                })
-            })
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        if let Some(image) = ready {
+            if let Some(samples) = self.samples.take() {
+                samples.retire()?;
+            }
+            Ok(Some(BlikReleasedOutput {
+                attrs: self.attrs.clone(),
+                image,
+            }))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Explicit qualification/teardown wait only. Ordinary output scheduling
@@ -287,6 +413,9 @@ impl BlikOutputSubmission {
             .receipt
             .wait(&mut owner.renderer)
             .map_err(io::Error::other)?;
+        if let Some(samples) = self.samples.take() {
+            samples.retire()?;
+        }
         Ok(BlikReleasedOutput {
             attrs: self.attrs.clone(),
             image,
@@ -299,6 +428,44 @@ pub struct BlikReleasedOutput {
     image: ReleasedDmaBufImage,
 }
 impl BlikReleasedOutput {
+    /// # Safety
+    /// Fresh independent native consumer release of the target, as for submit.
+    pub unsafe fn submit_recorded(
+        self,
+        owner: &mut BlikOutputRenderer,
+        mut recorded: BlikRecordedFrame,
+        consumer_release: &SyncFence,
+    ) -> io::Result<BlikOutputSubmission> {
+        if owner.foreign_claims.is_withdrawn() {
+            return Err(invalid("Blik foreign graphics owner withdrawn"));
+        }
+        if recorded.samples.is_empty() {
+            return unsafe { self.submit(owner, &recorded.list, consumer_release) };
+        }
+        let sync = producer_sync(&self.attrs, consumer_release)?;
+        let samples = recorded.samples.take_for_submit()?;
+        // SAFETY: new consumer proof for this target; exact scene claims
+        // retained and revalidated immediately before the shared submission.
+        let (receipt, sample_receipt) = unsafe {
+            self.image.submit_with_samples(
+                &mut owner.renderer,
+                &recorded.list,
+                &owner.atlas,
+                samples,
+                sync,
+                ForeignAcquireLayout::General,
+                ForeignReleaseLayout::General,
+            )
+        }
+        .map_err(io::Error::other)?;
+        Ok(BlikOutputSubmission {
+            attrs: self.attrs,
+            receipt,
+            exported: false,
+            samples: Some(SubmittedSamples::new(recorded.samples, sample_receipt)),
+        })
+    }
+
     /// # Safety
     /// The previous native consumer has released the exact backing (or its
     /// independent guaranteed-success release fence is provided), and the
@@ -327,6 +494,7 @@ impl BlikReleasedOutput {
             attrs: self.attrs,
             receipt,
             exported: false,
+            samples: None,
         })
     }
 }
@@ -653,5 +821,210 @@ mod tests {
             );
             drop(released);
         }
+    }
+    #[test]
+    #[ignore = "requires real GBM render node; no KMS, set BLIK_TEST_RENDER_NODE"]
+    fn actual_trusted_lawn_imported_scene_and_independent_reader_retirement() {
+        use crate::{
+            compositor::{
+                dmabuf_buffer::PreparedSample, fence_watch::SurfaceDispatcher,
+                surface::SurfaceBuffer,
+            },
+            core::main_loop::MainLoop,
+            render::{output_render_context::OutputRenderContext, renderer::Color as LawnColor},
+            scene::scene::Scene,
+        };
+        use lawn_toolkit::base::geometry::{Point, Rect as LawnRect};
+        let path = std::env::var_os("BLIK_TEST_RENDER_NODE").expect("explicit render node");
+        let fd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let gbm = gbm::Device::new(fd).unwrap();
+        const W: u32 = 128;
+        const H: u32 = 96;
+        let size = Size::new(W as i32, H as i32);
+        let mut input_bo = gbm
+            .create_buffer_object_with_modifiers2::<()>(
+                32,
+                24,
+                Fourcc::Xrgb8888,
+                [Modifier::Linear].into_iter(),
+                gbm::BufferObjectFlags::RENDERING,
+            )
+            .unwrap();
+        let output_bo = gbm
+            .create_buffer_object_with_modifiers2::<()>(
+                W,
+                H,
+                Fourcc::Argb8888,
+                [Modifier::Linear].into_iter(),
+                gbm::BufferObjectFlags::RENDERING,
+            )
+            .unwrap();
+        let attrs = |bo: &gbm::BufferObject<()>| {
+            assert_eq!(bo.plane_count(), 1);
+            assert_eq!(bo.modifier(), Modifier::Linear);
+            DmaBufAttributes::new(
+                Size::new(bo.width() as i32, bo.height() as i32),
+                bo.format() as u32,
+                u64::from(bo.modifier()),
+                false,
+                vec![DmaBufPlane {
+                    fd: bo.fd().unwrap(),
+                    offset: bo.offset(0),
+                    stride: bo.stride_for_plane(0),
+                }],
+            )
+        };
+        input_bo
+            .map_mut(0, 0, 32, 24, |map| {
+                let stride = map.stride() as usize;
+                for y in 0..24usize {
+                    for x in 0..32usize {
+                        let offset = y * stride + x * 4;
+                        // XRGB with X=0. Actual input should nevertheless be
+                        // opaque blue, not transparent over red.
+                        map.buffer_mut()[offset..offset + 4].copy_from_slice(&[255, 0, 0, 0]);
+                    }
+                }
+            })
+            .unwrap();
+        // Allocate native buffers first; renderer drops/drains before their
+        // GBM backing owners even on an unwinding failure.
+        let mut renderer = BlikOutputRenderer::new(gbm.as_fd()).unwrap();
+        // SAFETY: both distinct fresh trusted GBM allocations on this exact
+        // node, independently retained, CPU mapping scope already closed.
+        let buffer = unsafe { renderer.import_trusted_sample_buffer(attrs(&input_bo)) }.unwrap();
+        let surface_buffer: Rc<dyn SurfaceBuffer> = buffer.clone();
+        let formats = DmaBufFormats::from([(Fourcc::Argb8888 as u32, vec![0])]);
+        let output =
+            unsafe { renderer.import_output(Rc::new(attrs(&output_bo)), &formats) }.unwrap();
+        let main = MainLoop::new().unwrap();
+        let mut scene = Scene::default();
+        scene.set_background(LawnColor {
+            r: 1.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        });
+        scene.set_size(size);
+        let compositor =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let ids = compositor
+            .mutate(|tree| {
+                [(7, 5), (50, 40)].map(|(x, y)| {
+                    let id = tree.create_surface();
+                    tree.set_surface_position(id, Point::new(x, y));
+                    let surface = tree.surface_mut(id).unwrap();
+                    surface.attach(Some(&surface_buffer), Point::default());
+                    surface.damage_buffer(LawnRect::new(0, 0, 32, 24));
+                    tree.commit(id);
+                    id
+                })
+            })
+            .unwrap();
+        let context = OutputRenderContext {
+            output_id: "blik-trusted-sample-qualification".into(),
+            logical_viewport: LawnRect::from(size),
+            native_target_size: size,
+            native_content_rect: LawnRect::from(size),
+            ..Default::default()
+        };
+        let mut recorder = renderer.scene_recorder();
+        recorder.begin(context.clone()).unwrap();
+        compositor
+            .mutate(|tree| tree.update_surface_textures(&mut recorder, None))
+            .unwrap();
+        scene.draw_tree(&mut recorder);
+        let cancelled = recorder.finish_recorded().unwrap();
+        assert_eq!(cancelled.samples.test_counts(), (1, 2));
+        // Another output recording cannot acquire the same physical
+        // FOREIGN binding while the first frame owns its claim.
+        let mut competing = renderer.scene_recorder();
+        competing.begin(context.clone()).unwrap();
+        scene.draw_tree(&mut competing);
+        assert!(competing.finish_recorded().is_err());
+        drop(cancelled); // actual pre-submit rollback must restore binding
+        assert!(!buffer.buffer().is_released());
+        recorder.begin(context).unwrap();
+        scene.draw_tree(&mut recorder);
+        let recorded = recorder.finish_recorded().unwrap();
+        assert_eq!(recorded.samples.test_counts(), (1, 2));
+        let mut tx =
+            unsafe { output.submit_recorded(&mut renderer, recorded, &SyncFence::default()) }
+                .unwrap();
+        let release = tx.export_for_consumer().unwrap();
+        // Remove both real attached consumers before positive GPU retirement.
+        compositor
+            .mutate(|tree| {
+                for id in ids {
+                    tree.surface_mut(id).unwrap().attach(None, Point::default());
+                    tree.commit(id);
+                }
+                tree.update_surface_textures(&mut recorder, None);
+            })
+            .unwrap();
+        assert!(
+            !buffer.buffer().is_released(),
+            "in-flight readers released a detached client"
+        );
+        assert!(release.wait(5000));
+        assert!(
+            !buffer.buffer().is_released(),
+            "raw target fence is not host reader retirement"
+        );
+        let released = tx.wait(&mut renderer).unwrap();
+        buffer.buffer().poll_completion();
+        assert!(
+            buffer.buffer().is_released(),
+            "all actual sample owners did not retire"
+        );
+        output_bo
+            .map(0, 0, W, H, |map| {
+                let stride = map.stride() as usize;
+                for y in 0..H as usize {
+                    for x in 0..W as usize {
+                        let blue = ((7..39).contains(&x) && (5..29).contains(&y))
+                            || ((50..82).contains(&x) && (40..64).contains(&y));
+                        let expected = if blue {
+                            [255, 0, 0, 255]
+                        } else {
+                            [0, 0, 255, 255]
+                        };
+                        let offset = y * stride + x * 4;
+                        assert_eq!(
+                            &map.buffer()[offset..offset + 4],
+                            &expected,
+                            "pixel {x},{y}"
+                        );
+                    }
+                }
+            })
+            .unwrap();
+        drop(released);
+
+        // Exercise the exact existing buffer ledger with two independent
+        // logical GPU-reader claims retiring out of order. These claims
+        // model independently completed readers; this is NOT a second
+        // concurrent FOREIGN acquisition or another GPU command.
+        buffer.buffer().on_attach(false);
+        let prepared = PreparedSample::new(&surface_buffer, Rc::new(SyncFence::default())).unwrap();
+        let older = prepared.lease_gpu_reader();
+        let newer = prepared.lease_gpu_reader();
+        buffer.buffer().on_detach(false);
+        drop(prepared);
+        newer.complete(SyncFence::default());
+        assert!(
+            !buffer.buffer().is_released(),
+            "newer reader retired older storage"
+        );
+        older.complete(SyncFence::default());
+        assert!(buffer.buffer().is_released());
+        println!(
+            "actual trusted XRGB client scene: two attachments, {} exact output pixels and out-of-order reader ledger",
+            W * H
+        );
     }
 }

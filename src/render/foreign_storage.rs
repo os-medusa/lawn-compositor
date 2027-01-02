@@ -198,6 +198,10 @@ impl ForeignStorageClaims {
             lease: self.reserve(key, None, Access::Plane(route))?,
         })
     }
+    #[cfg(feature = "blik")]
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        self.withdrawn.get()
+    }
     /// Terminal owner withdrawal is not release of any outstanding access.
     pub(crate) fn withdraw(&self) {
         self.withdrawn.set(true);

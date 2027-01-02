@@ -63,6 +63,16 @@ impl PreparedSample {
     pub fn attributes(&self) -> &DmaBufAttributes {
         self.imported.attributes()
     }
+    /// Separate claim for this accepted/attempted asynchronous reader.
+    /// If its actual GPU retirement cannot be proved an uncertain drop
+    /// quarantines the existing buffer, even when the scene attachment goes.
+    #[cfg(feature = "blik")]
+    pub(crate) fn lease_gpu_reader(&self) -> SampledBufferLease {
+        self.storage
+            .as_ref()
+            .expect("live prepared sample")
+            .duplicate_reader()
+    }
 }
 impl Drop for PreparedSample {
     fn drop(&mut self) {
@@ -91,8 +101,17 @@ impl DmaBufBuffer {
     ) -> Option<Self> {
         let device = device?;
         let texture = device.import_dma_buf(&attributes)?;
+        Some(Self::from_imported_texture(texture, attributes))
+    }
+
+    /// Existing buffer protocol/attachment owner, also usable by a trusted
+    /// renderer-specific import that has independently checked the descriptor.
+    pub(crate) fn from_imported_texture(
+        texture: Box<dyn Texture>,
+        attributes: DmaBufAttributes,
+    ) -> Self {
         let format = texture.format();
-        Some(Self {
+        Self {
             scanout_imports: ScanoutImports::default(),
             imported: Rc::new(ImportedTexture {
                 texture,
@@ -100,7 +119,7 @@ impl DmaBufBuffer {
             }),
             format,
             buffer: Buffer::new(true),
-        })
+        }
     }
 
     pub fn buffer(&self) -> &Buffer {

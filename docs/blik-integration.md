@@ -33,17 +33,36 @@ qualified integration slice without changing startup or package selection.
   copies using the existing volatile guarded byte conversion. No second
   scene graph and no duplicate Vulkan shader, command or allocation
   implementation in these modules.
+- The trusted sampled-input qualification now reuses the existing
+  `DmaBufBuffer`, `PreparedSample`, `SampledBufferLease`, and
+  `ForeignStorageClaims` instead of adding a Wayland release path. Duplicate
+  attachments of one imported backing share one sampled ownership
+  transaction while retaining independent client claims. Entirely clipped
+  samples and cancelled recordings roll back before submission. A competing
+  graphics acquisition of known aliased storage rejects; unknown submitted
+  completion withdraws the current foreign owner and quarantines leases.
+  Alpha interpretation shares the renderer's packed-format mapping; XRGB
+  and XBGR use the adapter's separate sampled alpha-ONE view. The
+  `BlikRecordedFrame` moves the display list and its actual sample owners
+  together; the existing output receipt retains the host reader claims
+  until the exact GPU fence and sample receipts retire. There is no
+  synthetic buffer-release event.
 - The slice does not grant any presentation/secure authority. Missing
   effects, invalid source/geometry or unsupported states latch failure
   for the whole recording; a later clear cannot conceal that failure.
 
 ## Limitations / activation gates
 
-1. Shared client-buffer imports need a real per-frame acquired-sample
-   lifetime and release fences on the **same** Blik device/queue. The
-   core's already-acquired texture wrapper is not a DMA-BUF acquisition
-   protocol. Normal Wayland buffers must not be passed directly to the
-   trusted-output importer.
+1. The trusted non-Vulkan producer path now has a real per-frame
+   sampled acquire/release on the same Blik device/queue. General Wayland
+   admission is still gated on actually establishing producer provenance,
+   format/layout and aliases (including positive per-file GEM proof where
+   appropriate). Do not interpret successful trusted render-node fixtures
+   as arbitrary Vulkan/EGL client interoperability. Current scene
+   qualification requires positively signaled producer and reservation
+   dependencies, and does not yet install native readiness retry scheduling.
+   A second concurrent FOREIGN acquisition of the same backing is not
+   admitted.
 2. Port the real effect and geometry semantics, including exact fractional
    sampling, output transforms, continuous corners, masks, nested passes,
    backdrop, shadows, animation and private capture. Move uploads into
@@ -100,3 +119,29 @@ Alpha is checked for A formats; the X byte is undefined by XRGB/XBGR and
 not used as an alpha claim. Earlier ARGB standalone adapter test also
 passed 12 frames with 12 real release sync files. No KMS master, page flip,
 or Vulkan validation-layer claim.
+
+### Trusted sampled scene observation (2027-01-02)
+
+The adapter now resolves to `5c49d0af9f04e731a782f73180deb353292e3980`,
+including core `5e167c40cf27c0faf19caa7bf7f2b9b01838aea5`. Its standalone
+real GBM qualification sampled ARGB/XRGB/ABGR/XBGR in one target command:
+12 frames, 147,456 checked pixels, 60 actual release descriptors;
+the X channels were zero and opaque sampling retained full opacity;
+A-format samples used real premultiplied translucency. Source CPU access
+had ended before the imported sync-file; pending external GPU producers
+remain unqualified.
+
+The compositor's render-node test
+`render::blik_output::tests::actual_trusted_lawn_imported_scene_and_independent_reader_retirement`
+uses an actual trusted XRGB BO (X=0), the existing Lawn applied
+surface buffer and two attachments, the shared scene and one sampled
+binding. Its pre-submit cancellation and competing claim exercise the
+same host path. After both attachments detach, the buffer remains held
+until exact GPU retirement, not just observation of the target sync file.
+It compares all 12,288 output pixels, then separately exercises the shared
+reader ledger's out-of-order logical retirement. These are not two
+simultaneous FOREIGN acquisitions or active Wayland server/KMS tests.
+
+No new renderer selection is enabled. Native KMS output ownership and
+retirement, full scene/effect and input producer qualification remain
+activation gates.

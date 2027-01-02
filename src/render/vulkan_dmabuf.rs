@@ -120,7 +120,7 @@ pub fn matches_drm_device(physical: &PhysicalDevice, fd: BorrowedFd<'_>) -> bool
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PackedFormat {
     pub(super) vk: vk::Format,
-    pixels: PixelFormat,
+    pub(super) pixels: PixelFormat,
 }
 pub(super) fn packed_format(fourcc: u32) -> Option<PackedFormat> {
     // DRM FourCC specifies packed little-endian byte order. Do not conflate
