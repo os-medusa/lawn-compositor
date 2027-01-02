@@ -1271,6 +1271,9 @@ impl DrmOutputFrames {
         } else if (self.blanked || self.hdr_active()) && may_issue() {
             self.hide_cursor();
         }
+        if successful_group && may_issue() {
+            self.controller.allow_color_retry();
+        }
         if !self.enabled {
             self.controller.configuration_applied(None);
             self.frames.adopt_configured_scanout(None);
@@ -1908,7 +1911,7 @@ impl DrmOutputFrames {
                 cookie: token,
                 neutral_color_retry,
                 // This accepted request cleared the properties or followed
-                // an accepted clear on this permanently downgraded CRTC.
+                // an accepted clear while this CRTC is using shader tint.
                 confirms_neutral_color: self.cursor_awaits_neutral_crtc,
                 acquires: planes
                     .iter()
@@ -2141,6 +2144,41 @@ impl DrmOutputFrames {
         true
     }
     fn render_frame(
+        &mut self,
+        frame: u64,
+        modeset: bool,
+        optional_topology: Option<u64>,
+        host: &mut (impl OutputDrawHost + ?Sized),
+    ) -> bool {
+        // A configuration receipt only permits one requalification. Never
+        // apply a warm CRTC blob to a retained or queued shader-tinted image.
+        let retried_color = !self.hdr_active()
+            && !self.secure_scanout
+            && self.frames.pending_frame().is_none()
+            && self.enabled
+            && !self.blanked
+            && self.renderer_issue.get()
+            && self.source.accepts_event_commits()
+            && self.optional_topology_current(optional_topology)
+            && (self.session_active)()
+            && self.controller.retry_output_color(self.color_transform);
+        if retried_color && !self.color_transform.is_identity() {
+            // Repaint reused swapchain images without their previous software tint.
+            self.untinted_repaints = 4;
+        }
+        let accepted = self.render_prepared_frame(frame, modeset, optional_topology, host);
+        if retried_color && !accepted {
+            self.controller.cancel_color_retry();
+            if let Some(cursor) = &self.cursor
+                && self.renderer_issue.get()
+                && (self.session_active)()
+            {
+                cursor.borrow_mut().set_tint(self.color_transform);
+            }
+        }
+        accepted
+    }
+    fn render_prepared_frame(
         &mut self,
         frame: u64,
         modeset: bool,
@@ -2777,6 +2815,7 @@ impl DrmOutputFrames {
                 self.retire_previous_tokens(None);
                 self.frames.release_scanout_buffers();
                 self.frames.confirm_route_dark();
+                self.controller.allow_color_retry();
                 self.confirm_cursor_route_dark(true);
                 self.hdr_metadata = None;
                 self.owned_hdr_blob = None;

@@ -163,6 +163,14 @@ fn gamma_blob(transform: ColorTransform, size: usize) -> Option<Vec<u8>> {
 }
 struct ColorBlobUnavailable;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColorRoute {
+    Hardware,
+    BlobUnavailable,
+    RetryOnFreshFrame,
+    DriverRejected,
+}
+
 #[derive(Default)]
 struct ColorPipeline {
     transform: ColorTransform,
@@ -180,7 +188,7 @@ pub struct ScanoutController {
     active_planes: Vec<u32>,
     color: ColorPipeline,
     color_pending: bool,
-    color_rejected: bool,
+    color_route: ColorRoute,
     damage_clips_rejected: bool,
     damage_clips_accepted: u64,
     test_failures: u64,
@@ -213,7 +221,7 @@ impl ScanoutController {
             active_planes: Vec::new(),
             color: ColorPipeline::default(),
             color_pending: false,
-            color_rejected: false,
+            color_route: ColorRoute::Hardware,
             damage_clips_rejected: false,
             damage_clips_accepted: 0,
             test_failures: 0,
@@ -494,7 +502,7 @@ impl ScanoutController {
     }
     pub fn supports_color_transform(&self) -> bool {
         let props = &self.config.crtc_properties;
-        !self.color_rejected
+        self.color_route == ColorRoute::Hardware
             && (props.id("CTM") != 0
                 || (props.id("GAMMA_LUT") != 0 && props.value("GAMMA_LUT_SIZE") > 1))
     }
@@ -511,11 +519,34 @@ impl ScanoutController {
     pub(super) fn stage_composited_output_color(&mut self, transform: ColorTransform) -> bool {
         self.stage_color_transform(transform)
             .unwrap_or_else(|ColorBlobUnavailable| {
-                self.color = ColorPipeline::default();
-                self.color_pending = true;
-                self.color_rejected = true;
+                self.defer_output_color();
                 true
             })
+    }
+    fn defer_output_color(&mut self) {
+        self.color = ColorPipeline::default();
+        self.color_pending = true;
+        self.color_route = ColorRoute::BlobUnavailable;
+    }
+    pub(super) fn allow_color_retry(&mut self) {
+        if self.color_route == ColorRoute::BlobUnavailable {
+            self.color_route = ColorRoute::RetryOnFreshFrame;
+        }
+    }
+    pub(super) fn retry_output_color(&mut self, desired: ColorTransform) -> bool {
+        if self.color_route != ColorRoute::RetryOnFreshFrame {
+            return false;
+        }
+        self.color_route = ColorRoute::Hardware;
+        self.stage_composited_output_color(desired);
+        self.supports_color_transform()
+    }
+    pub(super) fn cancel_color_retry(&mut self) {
+        // A later modeset may reuse retained shader-tinted pixels. No
+        // replacement was accepted, so never leave a warm blob staged.
+        if self.color_route == ColorRoute::Hardware {
+            self.defer_output_color();
+        }
     }
     fn stage_color_transform(
         &mut self,
@@ -877,7 +908,7 @@ impl ScanoutController {
                 return None;
             };
             drop(color);
-            self.color_rejected = true;
+            self.color_route = ColorRoute::DriverRejected;
             receipt
         };
         drop(damage_blob);

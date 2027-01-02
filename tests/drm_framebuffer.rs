@@ -8377,6 +8377,94 @@ fn source_output_color_blob_failure_clears_old_tint_on_replacement_not_stale_que
 }
 
 #[test]
+fn transient_color_failure_retries_on_confirmed_configuration_not_on_each_frame() {
+    use lawn_compositor::backend::drm::composited_buffer::CompositedBuffer;
+    for ctm in [true, false] {
+        let mut f = OutputFixture::with_config(false, true, None, color_config(ctm, 5));
+        f.device.fail_blob.set(true);
+        f.driver.set_color_transform(WARM);
+        f.device.fail_blob.set(false);
+        f.enable();
+        f.flip(1, 1);
+        f.request();
+        f.draw_due();
+        assert_eq!(f.host.color_requests.last().unwrap().0, WARM);
+        f.flip(2, 2);
+        // A real enabled modeset, not merely a new animation tick.
+        assert!(f.driver.begin_configuration());
+        let reservation = f
+            .driver
+            .reserve_configuration(native_test_mode(), true, false, 203, None)
+            .unwrap();
+        let candidate = f
+            .driver
+            .complete_configuration(
+                reservation,
+                Some(CompositedBuffer {
+                    primary: composed(91),
+                    storage: Box::new(grouped_reader_admission::Storage(
+                        Default::default(),
+                        "drop",
+                    )),
+                }),
+            )
+            .unwrap();
+        let outcome = execute_configuration(
+            vec![
+                f.driver
+                    .prepared_configuration_requests("card0".into(), &candidate, false),
+            ],
+            false,
+            || true,
+        );
+        assert!(outcome.succeeded());
+        f.driver
+            .adopt_configuration(candidate, true, false, &|| true);
+        f.driver.finish_configuration();
+        let property = if ctm { CTM } else { GAMMA };
+        assert_eq!(
+            prop(&commits(&f.device).last().unwrap().0, CRTC, property),
+            Some(0)
+        );
+        f.draw_due();
+        assert_eq!(
+            f.host.color_requests.last(),
+            Some(&(ColorTransform::default(), false, true))
+        );
+        assert!(
+            prop(&commits(&f.device).last().unwrap().0, CRTC, property).is_some_and(|id| id != 0)
+        );
+        assert!(f.driver.supports_color_transform());
+    }
+}
+
+#[test]
+fn failed_first_frame_after_enable_does_not_leave_a_retried_ctm_staged() {
+    let mut f = OutputFixture::new(false, true);
+    f.device.fail_blob.set(true);
+    f.driver.set_color_transform(WARM);
+    f.enable();
+    f.flip(1, 1);
+    f.driver.disable();
+    f.device.fail_blob.set(false);
+    f.host.reject_draw = true;
+    assert!(!f.driver.enable(&mut f.host));
+    assert_eq!(
+        f.host.color_requests.last().unwrap().0,
+        ColorTransform::default()
+    );
+    // Allocation is now possible, but no replacement frame was issued.
+    assert!(f.driver.blends_color_transform());
+    f.host.reject_draw = false;
+    f.enable();
+    assert_eq!(f.host.color_requests.last().unwrap().0, WARM);
+    assert_eq!(
+        prop(&commits(&f.device).last().unwrap().0, CRTC, CTM),
+        Some(0)
+    );
+}
+
+#[test]
 fn source_output_software_tint_removal_repaints_four_successful_swaps_including_failed_acquire() {
     let mut f = OutputFixture::with_config(true, true, None, no_color_config());
     f.host.simulate_swap = true;
