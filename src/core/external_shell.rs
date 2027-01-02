@@ -762,8 +762,7 @@ mod tests {
         let process = Process::new(&ev);
         let stop = Rc::new(ChildStop::new(&ev, &process));
         let progressed = Rc::new(Cell::new(false));
-        let (on_stop, on_turn, weak_ev) =
-            (stop.clone(), progressed.clone(), Rc::downgrade(&ev));
+        let (on_stop, on_turn, weak_ev) = (stop.clone(), progressed.clone(), Rc::downgrade(&ev));
         process.on_standard_output(move |process, _| {
             // The child acknowledges only after it installed SIG_IGN.
             on_stop.begin(process);
@@ -776,11 +775,20 @@ mod tests {
             on_reap.reaped();
             assert!(signal);
             assert_eq!(code, libc::SIGKILL);
-            assert!(progressed.get(), "a posted owner turn must run before escalation");
+            assert!(
+                progressed.get(),
+                "a posted owner turn must run before escalation"
+            );
             weak_ev.upgrade().unwrap().quit(0);
         });
-        process.start("/bin/sh", &["-c", "trap '' TERM; printf ready; exec sleep 20"]).unwrap();
-        ev.start_timer(Duration::from_secs(5), false, |ev| ev.quit(1)).unwrap();
+        process
+            .start(
+                "/bin/sh",
+                &["-c", "trap '' TERM; printf ready; exec sleep 20"],
+            )
+            .unwrap();
+        ev.start_timer(Duration::from_secs(5), false, |ev| ev.quit(1))
+            .unwrap();
         assert_eq!(ev.run().unwrap(), 0);
         assert!(!process.is_running());
         assert!(!stop.requested.get());
@@ -801,7 +809,8 @@ mod tests {
         });
         process.start("/bin/sleep", &["20"]).unwrap();
         stop.begin(&process);
-        ev.start_timer(Duration::from_secs(5), false, |ev| ev.quit(1)).unwrap();
+        ev.start_timer(Duration::from_secs(5), false, |ev| ev.quit(1))
+            .unwrap();
         assert_eq!(ev.run().unwrap(), 0);
         assert!(!stop.grace.is_active());
         assert!(!stop.requested.get());
