@@ -17,6 +17,7 @@ use super::{
     },
     submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
 };
+use crate::core::frame_profile as profile;
 use crate::render::{
     color_transform::ColorTransform,
     cursor_sink::CursorImage,
@@ -334,6 +335,8 @@ struct OutputCounters {
 /// later frame/route cannot substitute an unrelated acquire descriptor.
 struct FlipToken {
     cookie: u64,
+    // A secure commit must not appear later as ordinary work after unlock.
+    profile_ordinary: bool,
     acquires: Vec<Rc<SyncFence>>,
     topology_epoch: u64,
     clock_epoch: u64,
@@ -419,6 +422,23 @@ impl VrrAdmission {
     }
 }
 
+// Host callbacks can synchronously change the shared issue gate. A CPU span
+// straddling such a transition is not an observation of ordinary work.
+struct ProfileSpan {
+    elapsed: Option<profile::Span>,
+    gate: Rc<Cell<VrrAdmission>>,
+    revision: u64,
+}
+impl Drop for ProfileSpan {
+    fn drop(&mut self) {
+        if self.gate.get().revision != self.revision
+            && let Some(elapsed) = self.elapsed.take()
+        {
+            elapsed.cancel();
+        }
+    }
+}
+
 struct CommitReceipt {
     fence: SyncFence,
     presentation: PresentationCommitState,
@@ -435,6 +455,10 @@ pub struct DrmOutputFrames {
     tokens: BTreeMap<u64, FlipToken>,
     outstanding: Vec<u64>,
     pub events: Vec<OutputFrameEvent>,
+    // Scheduler serials are local to a driver. Do not identify outputs by
+    // CRTC alone (multi-device), pointer address, or a reusable connector.
+    profile_output: u64,
+    profile_private_through: u64,
     presentation_output: Option<Rc<PresentationOutput>>,
     now: Rc<dyn Fn() -> Time>,
     session_active: Box<dyn Fn() -> bool>,
@@ -525,6 +549,14 @@ impl DrmOutputFrames {
             tokens: BTreeMap::new(),
             outstanding: Vec::new(),
             events: Vec::new(),
+            profile_output: if profile::configured() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            } else {
+                0
+            },
+            profile_private_through: 0,
             presentation_output: None,
             now,
             session_active: Box::new(session_active),
@@ -1229,7 +1261,7 @@ impl DrmOutputFrames {
         self.vrr_force_frame = false;
         self.frames.discard_queued();
         for frame in std::mem::take(&mut self.outstanding) {
-            self.events.push(OutputFrameEvent::Discarded { frame });
+            self.record_discard(frame);
         }
         self.retire_previous_tokens(None);
         self.frames.release_scanout_buffers();
@@ -1530,6 +1562,9 @@ impl DrmOutputFrames {
             return;
         }
         self.secure_scanout = enabled;
+        // Discard/queue/reassert hooks may run after unlock. Do not label an
+        // already issued serial as ordinary simply because the gate reopened.
+        self.profile_private_through = self.scheduler.last_issued_serial();
         self.sync_adaptive_queue_depth();
         self.reconcile_vrr_admission();
         self.withdraw_secure_presentation();
@@ -1656,6 +1691,33 @@ impl DrmOutputFrames {
     pub(crate) fn accepts_frame_requests(&self) -> bool {
         self.renderer_issue.get() && !self.retiring && !self.blanked && !self.recovering_flip
     }
+    // The gate changes synchronously; application of secure scanout may be deferred.
+    // Check both so profiling never observes work in either half of a transition.
+    fn trace_output(&self, frame: u64) -> Option<u64> {
+        (self.profile_output != 0
+            && (frame == 0 || frame > self.profile_private_through)
+            && !self.secure_scanout
+            && !self.vrr_admission.get().secure)
+            .then_some(self.profile_output)
+    }
+    fn trace_instant(&self, name: &'static str, frame: u64) {
+        if let Some(output) = self.trace_output(frame) {
+            profile::instant(name, output, frame);
+        }
+    }
+    fn trace_span(&self, name: &'static str, frame: u64) -> Option<ProfileSpan> {
+        if !profile::enabled() {
+            return None;
+        }
+        self.trace_output(frame).map(|output| ProfileSpan {
+            elapsed: Some(profile::span(name, output, frame)),
+            revision: self.vrr_admission.get().revision,
+            gate: Rc::clone(&self.vrr_admission),
+        })
+    }
+    fn trace_flip_output(&self, token: &FlipToken) -> Option<u64> {
+        self.trace_output(0).filter(|_| token.profile_ordinary)
+    }
     pub fn schedule_frame(&mut self, reason: Reason, full_repaint: bool) {
         self.schedule_frame_with_hint(reason, full_repaint, WakeHint::Unknown);
     }
@@ -1668,6 +1730,17 @@ impl DrmOutputFrames {
         if !self.accepts_frame_requests() {
             return;
         }
+        // Requests may coalesce or wait across a suspend; they have no frame ID yet.
+        self.trace_instant(
+            match reason {
+                Reason::Startup => "demand.startup",
+                Reason::Resume => "demand.resume",
+                Reason::Scene => "demand.scene",
+                Reason::Surface => "demand.surface",
+                Reason::Decoration => "demand.decoration",
+            },
+            0,
+        );
         if matches!(reason, Reason::Startup | Reason::Resume) {
             self.force_frame = true;
         }
@@ -1797,6 +1870,7 @@ impl DrmOutputFrames {
         let incoming = self.incoming.clone();
         let ready = self.event_ready.clone();
         let mut issued_at = None;
+        let submit_span = self.trace_span("kms.submit_cpu", frame);
         let token = self.source.submit(
             self.controller.crtc_id(),
             move |event| {
@@ -1852,7 +1926,21 @@ impl DrmOutputFrames {
                 issued_at.is_some()
             },
         );
+        drop(submit_span);
         let (token, issued_at) = token.zip(issued_at)?;
+        let profile_output = self.trace_output(frame);
+        if let Some(output) = profile_output {
+            profile::transaction(
+                if modeset {
+                    "kms.modeset_accepted"
+                } else {
+                    "kms.commit_accepted"
+                },
+                output,
+                frame,
+                token,
+            );
+        }
         self.counters.kms_commits = self.counters.kms_commits.saturating_add(1);
         if !modeset {
             self.counters.normal_commits = self.counters.normal_commits.saturating_add(1);
@@ -1867,6 +1955,7 @@ impl DrmOutputFrames {
             frame,
             FlipToken {
                 cookie: token,
+                profile_ordinary: profile_output.is_some(),
                 acquires: planes
                     .iter()
                     .filter_map(|plane| plane.acquire_fence.clone())
@@ -1959,6 +2048,10 @@ impl DrmOutputFrames {
     }
     fn discard(&mut self, frame: u64) {
         self.outstanding.retain(|f| *f != frame);
+        self.record_discard(frame);
+    }
+    fn record_discard(&mut self, frame: u64) {
+        self.trace_instant("frame.discarded", frame);
         self.events.push(OutputFrameEvent::Discarded { frame });
     }
     fn attempt(
@@ -2003,7 +2096,17 @@ impl DrmOutputFrames {
                 .cloned()
                 .unwrap_or_default(),
         };
-        let result = host.render_attempt(request, prepared, &mut self.controller);
+        let result = {
+            let _elapsed = self.trace_span(
+                if retry {
+                    "frame.render_retry_cpu"
+                } else {
+                    "frame.render_attempt_cpu"
+                },
+                frame,
+            );
+            host.render_attempt(request, prepared, &mut self.controller)
+        };
         if host.take_renderer_begin() {
             self.counters.renders = self.counters.renders.saturating_add(1);
         }
@@ -2055,6 +2158,14 @@ impl DrmOutputFrames {
         // A queued frame obtains no presentation state until its own commit.
         // Source counts accepted render plans, including accepted queue
         // reservations. A later discard does not fabricate a completion.
+        self.trace_instant(
+            match route {
+                PresentRoute::DirectScanout { .. } => "frame.scanout_direct",
+                PresentRoute::Composited => "frame.scanout_composited",
+                PresentRoute::CompositedWithOverlays { .. } => "frame.scanout_overlay",
+            },
+            frame,
+        );
         if matches!(route, PresentRoute::DirectScanout { .. }) {
             self.counters.direct_scanout_frames =
                 self.counters.direct_scanout_frames.saturating_add(1);
@@ -2076,6 +2187,7 @@ impl DrmOutputFrames {
         submitted.set_drawn(result.drawn_at, result.drawn_fence);
         submitted.set_drawn_mark(result.drawn_mark);
         if queue {
+            self.trace_instant("frame.queued", frame);
             self.counters.queued_accepted = self.counters.queued_accepted.saturating_add(1);
             if let Some(stale) = self.frames.queue(submitted) {
                 self.discard(stale);
@@ -2152,7 +2264,10 @@ impl DrmOutputFrames {
         let optional_topology =
             (gate.topology && self.refresh_transition().is_some() && self.refresh_drained())
                 .then_some(gate.topology_epoch);
-        let mut plan = host.plan_frame(sample_time);
+        let mut plan = {
+            let _elapsed = self.trace_span("frame.plan_cpu", frame);
+            host.plan_frame(sample_time)
+        };
         if !self.renderer_issue.get()
             || (host.requires_native_readiness() && host.fatal_error().is_some())
         {
@@ -2177,7 +2292,10 @@ impl DrmOutputFrames {
             plan = plan.force();
         }
         if matches!(plan, FramePlan::CopiesOnly(_)) {
-            let demand = host.prepare_required_copies();
+            let demand = {
+                let _elapsed = self.trace_span("frame.prepare_copies_cpu", frame);
+                host.prepare_required_copies()
+            };
             if !self.renderer_issue.get()
                 || (host.requires_native_readiness() && host.fatal_error().is_some())
             {
@@ -2205,6 +2323,7 @@ impl DrmOutputFrames {
                     self.scheduler.failed(frame);
                     return;
                 }
+                self.trace_instant("frame.copies_only", frame);
                 self.counters.frame_plans.copies_only =
                     self.counters.frame_plans.copies_only.saturating_add(1);
                 if callbacks && !deferred {
@@ -2218,6 +2337,7 @@ impl DrmOutputFrames {
         }
         match plan {
             FramePlan::Idle => {
+                self.trace_instant("frame.idle", frame);
                 self.counters.frame_plans.idle = self.counters.frame_plans.idle.saturating_add(1);
                 self.scheduler.skipped(frame);
                 return;
@@ -2228,6 +2348,7 @@ impl DrmOutputFrames {
                 }
                 if host.dispatch_callbacks_only(sample_time) {
                     // No presentation event, GPU draw, or atomic submission.
+                    self.trace_instant("frame.callbacks_only", frame);
                     self.counters.frame_plans.callbacks_only =
                         self.counters.frame_plans.callbacks_only.saturating_add(1);
                     self.scheduler.callbacks_only_completed(frame);
@@ -2360,6 +2481,10 @@ impl DrmOutputFrames {
             .tokens
             .remove(&frame)
             .expect("matching native flip owner");
+        // This is dispatch time, not the time photons reached the display.
+        if let Some(output) = self.trace_flip_output(&token) {
+            profile::transaction("kms.flip_dispatched", output, frame, token.cookie);
+        }
         let presented = self.observe_flip_clock(&token, event);
         self.frames
             .complete_presentation(frame, presented, event.sequence, self.unsynced);
@@ -2414,9 +2539,12 @@ impl DrmOutputFrames {
         // The raw feedback callback may have synchronously invalidated
         // this route after the original timestamp was checked.
         self.sync_refresh_clock_authority();
-        if let Some(observed) = self.frames.pending_draw_observation(frame) {
-            self.scheduler.drawn_observed(frame, observed);
-        }
+        // Consume the native query/fence once, irrespective of profiling. A
+        // completion is a point on the monotonic timeline, not elapsed GPU time.
+        let drawn = self
+            .frames
+            .pending_draw_observation(frame)
+            .filter(|seen| self.scheduler.accept_draw_observation(frame, *seen));
         if self.frames.advance_observed_scanout(frame) {
             self.commit_queued();
         }
@@ -2425,7 +2553,24 @@ impl DrmOutputFrames {
         let paced_stamp = presented
             .filter(|_| self.accepted_refresh_mode().is_some())
             .map(PresentationTimestamp::nanos);
-        if self.scheduler.complete(frame, paced_stamp) {
+        let output = self.trace_flip_output(token).unwrap_or(0);
+        if self.scheduler.complete_profiled(frame, paced_stamp, output) {
+            if output != 0 && profile::enabled() {
+                if let Some((name, done)) = drawn.and_then(|draw| {
+                    draw.profile_marker(presented.map(PresentationTimestamp::nanos))
+                }) {
+                    profile::instant_at(name, output, frame, done);
+                }
+                if let Some(stamp) = presented {
+                    profile::transaction_at(
+                        "kms.presented",
+                        output,
+                        frame,
+                        token.cookie,
+                        stamp.nanos(),
+                    );
+                }
+            }
             self.outstanding.retain(|f| *f != frame);
             self.events.push(OutputFrameEvent::ImagePresented {
                 frame,
@@ -2450,7 +2595,7 @@ impl DrmOutputFrames {
                 self.discard(queued);
             }
             for frame in std::mem::take(&mut self.outstanding) {
-                self.events.push(OutputFrameEvent::Discarded { frame });
+                self.record_discard(frame);
             }
         }
     }
@@ -2655,7 +2800,7 @@ impl DrmOutputFrames {
         self.recovering_flip = false;
         self.frames.discard_queued();
         for frame in std::mem::take(&mut self.outstanding) {
-            self.events.push(OutputFrameEvent::Discarded { frame });
+            self.record_discard(frame);
         }
         self.retire_previous_tokens(None);
         self.frames.release_scanout_buffers();
@@ -2685,7 +2830,7 @@ impl DrmOutputFrames {
         self.vrr_force_frame = false;
         self.frames.discard_queued();
         for frame in std::mem::take(&mut self.outstanding) {
-            self.events.push(OutputFrameEvent::Discarded { frame });
+            self.record_discard(frame);
         }
         // Once an outstanding frame has been discarded for a seat/power
         // transition, never publish its delayed presentation feedback.

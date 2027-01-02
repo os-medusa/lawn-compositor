@@ -3761,6 +3761,169 @@ fn output_driver_callback_only_has_no_draw_or_kms_presentation() {
     f.flip(5, 3);
 }
 
+// The capture is process-global. Isolate it from parallel libtest fixtures;
+// this exercises the real producer and encoder, but intentionally not real KMS.
+#[test]
+fn profile_tracks_exact_output_transactions_without_observing_protected_frames() {
+    use lawn_compositor::core::frame_profile;
+    use std::{collections::BTreeMap, env, fs, process::Command};
+
+    const CHILD: &str = "LAWN_TEST_DRIVER_PROFILE_CHILD";
+    const TEST: &str =
+        "profile_tracks_exact_output_transactions_without_observing_protected_frames";
+    if env::var_os(CHILD).is_some() {
+        let capture = frame_profile::from_environment();
+        if rustix::process::getuid().is_root() {
+            assert_eq!(
+                capture.err().unwrap().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            return;
+        }
+        let _capture = capture.unwrap().unwrap();
+        let mut a = OutputFixture::new(true, true);
+        let mut b = OutputFixture::new(false, true);
+        a.enable();
+        b.enable(); // identical CRTC and frame number on a different owner
+        let duplicate = b.driver.token_for_frame(1).unwrap();
+        a.flip(1, 1);
+        b.flip(1, 1);
+        b.send(duplicate, 1); // retired cookie must not dispatch a second time
+        a.request();
+        a.draw_due();
+        a.flip(2, 2);
+        a.host.callbacks_only = true;
+        a.request();
+        a.draw_due(); // frame 3
+        a.host.callbacks_only = false;
+        a.host.skip = true;
+        a.request();
+        a.draw_due(); // frame 4
+        a.driver.set_secure_scanout(true);
+        a.draw_due(); // frame 5, ineligible even when dispatched after unlock
+        a.driver.set_secure_scanout(false);
+        a.flip(5, 5);
+        a.draw_due();
+        a.flip(6, 6);
+        b.request();
+        b.draw_due();
+        b.request();
+        b.draw_due();
+        assert_eq!(b.driver.frames().queued_frame(), Some(3));
+        b.flip(2, 2);
+        b.flip(3, 3);
+
+        // A third recording device uses the capture clock, not the synthetic
+        // zero epoch of a/b. Inject one valid DRM stamp and a second that
+        // predates its own submission. Dispatching both is not presentation.
+        let mut c = OutputFixture::new(true, true);
+        let clock = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let stamp = clock.tv_sec * NS_SECOND + clock.tv_nsec / 1000 * 1000;
+        c.now.set(stamp);
+        c.host.drawn_at = Some(stamp);
+        c.enable();
+        c.flip(1, 1);
+        c.host.drawn_at = None;
+        c.request();
+        c.draw_due();
+        c.send_with_stamp(c.driver.token_for_frame(2).unwrap(), 2, stamp);
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frames.json");
+    assert!(
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("LAWN_PROFILE_TRACE", &path)
+            .env("LAWN_PROFILE_SECONDS", "60")
+            .env("LAWN_PROFILE_DELAY_SECONDS", "0")
+            .status()
+            .unwrap()
+            .success()
+    );
+    if rustix::process::getuid().is_root() {
+        assert!(!path.exists()); // privilege denial, not a successful capture
+        return;
+    }
+    let document: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(document["lawnProfile"]["dropped"], 0);
+    let events = document["traceEvents"].as_array().unwrap();
+    let named = |name: &str| events.iter().find(|e| e["name"] == name).unwrap();
+    let a = named("frame.callbacks_only")["args"]["output"]
+        .as_str()
+        .unwrap();
+    let b = named("frame.queued")["args"]["output"].as_str().unwrap();
+    assert_ne!(a, b);
+    assert_eq!(named("frame.idle")["args"]["frame"], "4");
+    let mut issued = BTreeMap::new();
+    let mut dispatched = BTreeMap::new();
+    let mut queue_index = None;
+    for (idx, event) in events.iter().enumerate() {
+        let args = &event["args"];
+        let output = args["output"].as_str().unwrap();
+        let frame = args["frame"].as_str().unwrap();
+        let name = event["name"].as_str().unwrap();
+        assert_ne!(output, "0");
+        if output == a {
+            assert_ne!(frame, "5", "protected work: {name}");
+            if frame == "3" || frame == "4" {
+                assert!(!name.starts_with("kms.") && !name.starts_with("frame.render"));
+            }
+        }
+        match name {
+            "frame.callbacks_only" => assert_eq!((output, frame), (a, "3")),
+            "frame.idle" => assert_eq!((output, frame), (a, "4")),
+            "frame.queued" => {
+                assert_eq!((output, frame), (b, "3"));
+                queue_index = Some(idx);
+            }
+            "kms.commit_accepted" | "kms.modeset_accepted" => {
+                if (output, frame) == (b, "3") {
+                    assert!(queue_index.is_some_and(|queued| queued < idx));
+                }
+                assert!(
+                    issued
+                        .insert((output, frame), args["cookie"].as_str().unwrap())
+                        .is_none()
+                );
+            }
+            "kms.flip_dispatched" => {
+                assert!(
+                    dispatched
+                        .insert((output, frame), args["cookie"].as_str().unwrap())
+                        .is_none()
+                );
+            }
+            _ => {}
+        }
+    }
+    let presented: Vec<_> = events
+        .iter()
+        .filter(|e| e["name"] == "kms.presented")
+        .collect();
+    assert_eq!(presented.len(), 1);
+    let first = presented[0];
+    let c = first["args"]["output"].as_str().unwrap();
+    assert!(c != a && c != b);
+    assert_eq!(first["args"]["frame"], "1");
+    assert_eq!(
+        first["args"]["cookie"].as_str(),
+        issued.get(&(c, "1")).copied()
+    );
+    assert!(issued.contains_key(&(c, "2"))); // rejected stamp still retired normally
+    let renderer = named("renderer.draw_complete");
+    assert_eq!(renderer["args"]["output"], c);
+    assert_eq!(renderer["args"]["frame"], "1");
+    assert_eq!(renderer["ts"], first["ts"]); // both injected stamps were identical
+    assert!(!events.iter().any(|e| e["name"] == "gpu.draw_complete"));
+
+    assert_eq!(issued.len(), 8);
+    assert!(issued.contains_key(&(a, "6"))); // ordinary capture resumes after unlock
+    assert_eq!(issued, dispatched);
+}
+
 #[test]
 fn output_driver_immediate_sdr_commit_failure_retains_unpresented_damage() {
     let mut f = OutputFixture::new(true, true);

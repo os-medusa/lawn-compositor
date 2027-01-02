@@ -317,6 +317,9 @@ impl OutputScheduler {
         );
         line
     }
+    pub(crate) fn last_issued_serial(&self) -> u64 {
+        self.serial
+    }
     pub fn frame_time(&self) -> Time {
         self.frame_time
     }
@@ -781,6 +784,14 @@ impl OutputScheduler {
         })
     }
     pub fn complete(&mut self, frame: u64, presented: Option<Time>) -> bool {
+        self.complete_profiled(frame, presented, 0)
+    }
+    pub(crate) fn complete_profiled(
+        &mut self,
+        frame: u64,
+        presented: Option<Time>,
+        profile_output: u64,
+    ) -> bool {
         if frame == 0
             || self.pending.front().is_none_or(|p| p.frame != frame)
             || self.state == State::Suspended
@@ -828,6 +839,17 @@ impl OutputScheduler {
         }
         let missed = landed >= expected + self.period / 2;
         if stamp.is_some() && known_aim {
+            if profile_output != 0 {
+                crate::core::frame_profile::instant(
+                    match (missed, front.punctual) {
+                        (false, _) => "frame.fixed_measured_on_time",
+                        (true, false) => "frame.fixed_measured_late_demand",
+                        (true, true) => "frame.fixed_measured_miss",
+                    },
+                    profile_output,
+                    frame,
+                );
+            }
             self.stats.fixed_measured_presents =
                 self.stats.fixed_measured_presents.saturating_add(1);
             if missed {
@@ -936,19 +958,26 @@ impl OutputScheduler {
         self.record_draw(frame, done, None);
     }
     pub fn drawn_observed(&mut self, frame: u64, evidence: DrawObservation) {
-        self.record_draw(frame, evidence.done, Some(evidence));
+        self.accept_draw_observation(frame, evidence);
     }
-    fn record_draw(&mut self, frame: u64, done: Time, evidence: Option<DrawObservation>) {
+    pub(crate) fn accept_draw_observation(
+        &mut self,
+        frame: u64,
+        evidence: DrawObservation,
+    ) -> bool {
+        self.record_draw(frame, evidence.done, Some(evidence))
+    }
+    fn record_draw(&mut self, frame: u64, done: Time, evidence: Option<DrawObservation>) -> bool {
         let epoch = self.timing_epoch;
         let Some(pending) = self
             .pending
             .iter_mut()
             .find(|p| p.frame == frame && p.timing_epoch == epoch && p.took.is_none())
         else {
-            return;
+            return false;
         };
         if done < pending.began {
-            return;
+            return false;
         }
         let took = done - pending.began;
         // Renderer cost is independently measured, even if the later
@@ -975,6 +1004,7 @@ impl OutputScheduler {
         }
         self.drawn_budget =
             (self.slowest_draw_time() + K_LATCH_MARGIN).clamp(self.period / 3, self.period);
+        true
     }
     /// A fresh callback-only plan found no actual image for KMS to pace.
     /// If the previous callback-only delivery was too recent in VRR mode,

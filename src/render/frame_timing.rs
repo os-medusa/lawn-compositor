@@ -24,6 +24,24 @@ pub struct DrawObservation {
     pub route: Option<DrawRoute>,
 }
 
+impl DrawObservation {
+    /// A draw on the compositor's GPU path, not client work on a direct plane.
+    /// DRM sec/usec timestamps truncate the final nanosecond digits.
+    pub(crate) fn profile_marker(self, presented: Option<Time>) -> Option<(&'static str, Time)> {
+        if !matches!(self.route, Some(DrawRoute::Composited | DrawRoute::Hybrid))
+            || presented.is_some_and(|stamp| self.done > stamp.saturating_add(999))
+        {
+            return None;
+        }
+        let name = match self.source {
+            DrawTimeSource::GpuMark => "gpu.draw_complete",
+            DrawTimeSource::RendererTimestamp => "renderer.draw_complete",
+            DrawTimeSource::FenceSignal => "sync.draw_fence_signaled",
+        };
+        Some((name, self.done))
+    }
+}
+
 /// FullDemand denotes the scheduler's request, not a proof of which
 /// pixels the eventual renderer repaired (e.g. after buffer-age changes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +286,41 @@ impl CostShadow {
                 }
                 None => line.push('-'),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn trace_marks_distinguish_evidence_and_do_not_invent_gpu_work() {
+        let mut draw = DrawObservation {
+            done: 10_999,
+            source: DrawTimeSource::GpuMark,
+            route: Some(DrawRoute::Composited),
+        };
+        assert_eq!(
+            draw.profile_marker(Some(10_000)),
+            Some(("gpu.draw_complete", 10_999))
+        );
+        assert_eq!(draw.profile_marker(Some(9_999)), None);
+
+        draw.route = Some(DrawRoute::Hybrid);
+        draw.source = DrawTimeSource::FenceSignal;
+        assert_eq!(
+            draw.profile_marker(None),
+            Some(("sync.draw_fence_signaled", 10_999))
+        );
+        draw.source = DrawTimeSource::RendererTimestamp;
+        assert_eq!(
+            draw.profile_marker(None),
+            Some(("renderer.draw_complete", 10_999))
+        );
+        for route in [Some(DrawRoute::Direct), None] {
+            draw.route = route;
+            assert_eq!(draw.profile_marker(None), None);
         }
     }
 }
