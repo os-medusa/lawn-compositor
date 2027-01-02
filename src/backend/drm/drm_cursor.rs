@@ -24,6 +24,7 @@ pub struct DrmCursor {
     image_size: Size,
     image_stride: usize,
     tint: ColorTransform,
+    tint_after_crtc_clear: Option<ColorTransform>,
     hotspot: Point,
     position: Point,
     positioned: bool,
@@ -100,6 +101,7 @@ impl DrmCursor {
             image_size: Size::default(),
             image_stride: 0,
             tint: ColorTransform::default(),
+            tint_after_crtc_clear: None,
             hotspot: Point::default(),
             position: Point::default(),
             positioned: false,
@@ -152,7 +154,23 @@ impl DrmCursor {
         }
         self.upload()
     }
+    /// Color changes alone wait for a neutral CRTC. Image and motion keep
+    /// their existing ownership and do not depend on device flip quirks.
+    pub(super) fn await_neutral_crtc(&mut self) {
+        self.tint_after_crtc_clear.get_or_insert(self.tint);
+    }
+    pub(super) fn observe_neutral_crtc(&mut self, desired: ColorTransform) {
+        if let Some(staged) = self.tint_after_crtc_clear.take()
+            && staged == desired
+        {
+            self.set_tint(staged);
+        }
+    }
     pub fn set_tint(&mut self, tint: ColorTransform) {
+        if let Some(staged) = &mut self.tint_after_crtc_clear {
+            *staged = tint;
+            return;
+        }
         if tint == self.tint {
             return;
         }
