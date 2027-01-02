@@ -607,6 +607,19 @@ impl SessionServicesRuntime {
         })));
     }
 
+    pub(crate) fn attach_shell_geometry(
+        &self,
+        service: &Rc<crate::ipc::display_config_service::DisplayConfigService>,
+    ) {
+        if !self.stopped.get()
+            && self.native
+            && !self.login
+            && let Some(owner) = self.passive_shell.borrow().as_ref()
+        {
+            owner.attach_geometry_service(service);
+        }
+    }
+
     pub fn start_after_listen(
         &self,
         socket: String,

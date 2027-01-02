@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lawn_shell_geometry_observer_v1">
+  <copyright>SPDX-License-Identifier: BSD-3-Clause</copyright>
+  <interface name="lawn_shell_geometry_observer_v1" version="1">
+    <description summary="read-only correlation for the current supervised Shell">
+      On the actual rendering connection, observe the sole current Shell
+      manager and its existing DisplayConfig publisher and output policy.
+      No operation, role admission or output object is granted by binding.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="observe">
+      <arg name="id" type="new_id" interface="lawn_shell_geometry_publisher_v1"/>
+      <arg name="manager" type="object" interface="lawn_shell_role_manager_v1"/>
+    </request>
+  </interface>
+  <interface name="lawn_shell_geometry_publisher_v1" version="1">
+    <description summary="one current settled publisher and placement observation">
+      A single publisher event describes the actual existing bus registration,
+      current ordinary lifecycle publication, and one settled geometry revision.
+      Output incarnations are those of DisplayConfig1, not wl_registry names
+      or client object numbers. Resolve them through the exact current
+      renderer/geometry correlation before using an explicit output resource.
+      On withdrawal discard the entire observation; a replacement requires
+      a new object. No field is a credential, role grant or presentation receipt.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <event name="publisher">
+      <arg name="bus_guid" type="string"/>
+      <arg name="unique_owner" type="string"/>
+      <arg name="lifecycle_hi" type="uint"/>
+      <arg name="lifecycle_lo" type="uint"/>
+      <arg name="geometry_revision_hi" type="uint"/>
+      <arg name="geometry_revision_lo" type="uint"/>
+      <arg name="dock_incarnation_hi" type="uint"/>
+      <arg name="dock_incarnation_lo" type="uint"/>
+      <arg name="panel_incarnation_hi" type="uint"/>
+      <arg name="panel_incarnation_lo" type="uint"/>
+    </event>
+    <event name="withdrawn">
+      <description summary="terminal loss or unavailability of the observation"/>
+    </event>
+  </interface>
+</protocol>

@@ -1,7 +1,7 @@
 //! Typed passive lifecycle on the existing native session/root owner.
 //! This module does not register a global or start a host. Only the accepted
-//! Panel appearance child is implemented. The manager stays unavailable until the complete
-//! host and operation lifecycle is ready.
+//! Panel appearance and read-only global menu children are implemented.
+//! The manager stays unavailable until the complete host and operation lifecycle is ready.
 
 pub mod protocol {
     #![allow(
@@ -302,7 +302,22 @@ impl Dispatch<panel::LawnPanelRoleV1, ()> for ProtocolState {
                     );
                 }
             }
-            panel::Request::GetGlobalMenu { .. } | panel::Request::GetStatusHost { .. } => {
+            panel::Request::GetGlobalMenu { id } => {
+                let bound = state
+                    .global_menu
+                    .upgrade()
+                    .zip(state.panel_appearance_role(&resource.id()))
+                    .is_some_and(|(runtime, role)| {
+                        runtime.bind_role(client, &role, id, &state.surfaces, init)
+                    });
+                if !bound {
+                    resource.post_error(
+                        0u32,
+                        "Panel menu requires a current mapped Panel role and available service",
+                    );
+                }
+            }
+            panel::Request::GetStatusHost { .. } => {
                 resource.post_error(0u32, "unavailable passive Shell service");
             }
         }

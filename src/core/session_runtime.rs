@@ -95,6 +95,7 @@ pub struct SessionRuntime {
     options: CompositorOptions,
     event_loop: Rc<EventLoop>,
     xwayland: RefCell<Option<crate::xwayland::runtime::XWaylandRuntime>>,
+    listener_ready: Cell<bool>,
     started: Cell<bool>,
     stopped: Cell<bool>,
     _secure_outputs: Option<Subscription>,
@@ -414,6 +415,7 @@ impl SessionRuntime {
             options: d.options.clone(),
             event_loop: d.event_loop.clone(),
             xwayland: RefCell::new(None),
+            listener_ready: Cell::new(false),
             started: Cell::new(false),
             stopped: Cell::new(false),
             _secure_outputs: secure_outputs,
@@ -512,6 +514,15 @@ impl SessionRuntime {
         &self.options
     }
     pub(crate) fn listen_and_start(&self) -> io::Result<()> {
+        self.listen_and_start_before_children(|| {})
+    }
+
+    /// The native owner may finish registering its existing services after
+    /// the listener is live, before selecting and posting any Shell child.
+    pub(crate) fn listen_and_start_before_children(
+        &self,
+        before_children: impl FnOnce(),
+    ) -> io::Result<()> {
         if self.stopped.get() {
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -525,22 +536,34 @@ impl SessionRuntime {
             self.started.set(true);
             return Ok(());
         }
-        self.wayland.listen_and_start()?;
-        self.started.set(true);
-        let xwayland = crate::xwayland::runtime::XWaylandRuntime::start(
-            &self.options,
-            self.wayland.server.clone(),
-            self.windows.clone(),
-            self.compositor.clone(),
-            self.event_loop.clone(),
-            &self.cursor,
-            &self.display,
-            &self.wayland.restricted.input_method,
-        );
-        let x11 = xwayland.display();
-        self.xwayland.replace(Some(xwayland));
+        if !self.listener_ready.get() {
+            self.wayland.listen_and_start()?;
+            let xwayland = crate::xwayland::runtime::XWaylandRuntime::start(
+                &self.options,
+                self.wayland.server.clone(),
+                self.windows.clone(),
+                self.compositor.clone(),
+                self.event_loop.clone(),
+                &self.cursor,
+                &self.display,
+                &self.wayland.restricted.input_method,
+            );
+            self.xwayland.replace(Some(xwayland));
+            before_children();
+            self.listener_ready.set(true);
+        }
+        let x11 = self
+            .xwayland
+            .borrow()
+            .as_ref()
+            .and_then(|owner| owner.display());
         self.services
-            .start_after_listen(self.wayland.server.socket_name(), x11)
+            .start_after_listen(self.wayland.server.socket_name(), x11)?;
+        // An unsuccessful preflight must not mark the session as started.
+        // Existing listener/registered services survive an explicit owner
+        // retry; no second listener or mixed Shell plan is created.
+        self.started.set(true);
+        Ok(())
     }
     pub(crate) fn shutdown(&self) -> io::Result<()> {
         if self.stopped.replace(true) {

@@ -25,17 +25,17 @@ use crate::{
 use futures_lite::StreamExt;
 use lawn_toolkit::base::{
     dbus::{Connection, Match, MatchRule, Object},
-    event_loop::EventLoop,
+    event_loop::{EventLoop, LoopHandle},
     json::Value,
     signal::{Signal, Subscription},
     uuid::Uuid,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     rc::{Rc, Weak},
     sync::{
-        Arc,
+        Arc, Weak as SyncWeak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -171,6 +171,135 @@ enum OrdinaryUiStatus {
 
 type OrdinaryUiLifecycle = (String, String, u64, u32);
 
+/// The actual registered production bus endpoint, not an endpoint supplied
+/// by a client or selected by a second connection.
+struct PublisherRegistration {
+    bus_guid: String,
+    unique_owner: String,
+    live: Arc<AtomicBool>,
+    ready: SyncWeak<AtomicBool>,
+}
+
+/// Kept by the existing owner watcher. Never reset to live on reacquisition.
+struct PublisherWatch {
+    live: Arc<AtomicBool>,
+    unique_owner: String,
+    wake: LoopHandle,
+}
+impl PublisherWatch {
+    fn observe_owner_change(&self, name: &str, old: &str, new: &str) {
+        if (name == SERVICE || name == self.unique_owner)
+            && old == self.unique_owner
+            && new != self.unique_owner
+        {
+            self.invalidate();
+        }
+    }
+
+    fn invalidate(&self) -> bool {
+        if !self.live.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        // Wake the existing owner loop once so its normal prepare hooks
+        // reconcile the terminal observation even when the scene is idle.
+        // The posted task carries no authority, service or role state.
+        let _ = self.wake.post(|_| {});
+        true
+    }
+}
+impl Drop for PublisherWatch {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
+/// Advisory correlation only: no service connection, authority, role grant
+/// or session owner is retained by this observation.
+#[derive(Clone)]
+pub(crate) struct DisplayConfigPublisherObservation {
+    service: Weak<DisplayConfigService>,
+    session: Weak<SessionController>,
+    registration: SyncWeak<AtomicBool>,
+    bus_guid: String,
+    unique_owner: String,
+    instance: String,
+    seat: String,
+    lifecycle_revision: u64,
+    terminal: Rc<Cell<bool>>,
+    registration_terminal: Rc<Cell<bool>>,
+}
+
+impl DisplayConfigPublisherObservation {
+    pub(crate) fn bus_guid(&self) -> &str {
+        &self.bus_guid
+    }
+    pub(crate) fn unique_owner(&self) -> &str {
+        &self.unique_owner
+    }
+    pub(crate) fn instance(&self) -> &str {
+        &self.instance
+    }
+    pub(crate) fn seat(&self) -> &str {
+        &self.seat
+    }
+    pub(crate) fn lifecycle_revision(&self) -> u64 {
+        self.lifecycle_revision
+    }
+
+    /// The original registered service is still locally live, irrespective
+    /// of ordinary lifecycle revisions or an in-progress display publication.
+    /// Retaining this witness is not scope, admission or a role grant. The
+    /// actual role/session owner independently checks its own lifecycle.
+    pub(crate) fn registration_live(&self) -> bool {
+        if self.registration_terminal.get() {
+            return false;
+        }
+        let current = self
+            .service
+            .upgrade()
+            .zip(self.session.upgrade())
+            .is_some_and(|(service, session)| {
+                let publisher = service.publisher.borrow();
+                publisher.as_ref().is_some_and(|registration| {
+                    SyncWeak::ptr_eq(&self.registration, &Arc::downgrade(&registration.live))
+                        && registration.bus_guid == self.bus_guid
+                        && registration.unique_owner == self.unique_owner
+                        && service.publisher_registration_live(registration, &session)
+                })
+            });
+        if !current {
+            self.registration_terminal.set(true);
+        }
+        current
+    }
+
+    /// Never refresh this particular observation after source loss. A new
+    /// current owner-turn read may create a distinct observation.
+    pub(crate) fn is_current(&self) -> bool {
+        if self.terminal.get() || !self.registration_live() {
+            self.terminal.set(true);
+            return false;
+        }
+        let current = self
+            .service
+            .upgrade()
+            .zip(self.session.upgrade())
+            .and_then(|(service, session)| service.publisher_observation(&session))
+            .is_some_and(|other| {
+                SyncWeak::ptr_eq(&self.registration, &other.registration)
+                    && self.bus_guid == other.bus_guid
+                    && self.unique_owner == other.unique_owner
+                    && self.instance == other.instance
+                    && self.seat == other.seat
+                    && self.lifecycle_revision == other.lifecycle_revision
+            });
+        if !current {
+            self.terminal.set(true);
+        }
+        current
+    }
+}
+
 pub struct DisplayConfigService {
     manager: Rc<DisplayManager>,
     controller: Rc<DisplayConfigurationController>,
@@ -180,6 +309,7 @@ pub struct DisplayConfigService {
     service_name: RefCell<String>,
     object: RefCell<Option<Object<WireService>>>,
     owner_changes: RefCell<Match>,
+    publisher: RefCell<Option<PublisherRegistration>>,
     _subscriptions: Vec<Subscription>,
     night_light: RefCell<Option<NightLightHandler>>,
     read_hdr: RefCell<Option<ReadHdr>>,
@@ -280,6 +410,7 @@ impl DisplayConfigService {
                 service_name: RefCell::default(),
                 object: RefCell::default(),
                 owner_changes: RefCell::default(),
+                publisher: RefCell::default(),
                 _subscriptions: vec![changed, preview, operation, geometry_dirty, geometry_signal],
                 night_light: RefCell::default(),
                 read_hdr: RefCell::default(),
@@ -552,6 +683,83 @@ impl DisplayConfigService {
         ))
     }
 
+    /// Actual registration/owner liveness only. Do not sample display
+    /// geometry or the ordinary lifecycle revision here: those can be
+    /// temporarily unavailable during legitimate native reflow.
+    fn publisher_registration_live(
+        &self,
+        registration: &PublisherRegistration,
+        session: &Rc<SessionController>,
+    ) -> bool {
+        if self.service_name.borrow().as_str() != SERVICE
+            || self.object.borrow().is_none()
+            || self.endpoint.borrow().is_none()
+            || self.geometry_loop.upgrade().is_none()
+            || self.owner_changes.borrow().is_null()
+            || !registration.live.load(Ordering::Acquire)
+            || !registration
+                .ready
+                .upgrade()
+                .is_some_and(|ready| ready.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        let connection = self.connection.borrow();
+        let Some(native) = connection.as_ref().map(Connection::native) else {
+            return false;
+        };
+        native.is_bus()
+            && !native.is_closed()
+            && native.server_guid().to_string() == registration.bus_guid
+            && native
+                .unique_name()
+                .is_some_and(|owner| owner.as_str() == registration.unique_owner)
+            && self
+                .ordinary_ui
+                .borrow()
+                .source
+                .as_ref()
+                .is_some_and(|source| Weak::ptr_eq(&source.session, &Rc::downgrade(session)))
+            && registration.live.load(Ordering::Acquire)
+            && !native.is_closed()
+    }
+
+    /// Read the original production registration on the compositor owner
+    /// turn. No bus method, new connection, session admission, or external
+    /// identity lookup. The consumer still verifies actual name ownership.
+    pub(crate) fn publisher_observation(
+        self: &Rc<Self>,
+        session: &Rc<SessionController>,
+    ) -> Option<DisplayConfigPublisherObservation> {
+        let publisher = self.publisher.borrow();
+        let registration = publisher.as_ref()?;
+        if !self.publisher_registration_live(registration, session) {
+            return None;
+        }
+        // Existing owner checks lifecycle stamp, stable hardware, advisory
+        // instance/seat and ordinary awake/owned-seat state.
+        let (instance, seat, lifecycle_revision, status) = self.ordinary_ui_lifecycle().ok()?;
+        if status != OrdinaryUiStatus::OrdinaryCurrentAdvisory as u32
+            || instance.is_empty()
+            || seat.is_empty()
+            || !self.publisher_registration_live(registration, session)
+        {
+            return None;
+        }
+        Some(DisplayConfigPublisherObservation {
+            service: Rc::downgrade(self),
+            session: Rc::downgrade(session),
+            registration: Arc::downgrade(&registration.live),
+            bus_guid: registration.bus_guid.clone(),
+            unique_owner: registration.unique_owner.clone(),
+            instance,
+            seat,
+            lifecycle_revision,
+            terminal: Rc::new(Cell::new(false)),
+            registration_terminal: Rc::new(Cell::new(false)),
+        })
+    }
+
     pub fn register_service(&self, connection: Connection, service_name: &str) -> bool {
         self.register_service_inner(connection, service_name, "org.freedesktop.DBus")
     }
@@ -581,10 +789,9 @@ impl DisplayConfigService {
         let Ok(object) = async_io::block_on(Object::publish(&connection, PATH, interface)) else {
             return false;
         };
-        if !async_io::block_on(connection.request_name(service_name)).unwrap_or(false) {
-            let _ = async_io::block_on(object.unpublish());
-            return false;
-        }
+        // The same owner-change stream must already be subscribed when
+        // RequestName succeeds: an immediate replacement/loss cannot fall
+        // between registration and the watcher.
         let rule = MatchRule {
             sender: authority.into(),
             path: "/org/freedesktop/DBus".into(),
@@ -593,24 +800,73 @@ impl DisplayConfigService {
             ..Default::default()
         };
         let Ok(mut stream) = async_io::block_on(connection.subscribe(&rule)) else {
-            let _ = async_io::block_on(connection.release_name(service_name));
             let _ = async_io::block_on(object.unpublish());
             return false;
         };
+        let native = connection.native();
+        let publisher = if service_name == SERVICE
+            && authority == "org.freedesktop.DBus"
+            && native.is_bus()
+            && let Some(unique_name) = native.unique_name()
+        {
+            Some(PublisherRegistration {
+                bus_guid: native.server_guid().to_string(),
+                unique_owner: unique_name.as_str().to_owned(),
+                live: Arc::new(AtomicBool::new(true)),
+                ready: Arc::downgrade(&ready),
+            })
+        } else {
+            None
+        };
+        // The watcher owns a terminal drop guard even if its task is
+        // cancelled before it first polls the stream. This flag is solely
+        // for publisher observation; the existing wire dispatch policy
+        // and owner-disconnect effects remain separate.
+        let watch = publisher.as_ref().map(|publisher| PublisherWatch {
+            live: publisher.live.clone(),
+            unique_owner: publisher.unique_owner.clone(),
+            wake: self
+                .geometry_loop
+                .upgrade()
+                .map(|ev| ev.handle())
+                .unwrap_or_default(),
+        });
+        // Start draining the bounded existing stream before RequestName:
+        // a full queue must not delay the reply on zbus' shared reader.
+        // Until registration succeeds, only observe ownership; no controller
+        // effects are posted from the transient, closed endpoint.
+        let callback_ready = ready.clone();
         let slot = connection.spawn(async move {
             while let Some(Ok(message)) = stream.next().await {
-                if let Ok((name, old_owner, new_owner)) =
+                let Ok((name, old_owner, new_owner)) =
                     message.body().deserialize::<(String, String, String)>()
+                else {
+                    if let Some(watch) = &watch {
+                        watch.invalidate();
+                    }
+                    continue;
+                };
+                if let Some(watch) = &watch {
+                    watch.observe_owner_change(&name, &old_owner, &new_owner);
+                }
+                if callback_ready.load(Ordering::Acquire)
                     && !old_owner.is_empty()
                     && new_owner.is_empty()
                 {
                     proxy.post(move |service| service.controller.owner_disconnected(&name));
                 }
             }
+            drop(watch);
         });
+        if !async_io::block_on(connection.request_name(service_name)).unwrap_or(false) {
+            drop(slot);
+            let _ = async_io::block_on(object.unpublish());
+            return false;
+        }
         self.connection.replace(Some(connection));
         self.object.replace(Some(object));
         self.service_name.replace(service_name.into());
+        self.publisher.replace(publisher);
         drop(self.owner_changes.replace(slot));
         ready.store(true, Ordering::Release);
         true
@@ -919,6 +1175,9 @@ impl Drop for DisplayConfigService {
         geometry.subscription.reset();
         if let (Some(ev), Some(hook)) = (self.geometry_loop.upgrade(), geometry.prepare.take()) {
             ev.remove_prepare_hook(hook);
+        }
+        if let Some(publisher) = self.publisher.get_mut().take() {
+            publisher.live.store(false, Ordering::Release);
         }
         self.owner_changes.get_mut().reset();
         self.endpoint.get_mut().take();
@@ -1324,6 +1583,86 @@ impl WireService {
         topologyGeneration: u64,
         appliedRevision: u64,
     ) -> zbus::Result<()>;
+}
+
+#[cfg(test)]
+mod publisher_observation_tests {
+    use super::*;
+
+    fn watch() -> (PublisherWatch, Arc<AtomicBool>) {
+        let live = Arc::new(AtomicBool::new(true));
+        (
+            PublisherWatch {
+                live: live.clone(),
+                unique_owner: ":1.23".into(),
+                wake: LoopHandle::default(),
+            },
+            live,
+        )
+    }
+
+    #[test]
+    fn exact_own_name_loss_is_terminal_even_on_replacement() {
+        let (watch, live) = watch();
+        watch.observe_owner_change(SERVICE, "", ":1.23"); // RequestName
+        watch.observe_owner_change("example.other", ":1.23", "");
+        watch.observe_owner_change(SERVICE, ":1.22", ":1.23");
+        assert!(live.load(Ordering::Acquire));
+        watch.observe_owner_change(SERVICE, ":1.23", ":1.24");
+        assert!(!live.load(Ordering::Acquire));
+        watch.observe_owner_change(SERVICE, ":1.24", ":1.23");
+        assert!(!live.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn own_unique_name_loss_is_terminal() {
+        let (watch, live) = watch();
+        watch.observe_owner_change(":1.22", ":1.22", "");
+        assert!(live.load(Ordering::Acquire));
+        watch.observe_owner_change(":1.23", ":1.23", "");
+        assert!(!live.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn labels_and_live_watcher_are_not_a_publisher_without_original_owners() {
+        let (_watch, live) = watch();
+        let observed = DisplayConfigPublisherObservation {
+            service: Weak::new(),
+            session: Weak::new(),
+            registration: Arc::downgrade(&live),
+            bus_guid: "0123456789abcdef0123456789abcdef".into(),
+            unique_owner: ":1.23".into(),
+            instance: "test-instance".into(),
+            seat: "seat0".into(),
+            lifecycle_revision: 1,
+            terminal: Rc::new(Cell::new(false)),
+            registration_terminal: Rc::new(Cell::new(false)),
+        };
+        let clone = observed.clone();
+        assert!(live.load(Ordering::Acquire));
+        assert!(!observed.registration_live());
+        assert!(clone.registration_terminal.get());
+        assert!(!clone.registration_live());
+        assert!(!observed.is_current());
+        assert!(clone.terminal.get());
+        assert!(!clone.is_current());
+    }
+
+    #[test]
+    fn repeated_terminal_notifications_advance_once() {
+        let (watch, live) = watch();
+        assert!(watch.invalidate());
+        assert!(!live.load(Ordering::Acquire));
+        assert!(!watch.invalidate());
+        assert!(!watch.invalidate());
+    }
+
+    #[test]
+    fn watcher_cancellation_or_stream_end_invalidates_registration() {
+        let (watch, live) = watch();
+        drop(watch);
+        assert!(!live.load(Ordering::Acquire));
+    }
 }
 
 #[cfg(test)]

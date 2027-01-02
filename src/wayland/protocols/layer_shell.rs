@@ -5,6 +5,7 @@
 mod layer_geometry_tests;
 use super::{
     ProtocolState,
+    shell_geometry_observer::{Placement, Publisher, PublisherBinding, Targets},
     unified_shell_role::{
         HostScope, ManagerBinding, RoleWire,
         protocol::lawn_shell_role_manager_v1::LawnShellRoleManagerV1,
@@ -28,6 +29,7 @@ use crate::{
         display_manager::DisplayManager,
         display_types::{DisplayRotation, LogicalDisplay},
     },
+    ipc::display_config_service::DisplayConfigService,
     session::{
         session_controller::{SessionController, SessionObserverId},
         session_state::{SessionObserver, SessionState},
@@ -50,6 +52,7 @@ use crate::{
     },
 };
 use lawn_toolkit::base::{
+    event_loop::EventLoop,
     geometry::{Point, Rect, Size},
     signal::{Signal, Subscription},
 };
@@ -258,6 +261,10 @@ pub(crate) struct PassiveShellSession {
     dispatcher: SurfaceDispatcher,
     roots: RefCell<Vec<Rc<PassiveShellAssociation>>>,
     manager: RefCell<Option<Rc<ManagerBinding>>>,
+    geometry_service: RefCell<Weak<DisplayConfigService>>,
+    placement: RefCell<Option<Placement>>,
+    geometry_binding: RefCell<Option<Rc<PublisherBinding>>>,
+    geometry_prepare: RefCell<Option<(Weak<EventLoop>, u64)>>,
     observer: Cell<Option<SessionObserverId>>,
     stopped: Cell<bool>,
 }
@@ -300,6 +307,10 @@ impl PassiveShellSession {
             dispatcher,
             roots: Default::default(),
             manager: Default::default(),
+            geometry_service: Default::default(),
+            placement: Default::default(),
+            geometry_binding: Default::default(),
+            geometry_prepare: Default::default(),
             observer: Default::default(),
             stopped: Cell::new(false),
         });
@@ -309,9 +320,9 @@ impl PassiveShellSession {
         owner
     }
 
-    /// The supervisor may launch on this route only while this installed
-    /// native owner and the connection factory belong to the same server.
-    /// This does not admit any client, role or request.
+    /// The unified supervisor needs this exact installed native owner and
+    /// a current registration of its canonical DisplayConfig publisher.
+    /// This is a precondition, not readiness or a client/role admission.
     pub(crate) fn has_supervisor(
         &self,
         connections: &SupervisedShellConnections<ProtocolState>,
@@ -324,6 +335,185 @@ impl PassiveShellSession {
                 .and_then(|r| r.passive_shell.borrow().upgrade())
                 .is_some_and(|owner| std::ptr::eq(self, owner.as_ref()))
             && connections.belongs_to(&self.gate)
+            && self
+                .geometry_service
+                .borrow()
+                .upgrade()
+                .zip(self.session.upgrade())
+                .is_some_and(|(service, session)| service.publisher_observation(&session).is_some())
+    }
+
+    /// Only the real native runtime registers this service with its existing
+    /// bus and gives the exact owner weakly to the current Shell session.
+    pub(crate) fn attach_geometry_service(&self, service: &Rc<DisplayConfigService>) {
+        if !self.stopped.get() && self.geometry_service.borrow().strong_count() == 0 {
+            self.geometry_service.replace(Rc::downgrade(service));
+        }
+    }
+
+    // A changed settled-geometry revision is not a changed role scope.
+    // Withdraw the single observation; the selected native outputs and
+    // independently live publisher registration remain pinned.
+    fn withdraw_geometry(&self, notify: bool) {
+        let binding = self.geometry_binding.take();
+        if notify
+            && let Some(binding) = binding
+            && let Some(client) = binding.withdraw()
+            && let Some(server) = self
+                .registry
+                .upgrade()
+                .and_then(|registry| registry.server.upgrade())
+        {
+            let _ = server.flush_client(&client);
+        }
+    }
+
+    fn clear_geometry_scope(&self) {
+        // Make all role-operation checks fail before notifying the peer.
+        self.placement.take();
+        self.withdraw_geometry(true);
+        if let Some((ev, id)) = self.geometry_prepare.take()
+            && let Some(ev) = ev.upgrade()
+        {
+            ev.remove_prepare_hook(id);
+        }
+    }
+
+    fn refresh_geometry(&self) {
+        let registered = self
+            .placement
+            .borrow()
+            .as_ref()
+            .is_some_and(|placement| placement.registration.registration_live());
+        if !registered {
+            self.clear_geometry_scope();
+            return;
+        }
+        let binding = self.geometry_binding.borrow().clone();
+        let valid = self.placement.borrow().as_ref().is_some_and(|placement| {
+            binding
+                .as_ref()
+                .is_some_and(|binding| binding.current(placement))
+        });
+        if !valid {
+            self.withdraw_geometry(true);
+        }
+    }
+
+    fn observe_geometry(
+        self: &Rc<Self>,
+        client: &Client,
+        manager: &LawnShellRoleManagerV1,
+        resource: &Publisher,
+    ) -> Option<()> {
+        self.retire_stale();
+        self.refresh_geometry();
+        if self.geometry_binding.borrow().is_some() || self.stopped.get() {
+            return None;
+        }
+        let session = self.session.upgrade()?;
+        if !session.allows_supervised_shell()
+            || !resource
+                .client()
+                .is_some_and(|actual| actual.id() == client.id())
+        {
+            return None;
+        }
+        let epoch = session.last_lifecycle_transition();
+        let manager = self.manager_for(client, manager, epoch)?;
+        let service = self.geometry_service.borrow().upgrade()?;
+        let source = service.publisher_observation(&session)?;
+        let snapshot = service.geometry_snapshot().ok()?;
+        let rows = snapshot.ready?;
+        if rows.instance != source.instance() || rows.seat != source.seat() {
+            return None;
+        }
+        let registry = self.registry.upgrade()?;
+        let windows = registry.manager.upgrade()?;
+        let existing_panel = self
+            .placement
+            .borrow()
+            .as_ref()
+            .filter(|placement| placement.matches(&manager, epoch))
+            .map(|placement| placement.targets.panel);
+        let targets = Targets::select(&rows, existing_panel, windows.output_for_new_window())?;
+        let placement = Placement {
+            manager: Rc::downgrade(&manager),
+            epoch,
+            targets,
+            registration: source.clone(),
+        };
+        let binding = Rc::new(PublisherBinding::new(
+            resource,
+            &manager,
+            epoch,
+            source,
+            &service,
+            snapshot.revision,
+            targets,
+        ));
+        if !binding.current(&placement) {
+            return None;
+        }
+        self.placement.replace(Some(placement));
+        self.geometry_binding.replace(Some(binding.clone()));
+        // Use the existing event-loop prepare turn. The actual publisher-loss
+        // watcher wakes that loop once; no polling timer or extra bus call.
+        if self.geometry_prepare.borrow().is_none() {
+            let ev = windows.event_loop();
+            let weak = Rc::downgrade(self);
+            let hook = ev.add_prepare_hook(move |_| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.refresh_geometry();
+                    owner.retire_stale();
+                }
+            });
+            self.geometry_prepare
+                .replace(Some((Rc::downgrade(ev), hook)));
+        }
+        binding.publish();
+        Some(())
+    }
+
+    /// A selection observation does not admit a role. Continue to enforce
+    /// the native exact owner and root checks, additionally requiring its
+    /// original selected output to remain an actual current applied output.
+    fn placement_allows(
+        &self,
+        manager: &Rc<ManagerBinding>,
+        epoch: u64,
+        component: ShellComponent,
+        output: OutputId,
+    ) -> bool {
+        let Some(registry) = self.registry.upgrade() else {
+            return false;
+        };
+        let Some(display) = registry
+            .manager
+            .upgrade()
+            .and_then(|manager| manager.display_manager())
+        else {
+            return false;
+        };
+        self.placement.borrow().as_ref().is_some_and(|placement| {
+            placement.matches(manager, epoch)
+                && placement.targets.output(component) == output
+                && display.read_applied_geometry(|_, _, _, _, logicals| {
+                    if component == ShellComponent::Dock
+                        && logicals.iter().filter(|logical| logical.primary).count() != 1
+                    {
+                        return false;
+                    }
+                    let mut eligible = logicals.iter().filter(|logical| {
+                        (component != ShellComponent::Dock || logical.primary)
+                            && registry
+                                .outputs
+                                .unique_active_output(&logical.wayland_name)
+                                .is_some_and(|(actual, _)| actual == output)
+                    });
+                    eligible.next().is_some() && eligible.next().is_none()
+                }) == Some(true)
+        })
     }
 
     fn root(&self, id: SurfaceId) -> Option<Rc<PassiveShellAssociation>> {
@@ -351,7 +541,19 @@ impl PassiveShellSession {
     fn refresh_manager(&self) {
         let manager = self.manager.borrow().clone();
         if let Some(manager) = manager {
-            manager.publish(self.manager_scope(&manager));
+            let scope = self.manager_scope(&manager);
+            let retained = match scope {
+                HostScope::Current(epoch) => self
+                    .placement
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.matches(&manager, epoch)),
+                _ => false,
+            };
+            if !retained {
+                self.clear_geometry_scope();
+            }
+            manager.publish(scope);
         }
     }
 
@@ -468,6 +670,8 @@ impl PassiveShellSession {
             session.remove_observer(observer);
         }
         self.retire_stale();
+        self.clear_geometry_scope();
+        self.geometry_service.take();
     }
 }
 
@@ -629,6 +833,7 @@ impl PassiveShellAssociation {
         };
         self.resources.surface_from_resource(&root) == Some(self.root)
             && manager.current(&client, self.lifecycle)
+            && owner.placement_allows(&manager, self.lifecycle, self.component, self.output)
             && self.wire.live(&client)
             && output.client().is_some_and(|c| c.id() == client.id())
             && registry.outputs.active_id_from_resource(&output) == Some(self.output)
@@ -1985,6 +2190,34 @@ impl ProtocolState {
         registry.passive_shell.borrow().upgrade()
     }
 
+    pub(super) fn observe_shell_geometry(
+        &self,
+        client: &Client,
+        manager: &LawnShellRoleManagerV1,
+        resource: &Publisher,
+    ) {
+        if self
+            .passive_shell_owner()
+            .and_then(|owner| owner.observe_geometry(client, manager, resource))
+            .is_none()
+        {
+            resource.withdrawn();
+        }
+    }
+
+    pub(super) fn retire_shell_geometry(&self, id: &ObjectId) {
+        if let Some(owner) = self.passive_shell_owner() {
+            let current = owner
+                .geometry_binding
+                .borrow()
+                .as_ref()
+                .is_some_and(|b| b.id() == *id);
+            if current {
+                owner.withdraw_geometry(false);
+            }
+        }
+    }
+
     pub(super) fn bind_passive_shell_manager(
         &self,
         client: &Client,
@@ -2065,9 +2298,16 @@ impl ProtocolState {
         let lifecycle = session.last_lifecycle_transition();
         let manager = owner.manager_for(client, resource, lifecycle)?;
         let component = wire.component();
+        // The first role must explicitly choose the native output selected
+        // by a current verified geometry scope. No arbitrary client fallback.
+        owner.refresh_geometry();
+        if owner.geometry_binding.borrow().is_none() {
+            return None;
+        }
         self.mutate_surfaces(|tree| {
             let facts = self.shell_bootstrap_root_facts(tree, root, output)?;
             if facts.client != client.id()
+                || !owner.placement_allows(&manager, lifecycle, component, facts.output)
                 || owner
                     .roots
                     .borrow()

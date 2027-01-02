@@ -323,7 +323,13 @@ impl NativeShell {
             ));
         }
         self.common.cursor.set_held(false);
-        self.common.listen_and_start()?;
+        self.common
+            .listen_and_start_before_children(|| self.register_native_services())?;
+        self.started.set(true);
+        Ok(())
+    }
+
+    fn register_native_services(&self) {
         if let Some(screenshot) = &self.screenshot
             && !screenshot.start(self.service_bus.borrow().clone())
         {
@@ -341,10 +347,12 @@ impl NativeShell {
                 cf_drm().log(LogLevel::Warning, |log| {
                     log.append("Display configuration D-Bus service unavailable");
                 });
+            } else if !self.common.options().login {
+                self.common
+                    .services
+                    .attach_shell_geometry(&self.controller.service);
             }
         }
-        self.started.set(true);
-        Ok(())
     }
     pub fn shutdown(&self) -> io::Result<()> {
         if self.stopped.replace(true) {

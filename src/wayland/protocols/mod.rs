@@ -23,6 +23,7 @@ pub mod linux_drm_syncobj;
 pub mod main_menu;
 pub mod panel_appearance;
 pub mod primary_selection;
+pub mod shell_geometry_observer;
 pub mod status_host;
 pub mod status_item;
 pub mod surface_blur;
