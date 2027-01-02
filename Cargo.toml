@@ -39,10 +39,14 @@ gpui-content = ["dep:gpui", "lawn-toolkit/gpui-fast"]
 gpui-content-test = ["gpui-content", "gpui/test-support"]
 # Experimental renderer code only; existing EGL/GLES startup remains default.
 vulkan = ["dep:ash", "smithay/backend_vulkan", "lawn-session/vulkan"]
+# Blik interop qualification; no runtime selection until scene and KMS parity.
+blik = ["vulkan", "dep:blik-drm", "dep:blik-runtime"]
 
 [dependencies]
 lawn-session = { path = "crates/lawn-session", version = "=0.1.0" }
 gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false, optional = true }
+blik-drm = { git = "https://github.com/fakelog/Blik.git", branch = "feature/linux-dmabuf-syncfd", optional = true }
+blik-runtime = { package = "gpui-vulkan-runtime", git = "https://github.com/fakelog/Blik.git", branch = "feature/linux-dmabuf-syncfd", optional = true }
 ash = { version = "=0.38.0", default-features = false, features = ["loaded"], optional = true }
 lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", branch = "main", default-features = false, features = ["dbus", "native-locale"] }
 libc = "=0.2.192"

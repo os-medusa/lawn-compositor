@@ -118,11 +118,11 @@ pub fn matches_drm_device(physical: &PhysicalDevice, fd: BorrowedFd<'_>) -> bool
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PackedFormat {
-    vk: vk::Format,
+pub(super) struct PackedFormat {
+    pub(super) vk: vk::Format,
     pixels: PixelFormat,
 }
-fn packed_format(fourcc: u32) -> Option<PackedFormat> {
+pub(super) fn packed_format(fourcc: u32) -> Option<PackedFormat> {
     // DRM FourCC specifies packed little-endian byte order. Do not conflate
     // X with alpha or the DRM memory-plane count with Vulkan format planes.
     let (vk, pixels) = match Fourcc::try_from(fourcc).ok()? {

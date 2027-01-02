@@ -1,5 +1,9 @@
 pub mod backdrop_capture;
 pub mod backdrop_filter;
+#[cfg(feature = "blik")]
+pub mod blik_output;
+#[cfg(feature = "blik")]
+pub mod blik_scene;
 pub(crate) mod capture_renderer;
 pub mod color_description;
 pub mod color_transform;

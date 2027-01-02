@@ -971,6 +971,18 @@ impl GuardedPixels {
             patch: rgba.map(|pixels| UploadPixels { rects, pixels }),
         })
     }
+    /// Reuse the exact existing guarded SHM conversion for Blik. Only a
+    /// full, tightly packed, canonical premultiplied RGBA image can escape.
+    #[cfg(feature = "blik")]
+    pub(super) fn into_full_rgba(self) -> Result<Vec<u8>> {
+        let size = self.size;
+        let patch = self.into_patch()?;
+        if patch.rects != [Rect::from(size)] || patch.pixels.len() != byte_len(size)? {
+            return Err(VulkanError::Invalid("incomplete SHM image"));
+        }
+        Ok(patch.pixels)
+    }
+
     fn into_patch(self) -> Result<UploadPixels> {
         self.patch
             .ok_or(VulkanError::Unsupported("10-bit texture conversion"))

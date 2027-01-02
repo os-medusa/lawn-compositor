@@ -118,6 +118,8 @@ pass is not evidence about physical presentation, power use or display quality.
 
 This development branch restores the experimental Vulkan implementation on the latest main, with the native session and shared DRM/KMS ownership preserved. EGL/GLES remains the default. Build the opt-in profile with `cargo build --workspace --features vulkan`. Physical qualification of the updated branch is separate. The restored Vulkan qualification scripts and fixtures are retained for reference; their historical test inventory and target names must be requalified before enabling a new CI workflow.
 
+The optional `blik` feature builds the independent Blik output/scene integration for qualification. It does not select a production renderer yet; see [Blik integration and activation gates](docs/blik-integration.md).
+
 ## Experimental no-DRM entry point
 
 Build and use the headless source startup on a normal Linux host:
