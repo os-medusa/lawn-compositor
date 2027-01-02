@@ -275,3 +275,93 @@ legacy constructor. No endpoint is started and no protocol is advertised
 by adding this lifetime class. A future passive preparation owner must
 validate the actual native client with this observation and the existing
 current session before marking a particular root.
+
+### Concrete passive-lifecycle handoff (server / native GPUI)
+
+The following narrows the implementation boundary after the source-only
+prerequisites on `a7ae03b`. It does not register the schema or select a
+new launch mode.
+
+1. **One actual host owner.** The existing non-login
+   `SessionServicesRuntime` supplies its native `PrivilegeGate` and
+   `SessionController` to the existing layer/control owner. Bind the
+   scoped role manager only for the exact live unified supervisor
+   observation (`UnifiedHostObservation::matches`) when its complete
+   dispatch path is ready. Use `allows_supervised_shell()` and the
+   existing private lifecycle-transition observation and session
+   callbacks, not exported labels; a new current scope never reuses a
+   retired one. Legacy Dock and Panel remain the only launch mode until
+   the real supervised GPUI route and the complete role path are ready.
+
+2. **One preparation, before the layer request.** GPUI's exact-output
+   open path already resolves the current output token/revision on its
+   rendering connection. Use a distinct typed scoped open request; the
+   native backend itself prepares Dock or Panel on the actual just-made
+   root and that same native output, immediately before its existing
+   LayerShell constructor. No application callback, raw connection,
+   nested dispatch or second transport is needed. Require the original
+   live server host scope on that connection, not merely an inherited
+   route observation. Ordinary LayerShell opens remain unchanged.
+
+   On the server, the preparation owner checks the actual manager
+   client, current session scope, exact root/output resources and
+   `shell_bootstrap_root_facts` within the existing hierarchy borrow.
+   Current empty state alone cannot prove that a root was never used.
+   The initial supported route needs a freshly created, never-committed
+   root (before even an initial null commit) and no prior role, buffer,
+   held CU or associated tree. Preserve this virgin/retired history in
+   the existing surface owner for that resource lifetime. A failed or
+   abandoned preparation cannot turn the same prepared resource into an
+   ordinary surface. Preparation grants nothing; it adds the passive
+   bootstrap restrictions to that root only.
+
+3. **Actual immutable admission boundary.** Only the corresponding
+   native LayerShell role on the same exact explicit output may follow a
+   preparation. No automatic output placement, child attachment,
+   associated popup, alternate role or status slot for a pending root.
+   Check the native layer commit snapshot with zero zone/no exclusive
+   keyboard before enqueue. Check the actual input state captured for
+   each admitted root CU: the initial bufferless configure commit may
+   have absent input state; any mapped content requires explicit empty
+   input. Never substitute a later pending region or requested layer
+   state for the earlier captured CU. An isolated pending root has no
+   child SCU dependencies or preview-cache publication. Recheck its
+   original live host scope, root, output and exact captured passive
+   state at the sole `SurfaceHierarchy::admit_candidate` boundary:
+   after mutable `validate_batch` callbacks and the existing dependency
+   graph recheck, immediately before constructing `AdmittedBatch`.
+   No intervening callback or mutation may separate that check from
+   admission. Active, scene, layout and input state are still unpublished.
+   Its pre-publication veto is not a substitute for terminal retirement.
+
+4. **Accept and retire on actual ownership changes.** Reuse the existing
+   layer configure/commit and reflow path; only a current mapped
+   passive root confirmed through `observe_shell_layer_mapping`
+   may emit the typed association's `accepted`. It grants no authority
+   and is not a frame or input receipt. Subsequent effects and egress
+   still require the exact current association, existing session,
+   operation, input and geometry checks. Mark role and children stale before
+   any invalidation callback; retirement closes/unmaps the exact layer
+   through its existing owner, settles reservations, and makes queued
+   work for that lifetime ineligible. The existing surface-destruction
+   path cancels CU claims and release/callback/fence owners; until the
+   native root is actually destroyed, the restrictive owner must also
+   cancel its terminal held work through the same hierarchy owner. Do
+   not rely on client response to `revoked` or leave a vetoed queue
+   retained indefinitely. The resource must never be prepared or
+   implicitly mapped again. No other surface changes policy.
+
+5. **Required dependency, not an activation.** The client uses GPUI's
+   existing connection/root/configure/presentation lifetimes, plus the
+   typed role's distinct accepted/revoked lifetime. A pending scoped
+   open must have zero reservation/keyboard and empty input before any
+   content, refuse incompatible child/composition/state changes, and
+   dispose of its exact prepared role/root on failure. The optional
+   post-window Toolkit surface extension cannot prepare a virgin root;
+   its separate trusted transport cannot replace the rendering
+   connection. The native typed role adapter requires the complete
+   canonical client protocol (including the existing child interfaces),
+   no partial schema or generic binding. Until both the native
+   supervisor/renderer route and this restrictive server owner are
+   integrated, no scoped role manager is advertised and no new Shell
+   startup mode is selectable.
