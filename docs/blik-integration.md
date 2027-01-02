@@ -251,3 +251,28 @@ channel difference was one 8-bit quantization step. Existing sample
 and output lifetime tests still pass. This does not qualify general
 rotated/sheared geometry, rounded clip AA, native extent rounding or
 the scene's nested effect passes.
+
+### Analytic nested shape masks
+
+Blik `20757481d5fd15c11f2eec751fb3d56de0980afc` exposes a generic
+analytic mask policy independent of the compositor: ellipse or cubic
+superellipse, inside/outside/outline coverage. The previous elliptical
+per-corner distance mode remains the default for existing clients. The
+clip graph retains the policy through painter-range rebase and child
+append without creating intermediate textures or changing the existing
+48-byte record stride. Linux adapter `f59c04e9042a4862649ab480510fc88cee8e4f33`
+contains the updated core. 165 core library tests (including real GPU
+tests), three real rounded-mask tests and 13 adapter tests pass.
+
+Lawn converts its existing RoundedShape stack to physical coordinates
+and coalesces adjacent draws sharing the same stack into painter runs.
+The renderer supports nested included/excluded analytic masks, including
+fractional bounds and unequal X/Y radius scales. The eight real offscreen
+comparisons (3,456 pixel positions) matched the legacy renderer exactly
+for the current cubic-corner policy, scales 1 and 1.5 and all output
+rotations. Eight Blik compositor and 35 existing Vulkan renderer tests
+passed. The generic outline policy is available, but the existing Lawn
+rounded-outline draw remains unqualified until its fringe geometry
+and compositing are independently compared. Nested private effects,
+arbitrary transformed/mesh surfaces and secure frame admission remain
+activation gates; no session or physical KMS state was changed.

@@ -19,8 +19,9 @@ use super::{
     vulkan_image::GuardedPixels,
 };
 use blik_runtime::{
-    Color as BlikColor, DisplayList, GpuTexture, ImageBrushSprite, Quad, Rect as BlikRect,
-    SpriteKind, SpriteTransform, TextureFactory,
+    ClipCornerCurve, ClipOperation, ClipScope, Color as BlikColor, DisplayList, GpuTexture,
+    ImageBrushSprite, Quad, Rect as BlikRect, RoundedClip, RoundedClipCoverage, SpriteKind,
+    SpriteTransform, TextureFactory,
 };
 use lawn_toolkit::{
     base::{
@@ -68,6 +69,14 @@ pub struct BlikSceneRecorder {
     paint_started: bool,
     pending_acquires: Vec<SyncFence>,
     retryable_failure: bool,
+    clip_run: Option<ClipRun>,
+}
+
+// Adjacent draws with the same mask stack share one painter range rather
+// than allocating a new GPU clip stack per primitive.
+struct ClipRun {
+    start: usize,
+    masks: Vec<(RoundedClip, RoundedClipCoverage)>,
 }
 
 /// A complete scene recording and its exact moved input owners. Dropping
@@ -111,6 +120,7 @@ impl BlikSceneRecorder {
             paint_started: false,
             pending_acquires: Vec::new(),
             retryable_failure: false,
+            clip_run: None,
         }
     }
 
@@ -177,6 +187,7 @@ impl BlikSceneRecorder {
         self.paint_started = false;
         self.pending_acquires.clear();
         self.retryable_failure = false;
+        self.clip_run = None;
         self.list = Some(DisplayList::new(BlikColor::TRANSPARENT));
         Ok(())
     }
@@ -196,6 +207,7 @@ impl BlikSceneRecorder {
     /// every never-submitted input on a failed recording.
     pub fn finish_recorded(&mut self) -> io::Result<BlikRecordedFrame> {
         let _ = self.valid();
+        self.flush_clip_run();
         let list = self
             .list
             .take()
@@ -239,6 +251,7 @@ impl BlikSceneRecorder {
     }
     pub(crate) fn cancel_recording(&mut self) {
         self.list = None;
+        self.clip_run = None;
         self.context = None;
         self.samples = FrameSamples::default();
         self.state.paint_clip = None;
@@ -367,15 +380,96 @@ impl BlikSceneRecorder {
         if let Some(logical) = self.state.paint_clip {
             clip = clip.intersection(self.device_rect(RectF::from(logical))?)?;
         }
-        for index in 0..self.state.rounded_clips().len() {
-            let shape = self.state.rounded_clips()[index];
-            if shape.excluded || shape.radius != 0.0 {
-                self.fail("continuous or excluded rounded clip not qualified");
-                return None;
-            }
-            clip = clip.intersection(self.device_rect(shape.bounds)?)?;
-        }
         Some(clip)
+    }
+
+    fn flush_clip_run(&mut self) {
+        let Some(run) = self.clip_run.take() else {
+            return;
+        };
+        let Some(list) = self.list.as_mut() else {
+            self.fail("missing Blik clip run target");
+            return;
+        };
+        let end = list.draws.len();
+        for (shape, coverage) in run.masks {
+            if list
+                .add_clip_scope(ClipScope::new(run.start..end, shape).with_coverage(coverage))
+                .is_err()
+            {
+                self.fail("invalid Blik clip run");
+                return;
+            }
+        }
+    }
+
+    fn update_clip_run(&mut self) -> bool {
+        let context = self.context.as_ref().unwrap();
+        let curve = if super::rounded_shape::continuous_corners() {
+            ClipCornerCurve::CubicSuperellipse
+        } else {
+            ClipCornerCurve::Ellipse
+        };
+        let mut masks = Vec::new();
+        if self.state.rounded_clips().len() > 16 {
+            self.fail("Blik rounded clip stack overflow");
+            return false;
+        }
+        for shape in self.state.rounded_clips() {
+            if shape.bounds.is_empty() && shape.excluded {
+                continue;
+            }
+            let p = Self::device_point(context, shape.bounds.top_left());
+            let q = Self::device_point(context, shape.bounds.bottom_right());
+            let mut rx = shape.radius * shape.radius_scale.width * context.scale;
+            let mut ry = shape.radius * shape.radius_scale.height * context.scale;
+            if matches!(context.transform, 1 | 3) {
+                std::mem::swap(&mut rx, &mut ry);
+            }
+            if [p.x, p.y, q.x, q.y, rx, ry].iter().any(|v| !v.is_finite()) {
+                self.fail("nonfinite Blik analytic mask");
+                return false;
+            }
+            let rounded = RoundedClip::new(
+                BlikRect::new(
+                    p.x.min(q.x) as f32,
+                    p.y.min(q.y) as f32,
+                    (p.x - q.x).abs() as f32,
+                    (p.y - q.y).abs() as f32,
+                ),
+                [rx as f32; 4],
+                [ry as f32; 4],
+            );
+            let coverage = RoundedClipCoverage::Analytic {
+                curve,
+                operation: if shape.excluded {
+                    ClipOperation::Outside
+                } else {
+                    ClipOperation::Inside
+                },
+            };
+            if shape.bounds.is_empty()
+                || ClipScope::new(0..0, rounded)
+                    .with_coverage(coverage)
+                    .validate(0)
+                    .is_err()
+            {
+                self.fail("invalid Blik analytic mask");
+                return false;
+            }
+            masks.push((rounded, coverage));
+        }
+        if self.clip_run.as_ref().is_some_and(|run| run.masks == masks) {
+            return true;
+        }
+        self.flush_clip_run();
+        if !masks.is_empty() {
+            self.clip_run = Some(ClipRun {
+                start: self.list.as_ref().unwrap().draws.len(),
+                masks,
+            });
+        }
+        self.failure.is_none()
     }
 
     fn color(&mut self, color: Color) -> Option<BlikColor> {
@@ -511,6 +605,9 @@ impl BlikSceneRecorder {
             self.fail("Blik recording draw budget");
             return;
         }
+        if !self.update_clip_run() {
+            return;
+        }
         self.paint_started = true;
         self.list.as_mut().unwrap().push_image_brush(sprite);
         if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
@@ -600,6 +697,7 @@ impl Renderer for BlikSceneRecorder {
             // latch failure and cannot be hidden by clear.
             self.paint_started = true;
             self.list = Some(DisplayList::new(color));
+            self.clip_run = None;
             self.samples = FrameSamples::default();
         }
     }
@@ -624,6 +722,9 @@ impl Renderer for BlikSceneRecorder {
         };
         if self.list.as_ref().unwrap().draws.len() >= MAX_RECORDED_DRAWS {
             self.fail("Blik recording draw budget");
+            return;
+        }
+        if !self.update_clip_run() {
             return;
         }
         self.paint_started = true;
@@ -1134,5 +1235,102 @@ mod geometry_tests {
             "{frames} hard-edge frames, {} exact pixels",
             frames * 24 * 18
         );
+    }
+    #[test]
+    #[ignore = "requires Vulkan ICD; offscreen only"]
+    fn rounded_and_excluded_masks_match_legacy_and_coalesce_runs() {
+        use lawn_toolkit::base::geometry::SizeF;
+        let size = Size::new(24, 18);
+        let mut blik = OffscreenRenderer::new(24, 18).unwrap();
+        let atlas = blik.create_atlas(1, 1, 1).unwrap();
+        let mut recorder = BlikSceneRecorder::new(blik.texture_factory());
+        let device = VulkanDevice::open_offscreen().unwrap();
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut legacy = VulkanRenderer::new(device).unwrap();
+        let mut max_diff = 0;
+        let white = Color {
+            r: 1.,
+            g: 1.,
+            b: 1.,
+            a: 1.,
+        };
+        let red = Color {
+            r: 1.,
+            g: 0.,
+            b: 0.,
+            a: 0.65,
+        };
+        let black = Color {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        };
+        for scale in [1., 1.5] {
+            for transform in 0..4 {
+                let (w, h) = if transform % 2 == 0 {
+                    (24., 18.)
+                } else {
+                    (18., 24.)
+                };
+                let context = OutputRenderContext {
+                    logical_viewport: Rect::new(-12, 20, (w / scale) as i32, (h / scale) as i32),
+                    native_target_size: size,
+                    native_content_rect: Rect::from(size),
+                    scale,
+                    transform,
+                    ..Default::default()
+                };
+                legacy.set_output_context(context.clone());
+                assert!(legacy.begin_frame(target.clone()));
+                recorder.begin(context.clone()).unwrap();
+                let outer = RoundedShape {
+                    bounds: RectF::new(-11.25, 20.75, 10.25, 10.5),
+                    radius: 3.5,
+                    radius_scale: SizeF::new(1., 0.7),
+                    excluded: false,
+                };
+                let hole = RoundedShape {
+                    bounds: RectF::new(-8.25, 24.25, 4.5, 3.75),
+                    radius: 1.6,
+                    radius_scale: SizeF::new(0.8, 1.),
+                    excluded: true,
+                };
+                let full = RectF::from(context.logical_viewport);
+                for r in [
+                    &mut recorder as &mut dyn Renderer,
+                    &mut legacy as &mut dyn Renderer,
+                ] {
+                    r.clear(black);
+                    r.push_rounded_clip(outer);
+                    r.fill_rect_f(full, white);
+                    r.fill_rect_f(full, red);
+                    r.push_rounded_clip(hole);
+                    r.fill_rect_f(full, black);
+                    r.pop_rounded_clip();
+                    r.pop_rounded_clip();
+                }
+                let list = recorder.finish().unwrap();
+                assert_eq!(list.clip_scopes().len(), 3);
+                assert_eq!(list.clip_scopes()[0].range, 0..2);
+                let actual = blik.render_display_list(&list, &atlas).unwrap();
+                let expected = legacy.finish_frame_readback().unwrap();
+                for y in 0..18 {
+                    for x in 0..24 {
+                        let [a, r, g, b] = expected.pixel(x, y).to_be_bytes();
+                        let start = (y * 24 + x) as usize * 4;
+                        for (p, q) in actual[start..start + 4].iter().copied().zip([r, g, b, a]) {
+                            let diff = p.abs_diff(q);
+                            max_diff = max_diff.max(diff);
+                            assert!(
+                                diff <= 2,
+                                "scale {scale}, transform {transform}, {x},{y}: {p} vs {q}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!("8 rounded/excluded clip frames, 3456 pixels, max channel delta {max_diff}");
     }
 }
