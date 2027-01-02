@@ -3545,22 +3545,10 @@ impl VulkanRenderer {
         let identity = GaussianKernel::new(0., K_GAUSSIAN_MAX_REACH);
         let mut blurred = Vec::new();
         for lobe in lobes {
-            if lobe.opacity <= 0. {
+            let Some((level, factor, sigma)) = lobe.raster_level().map_err(VulkanError::Invalid)?
+            else {
                 continue;
-            }
-            if !lobe.opacity.is_finite() || !lobe.sigma.is_finite() {
-                return Err(VulkanError::Invalid("non-finite shadow lobe"));
-            }
-            let mut level = 0usize;
-            let mut sigma = lobe.sigma.max(0.);
-            while sigma > 8. {
-                sigma /= 2.;
-                level += 1;
-            }
-            let factor = 1i32
-                .checked_shl(level as u32)
-                .filter(|&f| f > 0)
-                .ok_or(VulkanError::Invalid("shadow downsample factor"))?;
+            };
             while levels.len() <= level {
                 let source = levels.last().expect("shadow caster");
                 let source_size = source.size();

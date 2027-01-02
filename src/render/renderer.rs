@@ -51,6 +51,31 @@ pub struct ShadowLobe {
     pub opacity: f32,
 }
 
+#[cfg(feature = "vulkan")]
+impl ShadowLobe {
+    /// Gaussian level shared by native effect recorders. Large radii halve
+    /// with the source hierarchy until the existing eight-pixel filter fits.
+    pub(super) fn raster_level(self) -> Result<Option<(usize, i32, f32)>, &'static str> {
+        if self.opacity <= 0. {
+            return Ok(None);
+        }
+        if !self.opacity.is_finite() || !self.sigma.is_finite() {
+            return Err("non-finite shadow lobe");
+        }
+        let mut level = 0usize;
+        let mut sigma = self.sigma.max(0.);
+        while sigma > 8. {
+            sigma /= 2.;
+            level += 1;
+        }
+        let factor = 1i32
+            .checked_shl(level as u32)
+            .filter(|f| *f > 0)
+            .ok_or("shadow downsample factor")?;
+        Ok(Some((level, factor, sigma)))
+    }
+}
+
 static OPAQUE_BACKDROP: Mutex<Option<Color>> = Mutex::new(None);
 pub fn opaque_backdrop() -> Option<Color> {
     *OPAQUE_BACKDROP.lock().expect("opaque backdrop")

@@ -510,7 +510,7 @@ dependencies = [
 [[package]]
 name = "blik-drm"
 version = "0.1.0"
-source = "git+https://github.com/fakelog/Blik.git?branch=feature%2Flinux-dmabuf-syncfd#0904a650e1a4ab79f0cce991f1bc958cb3c8d115"
+source = "git+https://github.com/fakelog/Blik.git?branch=feature%2Flinux-dmabuf-syncfd#faf8e57b1ba6d9ebddc7db712a313157fe31e281"
 dependencies = [
  "ash",
  "gpui-vulkan-runtime",
@@ -1876,7 +1876,7 @@ dependencies = [
 [[package]]
 name = "gpui-vulkan-runtime"
 version = "0.1.0"
-source = "git+https://github.com/fakelog/Blik.git?branch=feature%2Flinux-dmabuf-syncfd#0904a650e1a4ab79f0cce991f1bc958cb3c8d115"
+source = "git+https://github.com/fakelog/Blik.git?branch=feature%2Flinux-dmabuf-syncfd#faf8e57b1ba6d9ebddc7db712a313157fe31e281"
 dependencies = [
  "ash",
  "ash-window",

@@ -881,6 +881,157 @@ impl BlikSceneRecorder {
         }
     }
 
+    fn stage_effect_layer(
+        &mut self,
+        list: DisplayList,
+        size: Size,
+        retained: bool,
+    ) -> Option<GpuTexture> {
+        if size.is_empty() {
+            self.fail("invalid Blik effect extent");
+            return None;
+        }
+        let result = if retained {
+            self.layers
+                .push_retained_on(&self.factory, list, size.width as u32, size.height as u32)
+        } else {
+            self.layers
+                .push_on(&self.factory, list, size.width as u32, size.height as u32)
+        };
+        match result {
+            Ok(gpu) => Some(gpu),
+            Err(_) => {
+                self.fail("Blik effect layer allocation or budget");
+                None
+            }
+        }
+    }
+
+    fn shadow_graph(
+        &mut self,
+        size: Size,
+        lobes: &[ShadowLobe],
+        paint: &mut dyn FnMut(&mut dyn Renderer),
+    ) -> Option<Box<dyn Texture>> {
+        if !self.valid() || self.nested_depth >= 16 {
+            self.fail("Blik shadow pass unavailable");
+            return None;
+        }
+        let full = Rect::from(size);
+        let geometry = NestedTextureGeometry::new(full, PointF::default(), 1.)?;
+        let mut guard = NestedPaintGuard::new(self, &geometry, full, full, None, true);
+        guard.renderer.clear(Color {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 0.,
+        });
+        paint(guard.renderer);
+        let caster = guard.finish(&geometry, false);
+        drop(guard);
+        let caster = caster?;
+        let caster = caster.downcast_ref::<BlikTexture>()?.gpu.clone();
+        let mut levels = vec![caster.clone()];
+        let mut blurred = Vec::new();
+        for lobe in lobes {
+            let (level, factor, sigma) = match lobe.raster_level() {
+                Ok(Some(plan)) => plan,
+                Ok(None) => continue,
+                Err(reason) => {
+                    self.fail(reason);
+                    return None;
+                }
+            };
+            if !(0.0..=1.0).contains(&lobe.opacity) {
+                self.fail("invalid Blik shadow opacity");
+                return None;
+            }
+            while levels.len() <= level {
+                let source = levels.last().unwrap();
+                let (w, h) = source.extent();
+                let half = Size::new(w.div_ceil(2) as i32, h.div_ceil(2) as i32);
+                let sx = 2. * half.width as f32 / w as f32;
+                let sy = 2. * half.height as f32 / h as f32;
+                // Match the old odd-extent downsample, including its
+                // bottom-aligned source mapping and whole-image padding.
+                let positions = [
+                    [0., 0.],
+                    [f64::from(half.width), 0.],
+                    [0., f64::from(half.height)],
+                    [f64::from(half.width), f64::from(half.height)],
+                ];
+                let uv = [[0., 1. - sy], [sx, 1. - sy], [0., 1.], [sx, 1.]];
+                let mesh = TextureMesh::new(
+                    source.clone(),
+                    [0, 1, 2, 2, 1, 3]
+                        .map(|i| MeshVertex::new(positions[i], uv[i]))
+                        .to_vec(),
+                )
+                .ok()?;
+                let mut list = DisplayList::new(BlikColor::TRANSPARENT);
+                list.push_texture_mesh(mesh);
+                levels.push(self.stage_effect_layer(list, half, false)?);
+            }
+            let source = &levels[level];
+            let (w, h) = source.extent();
+            // A zero-radius filter is an identity: avoid separate copies.
+            let vertical = if sigma == 0. {
+                source.clone()
+            } else {
+                let material = match self.layers.prepare_gaussian_on(
+                    &self.factory,
+                    source,
+                    SourceRect::new(0, 0, w, h),
+                    [0., 0.],
+                    sigma,
+                ) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        self.fail("Blik Gaussian shadow plan");
+                        return None;
+                    }
+                };
+                let mut list = DisplayList::new(BlikColor::TRANSPARENT);
+                list.push_material(material);
+                self.stage_effect_layer(list, Size::new(w as i32, h as i32), false)?
+            };
+            blurred.push((vertical, factor, *lobe));
+        }
+        let mut list = DisplayList::new(BlikColor::TRANSPARENT);
+        for (texture, factor, lobe) in blurred {
+            let (w, h) = texture.extent();
+            let (width, height) = (
+                f64::from(w) * f64::from(factor),
+                f64::from(h) * f64::from(factor),
+            );
+            let rect = BlikRect::new(
+                lobe.offset.x as f32,
+                (f64::from(size.height) + f64::from(lobe.offset.y) - height) as f32,
+                width as f32,
+                height as f32,
+            );
+            list.push_texture(TextureSprite::new(texture, rect).with_tint(BlikColor::rgba(
+                1.,
+                1.,
+                1.,
+                lobe.opacity,
+            )));
+        }
+        list.draws
+            .push(blik_runtime::Draw::DestinationOutLayer(caster));
+        let gpu = self.stage_effect_layer(list, size, true)?;
+        self.paint_started = true;
+        Some(Box::new(BlikTexture {
+            gpu,
+            size,
+            format: PixelFormat::Rgba8888,
+            metadata: TextureMetadata::default(),
+            owner: self.state.identity(),
+            produced_in: Some(Rc::downgrade(&self.graph_generation)),
+            content: Some(RectF::from(full)),
+        }))
+    }
+
     fn upload(
         &mut self,
         size: Size,
@@ -928,6 +1079,7 @@ struct NestedPaintGuard<'a> {
     parent_samples: DrawSamples,
     parent_mesh_vertices: usize,
     parent_painted: bool,
+    physical: bool,
     completed: bool,
 }
 impl<'a> NestedPaintGuard<'a> {
@@ -937,6 +1089,7 @@ impl<'a> NestedPaintGuard<'a> {
         clip: Rect,
         scissor: Rect,
         previous: Option<GpuTexture>,
+        physical: bool,
     ) -> Self {
         let state = RenderPaintState::take(&mut renderer.state);
         let parent_list = renderer.list.take();
@@ -951,6 +1104,13 @@ impl<'a> NestedPaintGuard<'a> {
         let parent_painted = renderer.paint_started;
         let mut output = parent_context.as_ref().expect("validated parent").clone();
         output.transform = 0;
+        if physical {
+            output.scale = 1.;
+            output.logical_viewport = Rect::from(geometry.size);
+            output.native_target_size = geometry.size;
+            output.native_content_rect = Rect::from(geometry.size);
+            renderer.state.replace_rounded_clips(Vec::new());
+        }
         renderer.state.set_output_context(output.clone());
         renderer
             .state
@@ -978,13 +1138,23 @@ impl<'a> NestedPaintGuard<'a> {
             parent_samples,
             parent_mesh_vertices,
             parent_painted,
+            physical,
             completed: false,
         }
     }
-    fn finish(&mut self, geometry: &NestedTextureGeometry) -> Option<Box<dyn Texture>> {
+    fn finish(
+        &mut self,
+        geometry: &NestedTextureGeometry,
+        retain: bool,
+    ) -> Option<Box<dyn Texture>> {
+        let expected = if self.physical {
+            &[][..]
+        } else {
+            self.state.rounded.as_slice()
+        };
         if !self.renderer.valid()
             || self.renderer.state.auth_ui_painted
-            || self.renderer.state.rounded_clips() != self.state.rounded.as_slice()
+            || self.renderer.state.rounded_clips() != expected
         {
             self.renderer
                 .fail("invalid or unbalanced Blik nested paint");
@@ -998,12 +1168,22 @@ impl<'a> NestedPaintGuard<'a> {
             self.renderer.fail("missing Blik child paint");
             return None;
         };
-        let Ok(gpu) = self.renderer.layers.push_retained_on(
-            &self.renderer.factory,
-            list,
-            geometry.size.width as u32,
-            geometry.size.height as u32,
-        ) else {
+        let result = if retain {
+            self.renderer.layers.push_retained_on(
+                &self.renderer.factory,
+                list,
+                geometry.size.width as u32,
+                geometry.size.height as u32,
+            )
+        } else {
+            self.renderer.layers.push_on(
+                &self.renderer.factory,
+                list,
+                geometry.size.width as u32,
+                geometry.size.height as u32,
+            )
+        };
+        let Ok(gpu) = result else {
             self.renderer.fail("Blik nested layer allocation or budget");
             return None;
         };
@@ -1332,7 +1512,7 @@ impl Renderer for BlikSceneRecorder {
         } else {
             bounds.intersected(repaint.adjusted(-1, -1, 1, 1))
         };
-        let mut guard = NestedPaintGuard::new(self, &geometry, clip, scissor, previous);
+        let mut guard = NestedPaintGuard::new(self, &geometry, clip, scissor, previous, false);
         guard.renderer.clear(Color {
             r: 0.,
             g: 0.,
@@ -1340,7 +1520,7 @@ impl Renderer for BlikSceneRecorder {
             a: 0.,
         });
         paint(guard.renderer);
-        let result = guard.finish(&geometry);
+        let result = guard.finish(&geometry, true);
         drop(guard);
         if let Some(result) = result {
             *texture = Some(result);
@@ -1378,12 +1558,18 @@ impl Renderer for BlikSceneRecorder {
     }
     fn render_shadow(
         &mut self,
-        _: Size,
-        _: &[ShadowLobe],
-        _: &mut dyn FnMut(&mut dyn Renderer),
+        size: Size,
+        lobes: &[ShadowLobe],
+        paint: &mut dyn FnMut(&mut dyn Renderer),
     ) -> Option<Box<dyn Texture>> {
-        self.fail("shadow pass not qualified");
-        None
+        if size.is_empty() {
+            return None;
+        }
+        let result = self.shadow_graph(size, lobes, paint);
+        if result.is_none() {
+            self.fail("Blik shadow graph failed");
+        }
+        result
     }
     fn draw_background_blur(
         &mut self,
@@ -2228,5 +2414,136 @@ mod geometry_tests {
         assert!(!recorder.can_reuse_texture(discarded.as_deref().unwrap()));
         recorder.cancel_recording();
         println!("16 nested/repair frames, 6912 pixels, max channel delta {max_diff}");
+    }
+    #[test]
+    #[ignore = "requires Vulkan ICD; offscreen only"]
+    fn physical_shadow_lobes_and_odd_downsample_match_legacy() {
+        use blik_runtime::TargetFrameRenderer;
+        use lawn_toolkit::base::geometry::Point;
+        let size = Size::new(24, 18);
+        let mut blik = TargetFrameRenderer::new().unwrap();
+        let factory = blik.texture_factory();
+        let atlas = blik.create_atlas(1, 1, 1).unwrap();
+        let mut recorder = BlikSceneRecorder::new(factory.clone());
+        let device = VulkanDevice::open_offscreen().unwrap();
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut legacy = VulkanRenderer::new(device).unwrap();
+        let caster_size = Size::new(17, 13);
+        let white = Color {
+            r: 1.,
+            g: 1.,
+            b: 1.,
+            a: 1.,
+        };
+        let black = Color {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 0.85,
+        };
+        let mut max_diff = 0;
+        let lobes = [
+            ShadowLobe {
+                sigma: 2.1,
+                offset: Point::new(0, 1),
+                opacity: 0.6,
+            },
+            ShadowLobe {
+                sigma: 9.3,
+                offset: Point::new(1, 2),
+                opacity: 0.8,
+            },
+            ShadowLobe {
+                sigma: 0.,
+                offset: Point::new(-1, 0),
+                opacity: 0.2,
+            },
+        ];
+        for scale in [1., 1.5] {
+            for transform in 0..4 {
+                let (w, h) = if transform % 2 == 0 {
+                    (24., 18.)
+                } else {
+                    (18., 24.)
+                };
+                let context = OutputRenderContext {
+                    logical_viewport: Rect::new(-12, 20, (w / scale) as i32, (h / scale) as i32),
+                    native_target_size: size,
+                    native_content_rect: Rect::from(size),
+                    scale,
+                    transform,
+                    ..Default::default()
+                };
+                legacy.set_output_context(context.clone());
+                assert!(legacy.begin_frame(target.clone()));
+                recorder.begin(context.clone()).unwrap();
+                let bounds = Rect::new(-11, 21, 11, 8);
+                let mut produced = None;
+                for r in [
+                    &mut recorder as &mut dyn Renderer,
+                    &mut legacy as &mut dyn Renderer,
+                ] {
+                    r.clear(white);
+                    r.push_rounded_clip(RoundedShape {
+                        bounds: RectF::from(context.logical_viewport),
+                        radius: 1.,
+                        ..Default::default()
+                    });
+                    let shadow = r
+                        .render_shadow(caster_size, &lobes, &mut |r| {
+                            assert_eq!(r.state().raster_scale(), 1.);
+                            assert!(r.state().rounded_clips().is_empty());
+                            r.push_rounded_clip(RoundedShape {
+                                bounds: RectF::new(4.25, 3.25, 8.5, 7.),
+                                radius: 2.25,
+                                ..Default::default()
+                            });
+                            r.fill_rect(Rect::new(4, 3, 9, 8), black);
+                            r.pop_rounded_clip();
+                        })
+                        .expect("shadow graph");
+                    r.draw_texture(shadow.as_ref(), bounds, 1.);
+                    r.pop_rounded_clip();
+                    if let Some(local) = shadow.downcast_ref::<BlikTexture>() {
+                        produced = Some(local.gpu.clone());
+                    }
+                }
+                let mut recorded = recorder.finish_recorded().unwrap();
+                let graph = recorded.take_graph().unwrap().unwrap();
+                assert_eq!(graph.intermediate_pass_count(), 7); // caster, one reduction, four Gaussian axes, final
+                let mut receipt = blik
+                    .submit_graph_target(
+                        graph,
+                        &atlas,
+                        factory.create_render_target(24, 18).unwrap(),
+                    )
+                    .unwrap();
+                assert!(!produced.as_ref().unwrap().is_ready());
+                let actual = blik
+                    .wait_target(&mut receipt)
+                    .unwrap()
+                    .into_texture()
+                    .unwrap()
+                    .read_pixels()
+                    .unwrap();
+                assert!(produced.as_ref().unwrap().is_ready());
+                let expected = legacy.finish_frame_readback().unwrap();
+                for y in 0..18 {
+                    for x in 0..24 {
+                        let [a, r, g, b] = expected.pixel(x, y).to_be_bytes();
+                        let start = (y * 24 + x) as usize * 4;
+                        for (p, q) in actual[start..start + 4].iter().copied().zip([r, g, b, a]) {
+                            let diff = p.abs_diff(q);
+                            max_diff = max_diff.max(diff);
+                            assert!(
+                                diff <= 2,
+                                "scale {scale}, rotation {transform}, {x},{y}: {p} vs {q}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!("8 shadow frames, 3456 pixels, max channel delta {max_diff}");
     }
 }

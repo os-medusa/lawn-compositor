@@ -355,3 +355,24 @@ the issuing graph fence. A second actual GBM submission reused the
 retained image through another nested graph without an external sample;
 24,576 checked pixel positions matched exactly across both frames.
 No real KMS or display-state change was performed.
+
+### Physical shadow caster and Gaussian lobes
+
+Blik core `dec2a088ac6be531b49aa864a8432589cbceb8ce` and Linux
+adapter `faf8e57b1ba6d9ebddc7db712a313157fe31e281` stage Gaussian
+materials and private graph layers directly on the texture factory.
+No extra renderer or auxiliary command slot is created. Lawn shares
+the source lobe reduction plan with legacy Vulkan, renders the actual
+caster in an isolated physical-pixel paint scope, preserves the exact
+odd-extent downsample mapping, and uses the existing separable Gaussian
+material and destination-out composition. Identity lobes skip redundant
+blur copies. Only the final shadow is retained; temporary caster and
+Gaussian images stay private to the frame graph.
+
+Eight real offscreen frames covered odd dimensions, small and
+downsampled Gaussian radii, an identity lobe, parent/child clip
+isolation, both scales and every output rotation: 3,456 compared
+pixels, maximum channel delta one 8-bit step. The tested graph uses
+seven intermediate passes (one caster, one reduction, four Gaussian
+axes and one final mask). Twelve Blik tests and 35 prior Vulkan tests
+passed. Backdrop and native session activation remain separate.
