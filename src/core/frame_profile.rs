@@ -10,7 +10,7 @@ use std::{
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver},
     },
     thread,
     time::Duration,
@@ -19,20 +19,30 @@ use std::{
 use rustix::time::{ClockId, clock_gettime};
 
 const CAPACITY: usize = 32_768;
-static RECORDER: OnceLock<Recorder> = OnceLock::new();
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+static RECORDER: CaptureState = CaptureState::new();
+static CONFIGURED: AtomicBool = AtomicBool::new(false);
+static CONFIGURATION: OnceLock<()> = OnceLock::new();
+
+#[path = "frame_profile_control.rs"]
+mod control;
 
 /// True when the process was configured to capture, including a delayed start.
 pub fn configured() -> bool {
-    RECORDER.get().is_some()
+    CONFIGURED.load(Ordering::Relaxed)
 }
 
 #[inline]
 pub fn enabled() -> bool {
-    ACTIVE.load(Ordering::Relaxed)
+    generation() != 0
 }
 
-fn monotonic_ns() -> i64 {
+/// Zero is inactive; nonzero identities never repeat within this process.
+#[inline]
+pub fn generation() -> u64 {
+    RECORDER.generation()
+}
+
+pub fn monotonic_ns() -> i64 {
     let t = clock_gettime(ClockId::Monotonic);
     t.tv_sec
         .saturating_mul(1_000_000_000)
@@ -56,88 +66,165 @@ struct Event {
 }
 
 struct Recorder {
+    generation: u64,
     start: i64,
     deadline: i64,
-    events: Mutex<Option<Vec<Event>>>,
+    events: Vec<Event>,
     capacity: usize,
-    dropped: AtomicU64,
 }
 
 impl Recorder {
-    fn new(start: i64, duration: Duration, capacity: usize) -> Self {
+    fn new(generation: u64, start: i64, duration: Duration, capacity: usize) -> Self {
         Self {
+            generation,
             start,
             deadline: start.saturating_add(duration.as_nanos() as i64),
-            events: Mutex::new(Some(Vec::with_capacity(capacity))),
+            events: Vec::with_capacity(capacity),
             capacity,
-            dropped: AtomicU64::new(0),
         }
-    }
-
-    fn record(&self, event: Event) {
-        // Kernel receipts can be delivered for frames from before this capture.
-        // Reject them rather than moving them to the beginning of the trace.
-        let last = match event.kind {
-            Kind::Span(end) if end < event.ns => return,
-            Kind::Span(end) => end,
-            _ => event.ns,
-        };
-        if event.ns < self.start || last > self.deadline {
-            return;
-        }
-        if let Ok(mut slot) = self.events.try_lock() {
-            let Some(events) = slot.as_mut() else { return };
-            if events.len() < self.capacity {
-                events.push(event);
-                return;
-            }
-        }
-        self.dropped.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn finish(&self) -> (Vec<Event>, u64) {
-        // Seal events and snapshot the overflow/contended count before handing
-        // the buffer to the exporter. In-flight hooks at the stop boundary can
-        // finish after the snapshot; they must not change the exported totals.
-        let mut slot = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            slot.take().unwrap_or_default(),
-            self.dropped.load(Ordering::Relaxed),
-        )
     }
 }
 
-fn emit(name: &'static str, output: u64, frame: u64, ns: i64, kind: Kind) {
-    if let Some(r) = RECORDER.get() {
-        r.record(Event {
+// One atomic word tags lost-event accounting with the generation. A hook
+// contending at stop cannot increment the next capture's count.
+struct CaptureState {
+    active: AtomicU64,
+    slot: Mutex<Option<Recorder>>,
+}
+
+impl CaptureState {
+    const fn new() -> Self {
+        Self {
+            active: AtomicU64::new(0),
+            slot: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    fn generation(&self) -> u64 {
+        self.active.load(Ordering::Relaxed) >> 32
+    }
+
+    fn start(&self, recorder: Recorder) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(slot.is_none() && self.generation() == 0);
+        assert!((1..=u32::MAX as u64).contains(&recorder.generation));
+        let generation = recorder.generation;
+        *slot = Some(recorder);
+        self.active.store(generation << 32, Ordering::Release);
+    }
+
+    fn dropped(&self, generation: u64) {
+        let mut word = self.active.load(Ordering::Relaxed);
+        while word >> 32 == generation && word as u32 != u32::MAX {
+            match self.active.compare_exchange_weak(
+                word,
+                word + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => word = current,
+            }
+        }
+    }
+
+    fn record(&self, generation: u64, event: Event) {
+        // Check the generation again while holding the slot. Even a receipt
+        // dated during a successor capture may belong to an earlier frame.
+        if generation == 0 || generation != self.generation() {
+            return;
+        }
+        if let Ok(mut slot) = self.slot.try_lock() {
+            let Some(r) = slot.as_mut().filter(|r| r.generation == generation) else {
+                return;
+            };
+            let last = match event.kind {
+                Kind::Span(end) if end < event.ns => return,
+                Kind::Span(end) => end,
+                _ => event.ns,
+            };
+            if event.ns < r.start || last > r.deadline {
+                return;
+            }
+            if r.events.len() < r.capacity {
+                r.events.push(event);
+                return;
+            }
+        }
+        self.dropped(generation);
+    }
+
+    fn finish(&self) -> (Recorder, u64) {
+        // Taking the same lock excludes accepted record writers. The atomic
+        // swap freezes exactly this generation's contended/full loss count.
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = self.active.swap(0, Ordering::AcqRel) as u32 as u64;
+        (slot.take().expect("active recorder"), dropped)
+    }
+}
+
+fn emit(generation: u64, name: &'static str, output: u64, frame: u64, ns: i64, kind: Kind) {
+    RECORDER.record(
+        generation,
+        Event {
             name,
             output,
             frame,
             ns,
             kind,
-        });
-    }
+        },
+    );
 }
 
 #[inline]
 pub fn instant(name: &'static str, output: u64, frame: u64) {
-    if enabled() {
-        emit(name, output, frame, monotonic_ns(), Kind::Instant);
+    instant_for(generation(), name, output, frame);
+}
+
+#[inline]
+pub fn instant_for(generation: u64, name: &'static str, output: u64, frame: u64) {
+    if generation != 0 {
+        emit(
+            generation,
+            name,
+            output,
+            frame,
+            monotonic_ns(),
+            Kind::Instant,
+        );
     }
 }
 
 /// Only for an existing, positively identified CLOCK_MONOTONIC timestamp.
 #[inline]
 pub fn instant_at(name: &'static str, output: u64, frame: u64, timestamp_ns: i64) {
-    if enabled() && timestamp_ns <= monotonic_ns() {
-        emit(name, output, frame, timestamp_ns, Kind::Instant);
+    instant_at_for(generation(), name, output, frame, timestamp_ns);
+}
+
+#[inline]
+pub fn instant_at_for(
+    generation: u64,
+    name: &'static str,
+    output: u64,
+    frame: u64,
+    timestamp_ns: i64,
+) {
+    if generation != 0 && timestamp_ns <= monotonic_ns() {
+        emit(generation, name, output, frame, timestamp_ns, Kind::Instant);
     }
 }
 
 #[inline]
 pub fn transaction(name: &'static str, output: u64, frame: u64, cookie: u64) {
-    if enabled() {
+    transaction_for(generation(), name, output, frame, cookie);
+}
+
+#[inline]
+pub fn transaction_for(generation: u64, name: &'static str, output: u64, frame: u64, cookie: u64) {
+    if generation != 0 {
         emit(
+            generation,
             name,
             output,
             frame,
@@ -150,25 +237,61 @@ pub fn transaction(name: &'static str, output: u64, frame: u64, cookie: u64) {
 /// A dated, previously qualified KMS transaction, never compositor callback time.
 #[inline]
 pub fn transaction_at(name: &'static str, output: u64, frame: u64, cookie: u64, timestamp_ns: i64) {
-    if enabled() && timestamp_ns <= monotonic_ns() {
-        emit(name, output, frame, timestamp_ns, Kind::Transaction(cookie));
+    transaction_at_for(generation(), name, output, frame, cookie, timestamp_ns);
+}
+
+#[inline]
+pub fn transaction_at_for(
+    generation: u64,
+    name: &'static str,
+    output: u64,
+    frame: u64,
+    cookie: u64,
+    timestamp_ns: i64,
+) {
+    if generation != 0 && timestamp_ns <= monotonic_ns() {
+        emit(
+            generation,
+            name,
+            output,
+            frame,
+            timestamp_ns,
+            Kind::Transaction(cookie),
+        );
     }
 }
 
 #[inline]
 pub fn counter(name: &'static str, output: u64, frame: u64, value: u64) {
-    if enabled() {
-        emit(name, output, frame, monotonic_ns(), Kind::Counter(value));
+    counter_for(generation(), name, output, frame, value);
+}
+
+#[inline]
+pub fn counter_for(generation: u64, name: &'static str, output: u64, frame: u64, value: u64) {
+    if generation != 0 {
+        emit(
+            generation,
+            name,
+            output,
+            frame,
+            monotonic_ns(),
+            Kind::Counter(value),
+        );
     }
 }
 
 /// A complete CPU-side elapsed interval (including waits); not CPU utilization.
 #[must_use = "bind the guard for the operation being measured"]
-pub struct Span(Option<(&'static str, u64, u64, i64)>);
+pub struct Span(Option<(u64, &'static str, u64, u64, i64)>);
 
 #[inline]
 pub fn span(name: &'static str, output: u64, frame: u64) -> Span {
-    Span(enabled().then(|| (name, output, frame, monotonic_ns())))
+    span_for(generation(), name, output, frame)
+}
+
+#[inline]
+pub fn span_for(generation: u64, name: &'static str, output: u64, frame: u64) -> Span {
+    Span((generation != 0).then(|| (generation, name, output, frame, monotonic_ns())))
 }
 
 impl Span {
@@ -180,23 +303,32 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
-        if let Some((name, output, frame, start)) = self.0
-            && enabled()
+        if let Some((generation, name, output, frame, start)) = self.0
+            && generation == self::generation()
         {
-            emit(name, output, frame, start, Kind::Span(monotonic_ns()));
+            emit(
+                generation,
+                name,
+                output,
+                frame,
+                start,
+                Kind::Span(monotonic_ns()),
+            );
         }
     }
 }
 
 /// Startup owns the lifetime. A completed capture does not need compositor exit.
 pub struct Capture {
-    stop: Sender<()>,
+    stop: Option<Box<dyn FnOnce()>>,
     done: Receiver<()>,
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
         // A failed or stalled filesystem must not hold session shutdown hostage.
         let _ = self.done.recv_timeout(Duration::from_secs(2));
     }
@@ -234,21 +366,21 @@ fn create_file(path: &Path) -> io::Result<File> {
 }
 
 pub fn from_environment() -> io::Result<Option<Capture>> {
-    let Some(path) = env::var_os("LAWN_PROFILE_TRACE") else {
-        return Ok(None);
+    let trace = env::var_os("LAWN_PROFILE_TRACE");
+    let live = match env::var_os("LAWN_PROFILE_CONTROL").as_deref() {
+        None => false,
+        Some(s) if s == "0" => false,
+        Some(s) if s == "1" => true,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "LAWN_PROFILE_CONTROL must be 0 or 1",
+            ));
+        }
     };
-    let duration = seconds(
-        env::var_os("LAWN_PROFILE_SECONDS").as_deref(),
-        10,
-        1..=120,
-        "LAWN_PROFILE_SECONDS must be 1..=120",
-    )?;
-    let delay = seconds(
-        env::var_os("LAWN_PROFILE_DELAY_SECONDS").as_deref(),
-        0,
-        0..=3600,
-        "LAWN_PROFILE_DELAY_SECONDS must be 0..=3600",
-    )?;
+    if trace.is_none() && !live {
+        return Ok(None);
+    }
     let uid = rustix::process::getuid();
     if uid.is_root()
         || uid != rustix::process::geteuid()
@@ -259,39 +391,80 @@ pub fn from_environment() -> io::Result<Option<Capture>> {
             "profiling is only available in an unprivileged user session",
         ));
     }
-    let file = create_file(Path::new(&path))?;
+    if trace.is_some() && live {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "choose either LAWN_PROFILE_TRACE or LAWN_PROFILE_CONTROL",
+        ));
+    }
+    CONFIGURATION.set(()).map_err(|_| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "profiling already configured")
+    })?;
+    let capture = if live {
+        control::listen()?
+    } else {
+        let duration = seconds(
+            env::var_os("LAWN_PROFILE_SECONDS").as_deref(),
+            10,
+            1..=120,
+            "LAWN_PROFILE_SECONDS must be 1..=120",
+        )?;
+        let delay = seconds(
+            env::var_os("LAWN_PROFILE_DELAY_SECONDS").as_deref(),
+            0,
+            0..=3600,
+            "LAWN_PROFILE_DELAY_SECONDS must be 0..=3600",
+        )?;
+        timed(create_file(Path::new(&trace.unwrap()))?, duration, delay)?
+    };
+    CONFIGURED.store(true, Ordering::Relaxed);
+    Ok(Some(capture))
+}
+
+fn timed(file: File, duration: Duration, delay: Duration) -> io::Result<Capture> {
     let (stop, stop_rx) = mpsc::channel();
     let (finished, done) = mpsc::channel();
-    RECORDER
-        .set(Recorder::new(
-            monotonic_ns() + delay.as_nanos() as i64,
-            duration,
-            CAPACITY,
-        ))
-        .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "capture already configured"))?;
-    let r = RECORDER.get().unwrap();
-    ACTIVE.store(delay.is_zero(), Ordering::Relaxed);
+    let recorder = Recorder::new(
+        1,
+        monotonic_ns() + delay.as_nanos() as i64,
+        duration,
+        CAPACITY,
+    );
+    let deadline = recorder.deadline;
+    let pending = if delay.is_zero() {
+        RECORDER.start(recorder);
+        None
+    } else {
+        Some(recorder)
+    };
     if let Err(error) = thread::Builder::new()
         .name("lawn-profile".into())
         .spawn(move || {
-            if let Err(error) = export(r, &ACTIVE, stop_rx, !delay.is_zero(), BufWriter::new(file))
+            if let Err(error) = export(&RECORDER, pending, deadline, stop_rx, BufWriter::new(file))
             {
                 eprintln!("compositor: cannot finish frame profile: {error}");
             }
             let _ = finished.send(());
         })
     {
-        ACTIVE.store(false, Ordering::Relaxed);
+        if RECORDER.generation() != 0 {
+            RECORDER.finish();
+        }
         return Err(error);
     }
-    Ok(Some(Capture { stop, done }))
+    Ok(Capture {
+        stop: Some(Box::new(move || {
+            let _ = stop.send(());
+        })),
+        done,
+    })
 }
 
 fn export(
-    r: &Recorder,
-    active: &AtomicBool,
+    state: &CaptureState,
+    pending: Option<Recorder>,
+    deadline: i64,
     stop: Receiver<()>,
-    delayed: bool,
     writer: impl Write,
 ) -> io::Result<()> {
     let wait = |when| {
@@ -301,23 +474,24 @@ fn export(
             Err(mpsc::RecvTimeoutError::Timeout)
         )
     };
-    let timed_out = if !delayed || wait(r.start) {
-        active.store(true, Ordering::Relaxed);
-        wait(r.deadline)
-    } else {
-        false
-    };
-    active.store(false, Ordering::Relaxed);
-    let end = monotonic_ns().clamp(r.start, r.deadline);
-    let (events, dropped) = r.finish();
-    write_trace(
+    if let Some(recorder) = pending {
+        if !wait(recorder.start) {
+            return write_trace(writer, &recorder, 0, recorder.start, "shutdown");
+        }
+        state.start(recorder);
+    }
+    let timed_out = wait(deadline);
+    finish_trace(
+        state,
         writer,
-        r,
-        &events,
-        dropped,
-        end,
         if timed_out { "duration" } else { "shutdown" },
     )
+}
+
+fn finish_trace(state: &CaptureState, writer: impl Write, reason: &str) -> io::Result<()> {
+    let (recorder, dropped) = state.finish();
+    let end = monotonic_ns().clamp(recorder.start, recorder.deadline);
+    write_trace(writer, &recorder, dropped, end, reason)
 }
 
 // All event names are source literals. Escape them even if a future hook uses
@@ -338,13 +512,12 @@ fn string(writer: &mut impl Write, value: &str) -> io::Result<()> {
 fn write_trace(
     mut w: impl Write,
     r: &Recorder,
-    events: &[Event],
     dropped: u64,
     end: i64,
     reason: &str,
 ) -> io::Result<()> {
     write!(w, "{{\"traceEvents\":[")?;
-    for (idx, event) in events.iter().enumerate() {
+    for (idx, event) in r.events.iter().enumerate() {
         if idx != 0 {
             write!(w, ",")?;
         }
@@ -394,12 +567,13 @@ fn write_trace(
     }
     write!(
         w,
-        "],\"displayTimeUnit\":\"ms\",\"lawnProfile\":{{\"version\":1,\"clock\":\"CLOCK_MONOTONIC\",\"originNs\":\"{}\",\"dropped\":{},\"capacity\":{},\"durationUs\":{},\"reason\":\"{}\"}}}}\n",
+        "],\"displayTimeUnit\":\"ms\",\"lawnProfile\":{{\"version\":1,\"clock\":\"CLOCK_MONOTONIC\",\"originNs\":\"{}\",\"dropped\":{},\"capacity\":{},\"durationUs\":{},\"reason\":\"{}\",\"generation\":\"{}\"}}}}\n",
         r.start,
         dropped,
         r.capacity,
         (end - r.start) / 1000,
-        reason
+        reason,
+        r.generation
     )?;
     w.flush()
 }
@@ -414,7 +588,8 @@ mod tests {
 
     #[test]
     fn recorder_bounds_contention_and_real_time_range() {
-        let r = Recorder::new(10_000, Duration::from_nanos(5_000), 2);
+        let state = CaptureState::new();
+        state.start(Recorder::new(1, 10_000, Duration::from_nanos(5_000), 2));
         let event = |ns, kind| Event {
             name: "Frame",
             output: 1,
@@ -422,19 +597,19 @@ mod tests {
             ns,
             kind,
         };
-        r.record(event(9999, Kind::Instant));
-        r.record(event(10000, Kind::Span(9999)));
-        r.record(event(10000, Kind::Span(15001)));
-        let lock = r.events.lock().unwrap();
-        r.record(event(10000, Kind::Instant)); // cannot wait for a busy recorder
+        state.record(1, event(9999, Kind::Instant));
+        state.record(1, event(10000, Kind::Span(9999)));
+        state.record(1, event(10000, Kind::Span(15001)));
+        let lock = state.slot.lock().unwrap();
+        state.record(1, event(10000, Kind::Instant)); // cannot wait for a busy recorder
         drop(lock);
-        r.record(event(10000, Kind::Span(12345)));
-        r.record(event(15000, Kind::Transaction(u64::MAX)));
-        r.record(event(15000, Kind::Instant)); // buffer full
-        let (events, dropped) = r.finish();
-        assert_eq!(events.len(), 2);
+        state.record(1, event(10000, Kind::Span(12345)));
+        state.record(1, event(15000, Kind::Transaction(u64::MAX)));
+        state.record(1, event(15000, Kind::Instant)); // buffer full
+        let (r, dropped) = state.finish();
+        assert_eq!(r.events.len(), 2);
         let mut out = Vec::new();
-        write_trace(&mut out, &r, &events, dropped, 15000, "duration").unwrap();
+        write_trace(&mut out, &r, dropped, 15000, "duration").unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("\"dur\":2.345"));
         assert!(out.contains("\"ts\":5.000"));
@@ -444,16 +619,45 @@ mod tests {
 
     #[test]
     fn shutdown_before_delayed_capture_exports_an_empty_trace() {
-        let r = Recorder::new(monotonic_ns() + 60_000_000_000, Duration::from_secs(1), 4);
-        let active = AtomicBool::new(false);
+        let r = Recorder::new(
+            1,
+            monotonic_ns() + 60_000_000_000,
+            Duration::from_secs(1),
+            4,
+        );
+        let state = CaptureState::new();
+        let deadline = r.deadline;
         let (stop, worker) = mpsc::channel();
         stop.send(()).unwrap();
         let mut bytes = Vec::new();
-        export(&r, &active, worker, true, &mut bytes).unwrap();
+        export(&state, Some(r), deadline, worker, &mut bytes).unwrap();
         let trace = std::str::from_utf8(&bytes).unwrap();
         assert!(trace.contains("\"traceEvents\":[]"));
         assert!(trace.contains("\"durationUs\":0,\"reason\":\"shutdown\""));
-        assert!(!active.load(Ordering::Relaxed));
+        assert_eq!(state.generation(), 0);
+    }
+
+    #[test]
+    fn stale_hook_cannot_write_or_charge_loss_to_successor() {
+        let state = CaptureState::new();
+        let event = || Event {
+            name: "late",
+            output: 1,
+            frame: 1,
+            ns: 20,
+            kind: Kind::Instant,
+        };
+        state.start(Recorder::new(1, 10, Duration::from_nanos(5), 1));
+        state.dropped(1);
+        assert_eq!(state.finish().1, 1);
+        state.start(Recorder::new(2, 20, Duration::from_nanos(10), 1));
+        state.record(1, event());
+        state.dropped(1);
+        state.record(0, event());
+        state.record(2, event());
+        let (r, dropped) = state.finish();
+        assert_eq!(r.events.len(), 1);
+        assert_eq!(dropped, 0);
     }
 
     #[test]
