@@ -5,6 +5,10 @@
 mod layer_geometry_tests;
 use super::{
     ProtocolState,
+    unified_shell_role::{
+        HostScope, ManagerBinding, RoleWire,
+        protocol::lawn_shell_role_manager_v1::LawnShellRoleManagerV1,
+    },
     wl_compositor::SurfaceResources,
     wl_output::{OutputId, OutputRegistry},
     xdg_shell::ParentlessPopupResult,
@@ -29,7 +33,7 @@ use crate::{
         session_state::{SessionObserver, SessionState},
     },
     wayland::{
-        privileged_client::{PrivilegeGate, ShellComponent, UnifiedHostObservation},
+        privileged_client::{PrivilegeGate, ShellComponent},
         serial_tracker::EventType,
         server::Server,
     },
@@ -245,14 +249,15 @@ impl ShellLayerMappingObservation {
     }
 }
 
-/// Internal restrictive owner of the native non-login session. It
-/// registers no protocol, emits no acceptance and starts no process.
+/// Restrictive owner of the native non-login session. The typed passive
+/// lifecycle has no registered global, process startup or service child.
 pub(crate) struct PassiveShellSession {
     registry: Weak<LayerRegistry>,
     gate: PrivilegeGate,
     session: Weak<SessionController>,
     dispatcher: SurfaceDispatcher,
     roots: RefCell<Vec<Rc<PassiveShellAssociation>>>,
+    manager: RefCell<Option<Rc<ManagerBinding>>>,
     observer: Cell<Option<SessionObserverId>>,
     stopped: Cell<bool>,
 }
@@ -261,7 +266,8 @@ pub(crate) struct PassiveShellSession {
 /// session scope. No child service or component operation follows from it.
 pub(super) struct PassiveShellAssociation {
     owner: Weak<PassiveShellSession>,
-    host: UnifiedHostObservation,
+    manager: Weak<ManagerBinding>,
+    wire: RoleWire,
     lifecycle: u64,
     component: ShellComponent,
     resources: SurfaceResources,
@@ -271,6 +277,8 @@ pub(super) struct PassiveShellAssociation {
     output: OutputId,
     layer: RefCell<Weak<LayerSurface>>,
     layer_bound: Cell<bool>,
+    applied_passive: Cell<Option<Commit>>,
+    accepted: Cell<bool>,
     retired: Cell<bool>,
     retirement_queued: Cell<bool>,
 }
@@ -288,6 +296,7 @@ impl PassiveShellSession {
             session: Rc::downgrade(session),
             dispatcher,
             roots: Default::default(),
+            manager: Default::default(),
             observer: Default::default(),
             stopped: Cell::new(false),
         });
@@ -305,12 +314,104 @@ impl PassiveShellSession {
             .cloned()
     }
 
+    fn manager_scope(&self, manager: &ManagerBinding) -> HostScope {
+        if self.stopped.get() || !manager.live() {
+            return HostScope::Retired;
+        }
+        let Some(session) = self.session.upgrade() else {
+            return HostScope::Retired;
+        };
+        if session.allows_supervised_shell() {
+            HostScope::Current(session.last_lifecycle_transition())
+        } else {
+            HostScope::Inactive
+        }
+    }
+
+    fn refresh_manager(&self) {
+        let manager = self.manager.borrow().clone();
+        if let Some(manager) = manager {
+            manager.publish(self.manager_scope(&manager));
+        }
+    }
+
+    fn bind_manager(&self, client: &Client, resource: &LawnShellRoleManagerV1) -> bool {
+        if self.stopped.get() {
+            return false;
+        }
+        self.retire_stale();
+        // Do not let a duplicate manager on the same supervisor revive
+        // retired scopes, or replace a still-owned root.
+        if self
+            .manager
+            .borrow()
+            .as_ref()
+            .is_some_and(|m| m.host_live())
+            || !self.roots.borrow().is_empty()
+        {
+            return false;
+        }
+        let Some(host) = self.gate.observe_supervised_unified_host(client) else {
+            return false;
+        };
+        let manager = Rc::new(ManagerBinding::new(resource, host));
+        let scope = self.manager_scope(&manager);
+        if scope == HostScope::Retired {
+            return false;
+        }
+        self.manager.replace(Some(manager.clone()));
+        manager.publish(scope);
+        true
+    }
+
+    fn manager_for(
+        &self,
+        client: &Client,
+        resource: &LawnShellRoleManagerV1,
+        epoch: u64,
+    ) -> Option<Rc<ManagerBinding>> {
+        self.manager
+            .borrow()
+            .as_ref()
+            .filter(|manager| manager.id() == resource.id() && manager.current(client, epoch))
+            .cloned()
+    }
+
+    fn retire_manager(&self, id: &ObjectId) {
+        let manager = self
+            .manager
+            .borrow()
+            .clone()
+            .filter(|manager| manager.id() == *id);
+        if let Some(manager) = manager {
+            // A destroyed manager is terminal even if its verified process
+            // remains alive. Preserve the tombstone until supervisor loss.
+            manager.mark_destroyed();
+            self.retire_stale();
+        }
+    }
+
+    fn retire_role(&self, id: &ObjectId, component: ShellComponent) {
+        let role = self
+            .roots
+            .borrow()
+            .iter()
+            .find(|role| role.component == component && role.wire.id() == *id)
+            .cloned();
+        if let Some(role) = role {
+            role.retire();
+        }
+    }
+
     fn take_stale(&self) -> Vec<Rc<PassiveShellAssociation>> {
         let stale: Vec<_> = self
             .roots
             .borrow()
             .iter()
-            .filter(|role| !role.host_current() && !role.retirement_queued.replace(true))
+            .filter(|role| {
+                (!role.host_current() || (role.accepted.get() && !role.mapped_current()))
+                    && !role.retirement_queued.replace(true)
+            })
             .cloned()
             .collect();
         // Mark all stale before closing any root can call back into WM.
@@ -324,6 +425,7 @@ impl PassiveShellSession {
         for role in self.take_stale() {
             tree.retire_passive_shell_root(role.root);
         }
+        self.refresh_manager();
     }
 
     fn retire_stale(&self) {
@@ -335,6 +437,7 @@ impl PassiveShellSession {
                 }
             });
         }
+        self.refresh_manager();
     }
 
     pub(crate) fn shutdown(&self) {
@@ -370,7 +473,7 @@ impl SessionObserver for PassiveShellSession {
 }
 
 impl PassiveShellAssociation {
-    /// Future typed role-resource withdrawal uses this same terminal owner.
+    /// Typed role-resource withdrawal uses the same terminal owner.
     /// No prepared object can outlive its original root or be reused.
     pub(super) fn retire(self: &Rc<Self>) {
         self.mark_retired();
@@ -400,6 +503,15 @@ impl PassiveShellAssociation {
         {
             return false;
         }
+        let Some(manager) = self.manager.upgrade().filter(|manager| {
+            owner
+                .manager
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| Rc::ptr_eq(current, manager))
+        }) else {
+            return false;
+        };
         let (Ok(root), Ok(output), Some(registry)) = (
             self.root_resource.upgrade(),
             self.output_resource.upgrade(),
@@ -411,7 +523,8 @@ impl PassiveShellAssociation {
             return false;
         };
         self.resources.surface_from_resource(&root) == Some(self.root)
-            && self.host.matches(&client)
+            && manager.current(&client, self.lifecycle)
+            && self.wire.live(&client)
             && output.client().is_some_and(|c| c.id() == client.id())
             && registry.outputs.active_id_from_resource(&output) == Some(self.output)
     }
@@ -432,6 +545,56 @@ impl PassiveShellAssociation {
     fn bind_layer(&self, layer: &Rc<LayerSurface>) {
         self.layer_bound.set(true);
         self.layer.replace(Rc::downgrade(layer));
+    }
+
+    fn mapped_current(&self) -> bool {
+        self.layer
+            .borrow()
+            .upgrade()
+            .is_some_and(|layer| layer.current_mapped_window(self.root).is_some())
+    }
+
+    /// Only the existing applied-CU continuation can write this witness.
+    /// Later reflow can settle the native mapping without another CU. Any
+    /// newer applied commit replaces the witness; a failed CU retires the
+    /// root instead, and receiving/capturing a request cannot mint one.
+    fn remember_applied_commit(&self, commit: Commit) {
+        self.applied_passive.set(
+            (!self.accepted.get() && commit.mapped && self.permits_commit(commit))
+                .then_some(commit),
+        );
+    }
+
+    /// Consume the retained applied witness only when this exact native
+    /// layer really maps. A reflow alone cannot establish applied content.
+    fn accept_applied_mapping(&self, layer: &LayerSurface, tree: &SurfaceHierarchy) {
+        let Some(commit) = self.applied_passive.get() else {
+            return;
+        };
+        if self.accepted.get()
+            || !commit.mapped
+            || !self.permits_commit(commit)
+            || self
+                .layer
+                .borrow()
+                .upgrade()
+                .is_none_or(|current| !std::ptr::eq(current.as_ref(), layer))
+            || layer.committed_generation.get() != commit.generation
+            || layer.spec.get() != commit.spec
+            || !self.mapped_current()
+            || !tree.shell_bootstrap_facts(self.root).is_some_and(|facts| {
+                facts.isolated_tree
+                    && facts.has_contents
+                    && facts.committed_input_empty == Some(true)
+            })
+        {
+            return;
+        }
+        self.applied_passive.take();
+        self.accepted.set(true);
+        self.wire.accepted();
+        // The association remains passive. No existing permission,
+        // component child, input region or reservation is enabled here.
     }
 
     fn permits_commit(&self, commit: Commit) -> bool {
@@ -460,12 +623,17 @@ impl PassiveShellRootOwner for PassiveShellAssociation {
                         .upgrade()
                         .ok()
                         .and_then(|r| r.client())
-                        .is_some_and(|client| self.host.matches(&client))
+                        .zip(self.root_resource.upgrade().ok().and_then(|r| r.client()))
+                        .is_some_and(|(layer, root)| layer.id() == root.id())
+                    && (!self.accepted.get() || layer.current_mapped_window(self.root).is_some())
             })
     }
 
     fn mark_retired(&self) {
-        self.retired.set(true);
+        self.applied_passive.take();
+        if !self.retired.replace(true) {
+            self.wire.revoked();
+        }
     }
 
     fn root_destroyed(&self) {
@@ -1046,6 +1214,14 @@ impl LayerRegistry {
         if changed {
             self.geometry_invalidated.emit(());
         }
+        // Only an applied-CU witness can complete a pending association.
+        // Recheck after actual mapping/reflow and its mutable callbacks, so
+        // a later legitimate layout can settle an earlier admitted layer.
+        for entry in &entries {
+            if let Some(owner) = entry.passive_shell.as_ref().and_then(Weak::upgrade) {
+                owner.accept_applied_mapping(entry, t);
+            }
+        }
     }
 }
 impl WindowManagerObserver for LayerRegistry {
@@ -1606,6 +1782,9 @@ impl SurfaceObserver for LayerSurface {
         }
         self.committed_generation.set(commit.generation);
         self.spec.set(commit.spec);
+        if let Some(owner) = self.passive_shell.as_ref().and_then(Weak::upgrade) {
+            owner.remember_applied_commit(commit);
+        }
         if self
             .edge_policy
             .get()
@@ -1679,68 +1858,111 @@ impl ProtocolState {
         }
     }
 
-    /// Internal restrictive preparation. There is no wire caller in this
-    /// slice; even a successful preparation cannot be accepted or open a
-    /// child service. The actual native client must match a verified
-    /// unified supervisor in the current ordinary session.
-    pub(super) fn prepare_passive_shell_root(
-        &self,
-        client: &Client,
-        component: ShellComponent,
-        root: &WlSurface,
-        output: &WlOutput,
-    ) -> Option<Rc<PassiveShellAssociation>> {
+    fn passive_shell_owner(&self) -> Option<Rc<PassiveShellSession>> {
         let mut registries = self.layer_shell_globals.values();
         let registry = registries.next()?;
         if registries.next().is_some() {
             return None;
         }
-        let owner = registry.passive_shell.borrow().upgrade()?;
+        registry.passive_shell.borrow().upgrade()
+    }
+
+    pub(super) fn bind_passive_shell_manager(
+        &self,
+        client: &Client,
+        resource: &LawnShellRoleManagerV1,
+    ) -> bool {
+        self.passive_shell_owner()
+            .is_some_and(|owner| owner.bind_manager(client, resource))
+    }
+
+    pub(super) fn retire_passive_shell_manager(&self, id: &ObjectId) {
+        if let Some(owner) = self.passive_shell_owner() {
+            owner.retire_manager(id);
+        }
+    }
+
+    pub(super) fn retire_passive_shell_role(&self, id: &ObjectId, component: ShellComponent) {
+        if let Some(owner) = self.passive_shell_owner() {
+            owner.retire_role(id, component);
+        }
+    }
+
+    /// Prepare through the live typed manager, but no registered global or
+    /// operation adapter exists. A denied role is inert; a successfully
+    /// prepared root remains permanently restricted even on role destruction.
+    pub(super) fn prepare_passive_shell_root(
+        &self,
+        client: &Client,
+        resource: &LawnShellRoleManagerV1,
+        wire: RoleWire,
+        root: &WlSurface,
+        output: &WlOutput,
+    ) {
+        let role = self.prepare_passive_shell_association(client, resource, &wire, root, output);
+        if let Some(role) = role {
+            if !role.host_current() {
+                role.retire();
+            }
+        } else {
+            wire.revoked();
+        }
+    }
+
+    fn prepare_passive_shell_association(
+        &self,
+        client: &Client,
+        resource: &LawnShellRoleManagerV1,
+        wire: &RoleWire,
+        root: &WlSurface,
+        output: &WlOutput,
+    ) -> Option<Rc<PassiveShellAssociation>> {
+        let owner = self.passive_shell_owner()?;
+        owner.retire_stale();
         let session = owner.session.upgrade()?;
-        if owner.stopped.get() || !session.allows_supervised_shell() {
+        if owner.stopped.get() || !session.allows_supervised_shell() || !wire.live(client) {
             return None;
         }
-        let host = owner.gate.observe_supervised_unified_host(client)?;
-        let role = self
-            .mutate_surfaces(|tree| {
-                let facts = self.shell_bootstrap_root_facts(tree, root, output)?;
-                if facts.client != client.id()
-                    || owner
-                        .roots
-                        .borrow()
-                        .iter()
-                        .any(|role| role.component == component || role.root == facts.surface.root)
-                {
-                    return None;
-                }
-                let role = Rc::new(PassiveShellAssociation {
-                    owner: Rc::downgrade(&owner),
-                    host,
-                    lifecycle: session.last_lifecycle_transition(),
-                    component,
-                    resources: self.surface_resources.clone(),
-                    root: facts.surface.root,
-                    root_resource: root.downgrade(),
-                    output_resource: output.downgrade(),
-                    output: facts.output,
-                    layer: RefCell::default(),
-                    layer_bound: Cell::new(false),
-                    retired: Cell::new(false),
-                    retirement_queued: Cell::new(false),
-                });
-                let erased: Rc<dyn PassiveShellRootOwner> = role.clone();
-                if !role.host_current() || !tree.prepare_passive_shell_root(role.root, &erased) {
-                    return None;
-                }
-                owner.roots.borrow_mut().push(role.clone());
-                Some(role)
-            })
-            .flatten()?;
-        if !role.host_current() {
-            owner.retire_stale();
-            return None;
-        }
-        Some(role)
+        let lifecycle = session.last_lifecycle_transition();
+        let manager = owner.manager_for(client, resource, lifecycle)?;
+        let component = wire.component();
+        self.mutate_surfaces(|tree| {
+            let facts = self.shell_bootstrap_root_facts(tree, root, output)?;
+            if facts.client != client.id()
+                || owner
+                    .roots
+                    .borrow()
+                    .iter()
+                    .any(|role| role.component == component || role.root == facts.surface.root)
+            {
+                return None;
+            }
+            let role = Rc::new(PassiveShellAssociation {
+                owner: Rc::downgrade(&owner),
+                manager: Rc::downgrade(&manager),
+                wire: wire.clone(),
+                lifecycle,
+                component,
+                resources: self.surface_resources.clone(),
+                root: facts.surface.root,
+                root_resource: root.downgrade(),
+                output_resource: output.downgrade(),
+                output: facts.output,
+                layer: RefCell::default(),
+                layer_bound: Cell::new(false),
+                applied_passive: Cell::new(None),
+                accepted: Cell::new(false),
+                retired: Cell::new(false),
+                retirement_queued: Cell::new(false),
+            });
+            let erased: Rc<dyn PassiveShellRootOwner> = role.clone();
+            if !role.host_current() || !tree.prepare_passive_shell_root(role.root, &erased) {
+                return None;
+            }
+            owner.roots.borrow_mut().push(role.clone());
+            Some(role)
+        })
+        .flatten()
     }
 
     /// Read the actual pending/committed root facts for a future scoped

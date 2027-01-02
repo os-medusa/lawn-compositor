@@ -2131,7 +2131,7 @@ impl SurfaceHierarchy {
                 matches!(&cu.request, Request::Commit { state, .. }
                     if state.passive_shell_input(&mut mapped))
             });
-            if !preceding_passive || !state.passive_shell_input(&mut mapped) {
+            if state.wait_failed || !preceding_passive || !state.passive_shell_input(&mut mapped) {
                 self.retire_passive_shell_root(id);
                 drop(state);
                 return;
@@ -2415,13 +2415,19 @@ impl SurfaceHierarchy {
         let active: Vec<_> = scope.iter().copied().collect();
         let mut cancelled = false;
         let mut lost = Vec::new();
+        let mut failed_passive = BTreeSet::new();
         for id in active {
-            let held = &mut self.surfaces.get_mut(&id).expect("indexed queue").held;
+            let surface = self.surfaces.get_mut(&id).expect("indexed queue");
+            let passive = surface.passive_shell.is_some();
+            let held = &mut surface.held;
             held.retain_mut(|cu| {
                 if let Request::Commit { state, .. } = &mut cu.request {
                     state.is_ready(); // also sheds signalled watch FDs
                     if state.wait_failed {
                         cancelled = true;
+                        if passive {
+                            failed_passive.insert(id);
+                        }
                         lost.extend(cu.children.iter().copied());
                         return false;
                     }
@@ -2433,6 +2439,12 @@ impl SurfaceHierarchy {
         if cancelled {
             self.record_capture_loss(lost);
             self.repair_lost_captures();
+        }
+        // A failed passive bootstrap CU cannot be mapped by a later
+        // speculative handshake state. Retire only these actual marked
+        // roots before any newer CU or mapping can publish.
+        for root in failed_passive {
+            self.retire_passive_shell_root(root);
         }
     }
 
@@ -2580,8 +2592,24 @@ impl SurfaceHierarchy {
     /// structural dependency selection and active-content publication.
     fn admit_candidate(&mut self, candidate: CuId) -> Result<AdmittedBatch, AdmissionBlocked> {
         let batch = self.dependency_prefixes([candidate]);
-        if batch.0.get(&candidate.surface) != Some(&candidate.sequence) || !self.batch_ready(&batch)
-        {
+        if batch.0.get(&candidate.surface) != Some(&candidate.sequence) {
+            return Err(AdmissionBlocked::Waiting);
+        }
+        if !self.batch_ready(&batch) {
+            // The readiness poll itself can discover a failed fence after
+            // the earlier cancellation sweep. Resolve a marked root now,
+            // without waiting on an already consumed terminal watch.
+            let failed_root = batch.0.iter().find_map(|(&id, &cutoff)| {
+                let s = self.surfaces.get(&id)?;
+                (s.passive_shell.is_some() && s.held.iter()
+                    .take_while(|cu| cu.sequence <= cutoff)
+                    .any(|cu| matches!(&cu.request, Request::Commit { state, .. } if state.wait_failed)))
+                    .then_some(id)
+            });
+            if let Some(root) = failed_root {
+                self.retire_passive_shell_root(root);
+                return Err(AdmissionBlocked::Changed);
+            }
             return Err(AdmissionBlocked::Waiting);
         }
         let valid = self.validate_batch(&batch);
