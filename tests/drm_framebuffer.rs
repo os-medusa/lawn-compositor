@@ -7798,6 +7798,7 @@ enum SceneDrawFixtureMode {
     Precommitted,
     Producer,
     EmptyCommits,
+    RejectedColorBlob,
 }
 
 #[test]
@@ -7813,6 +7814,11 @@ fn source_scene_draw_host_produces_content_before_upload_and_submit() {
 #[test]
 fn source_scene_draw_host_empty_commits_do_not_schedule_output_work() {
     source_scene_draw_host_fixture(SceneDrawFixtureMode::EmptyCommits);
+}
+
+#[test]
+fn source_output_color_cursor_waits_for_observed_neutral_crtc_after_refused_clear() {
+    source_scene_draw_host_fixture(SceneDrawFixtureMode::RejectedColorBlob);
 }
 
 #[allow(unsafe_code)]
@@ -7951,8 +7957,14 @@ fn source_scene_draw_host_fixture(mode: SceneDrawFixtureMode) {
     let native_cursor = Rc::new(RecordingNativeCursor::default());
     let produced = Rc::new(Cell::new(0));
     let pending = Rc::new(Cell::new(produce_first));
+    let native_color_config = if mode == SceneDrawFixtureMode::RejectedColorBlob {
+        native_cursor.immediate.set(true);
+        commit_config()
+    } else {
+        no_color_config()
+    };
     let (f, bound) =
-        NativeRuntimeFixture::new_with(main, no_color_config(), |mut driver, event_loop| {
+        NativeRuntimeFixture::new_with(main, native_color_config, |mut driver, event_loop| {
             driver.install_cursor(DrmCursor::create(native_cursor.clone(), CRTC));
             let bound = SceneOutputBinding::new(
                 driver,
@@ -8057,6 +8069,42 @@ fn source_scene_draw_host_fixture(mode: SceneDrawFixtureMode) {
     }));
     assert_eq!(native_cursor.last_pixel(), [255; 4]);
     assert_eq!(*feedback.borrow(), [true]);
+    if mode == SceneDrawFixtureMode::RejectedColorBlob {
+        // This device permits immediate cursor ioctls even with a pending
+        // flip. Keep a visible, untinted hardware cursor under the old CTM.
+        f.runtime.set_color_transform(WARM);
+        f.drive_to_commit(2);
+        f.flip(2, 2);
+        let front = native_cursor.accepted_handle.get();
+        assert_ne!(front, 0);
+        assert!(prop(&commits(&f.device)[1].0, CRTC, CTM).unwrap() > 0);
+        f.device.fail_blob.set(true);
+        f.device
+            .real_results
+            .borrow_mut()
+            .extend([false, false, true]);
+        let dim = ColorTransform {
+            red: 0.5,
+            ..Default::default()
+        };
+        f.runtime.set_color_transform(dim);
+        f.drive_to_commit(4);
+        assert_eq!(native_cursor.accepted_handle.get(), front);
+        assert_eq!(native_cursor.last_pixel(), [255; 4]);
+        f.drive_to_commit(5);
+        let clear = commits(&f.device)[4].clone();
+        assert_eq!(prop(&clear.0, CRTC, CTM), Some(0));
+        assert_eq!(prop(&clear.0, CRTC, GAMMA), Some(0));
+        assert!((127..=128).contains(&captured.borrow().last().unwrap()[0]));
+        assert_eq!(untinted.borrow().last(), Some(&[255, 0, 0, 255]));
+        assert_eq!(native_cursor.accepted_handle.get(), front);
+        f.raw_flip(clear.2 + 1000, 5);
+        assert_eq!(native_cursor.accepted_handle.get(), front);
+        f.raw_flip(clear.2, 6);
+        assert_ne!(native_cursor.accepted_handle.get(), front);
+        assert_eq!(native_cursor.last_pixel(), [255, 255, 128, 255]);
+        return;
+    }
     // The content producer's commit legitimately requests another repaint.
     // Its first prepared frame already proved native upload and presentation.
     // The independent precommitted case below checks unchanged-frame tinting.
@@ -8282,10 +8330,50 @@ fn source_output_color_transform_selects_kms_then_software_after_driver_rejectio
     assert!(f.driver.blends_color_transform());
     f.flip(2, 2);
 
-    f.request();
+    // No unrelated client damage or explicit test request is needed.
+    f.host.skip = true;
     f.draw_due();
     assert_eq!(f.host.color_requests.last().unwrap().0, changed);
     f.flip(3, 3);
+    assert_eq!(f.driver.scheduler().deadline(), None);
+}
+
+#[test]
+fn source_output_color_blob_failure_clears_old_tint_on_replacement_not_stale_queue() {
+    for ctm in [true, false] {
+        let mut f = OutputFixture::with_config(false, true, None, color_config(ctm, 5));
+        f.driver.set_color_transform(WARM);
+        f.enable();
+        f.flip(1, 1);
+        f.request();
+        f.draw_due(); // accepted frame 2 remains KMS-owned
+        f.request();
+        f.draw_due(); // frame 3 is only reserved, not issued
+        assert_eq!(f.driver.frames().queued_frame(), Some(3));
+        let issued = commits(&f.device).len();
+        f.device.fail_blob.set(true);
+        let changed = ColorTransform { green: 0.5, ..WARM };
+        f.driver.set_color_transform(changed);
+        assert!(f.driver.blends_color_transform());
+        assert_eq!(f.driver.frames().pending_frame(), Some(2));
+        assert_eq!(f.driver.frames().queued_frame(), None);
+        assert!(
+            f.driver
+                .events
+                .contains(&OutputFrameEvent::Discarded { frame: 3 })
+        );
+        f.flip(2, 2);
+        assert_eq!(commits(&f.device).len(), issued);
+        f.host.skip = true;
+        f.draw_due();
+        assert_eq!(f.host.color_requests.last().unwrap().0, changed);
+        let replacement = commits(&f.device).pop().unwrap();
+        assert_eq!(prop(&replacement.0, CRTC, GAMMA), Some(0));
+        assert_eq!(prop(&replacement.0, CRTC, CTM), ctm.then_some(0));
+        assert!(f.driver.token_for_frame(4).is_some());
+        f.flip(4, 4);
+        assert_eq!(f.driver.scheduler().deadline(), None);
+    }
 }
 
 #[test]
@@ -8861,6 +8949,7 @@ fn source_output_hdr_uses_native_effective_mode_and_retains_requested_sdr_tint()
 
 #[derive(Default)]
 struct RecordingNativeCursor {
+    immediate: Cell<bool>,
     next: Cell<u32>,
     sets: RefCell<Vec<(u32, lawn_toolkit::base::geometry::Point)>>,
     moves: RefCell<Vec<lawn_toolkit::base::geometry::Point>>,
@@ -8890,7 +8979,7 @@ impl lawn_compositor::backend::drm::drm_device_api::DrmCursorDevice for Recordin
         Size::new(8, 8)
     }
     fn cursor_waits_for_flips(&self) -> bool {
-        true
+        !self.immediate.get()
     }
     fn create_cursor_buffer(&self, size: Size) -> Option<Box<dyn DumbBufferStorage>> {
         let handle = self.next.get() + 1;

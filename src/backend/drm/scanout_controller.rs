@@ -161,6 +161,8 @@ fn gamma_blob(transform: ColorTransform, size: usize) -> Option<Vec<u8>> {
     }
     Some(data)
 }
+struct ColorBlobUnavailable;
+
 #[derive(Default)]
 struct ColorPipeline {
     transform: ColorTransform,
@@ -496,9 +498,31 @@ impl ScanoutController {
             && (props.id("CTM") != 0
                 || (props.id("GAMMA_LUT") != 0 && props.value("GAMMA_LUT_SIZE") > 1))
     }
+    /// KMS-only users have no shader replacement. Keep their previous
+    /// staged transform if the replacement blob cannot be prepared.
     pub fn set_color_transform(&mut self, transform: ColorTransform) -> bool {
+        self.stage_color_transform(transform).unwrap_or(false)
+    }
+    /// The compositor can paint the desired gains itself. Downgrade this
+    /// controller on an actual preparation failure, not merely an unchanged
+    /// setting. The previously *installed* blob remains kernel-owned until
+    /// the same real commit which scans out the replacement clears the KMS
+    /// color properties. A refused clear stays pending; never double-tint.
+    pub(super) fn stage_composited_output_color(&mut self, transform: ColorTransform) -> bool {
+        self.stage_color_transform(transform)
+            .unwrap_or_else(|ColorBlobUnavailable| {
+                self.color = ColorPipeline::default();
+                self.color_pending = true;
+                self.color_rejected = true;
+                true
+            })
+    }
+    fn stage_color_transform(
+        &mut self,
+        transform: ColorTransform,
+    ) -> Result<bool, ColorBlobUnavailable> {
         if transform == self.color.transform || !self.supports_color_transform() {
-            return false;
+            return Ok(false);
         }
         let mut color = ColorPipeline {
             transform,
@@ -507,29 +531,28 @@ impl ScanoutController {
         if !transform.is_identity() {
             let props = &self.config.crtc_properties;
             if props.id("CTM") != 0 {
-                let Some(blob) = self.importer.create_property_blob(&mut ctm_blob(transform))
-                else {
-                    return false;
-                };
-                color.ctm = Some(blob);
+                color.ctm = Some(
+                    self.importer
+                        .create_property_blob(&mut ctm_blob(transform))
+                        .ok_or(ColorBlobUnavailable)?,
+                );
             } else {
-                let Some(mut bytes) = usize::try_from(props.value("GAMMA_LUT_SIZE"))
+                let mut bytes = usize::try_from(props.value("GAMMA_LUT_SIZE"))
                     .ok()
                     .and_then(|size| gamma_blob(transform, size))
-                else {
-                    return false;
-                };
-                let Some(blob) = self.importer.create_property_blob(&mut bytes) else {
-                    return false;
-                };
-                color.gamma = Some(blob);
+                    .ok_or(ColorBlobUnavailable)?;
+                color.gamma = Some(
+                    self.importer
+                        .create_property_blob(&mut bytes)
+                        .ok_or(ColorBlobUnavailable)?,
+                );
             }
         }
         // PropertyBlob drops the previous controller reference; the kernel
         // keeps the currently installed blob alive until the next commit.
         self.color = color;
         self.color_pending = true;
-        true
+        Ok(true)
     }
     pub fn set_hardware_cursor(&mut self, owned: bool) {
         self.hardware_cursor = owned;

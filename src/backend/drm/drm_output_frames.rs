@@ -334,6 +334,8 @@ struct OutputCounters {
 /// later frame/route cannot substitute an unrelated acquire descriptor.
 struct FlipToken {
     cookie: u64,
+    neutral_color_retry: bool,
+    confirms_neutral_color: bool,
     acquires: Vec<Rc<SyncFence>>,
     topology_epoch: u64,
     clock_epoch: u64,
@@ -481,6 +483,7 @@ pub struct DrmOutputFrames {
     direct_scanout: bool,
     secure_scanout: bool,
     color_transform: ColorTransform,
+    cursor_awaits_neutral_crtc: bool,
     untinted_repaints: u32,
     hdr_metadata: Option<u32>,
     clear_inherited_hdr: bool,
@@ -565,6 +568,7 @@ impl DrmOutputFrames {
             direct_scanout: true,
             secure_scanout: false,
             color_transform: ColorTransform::default(),
+            cursor_awaits_neutral_crtc: false,
             untinted_repaints: 0,
             hdr_metadata: inherited_hdr_reset,
             clear_inherited_hdr: inherited_hdr_reset.is_some(),
@@ -1280,7 +1284,7 @@ impl DrmOutputFrames {
         self.controller
             .configuration_applied(Some(Size::new(i32::from(w), i32::from(h))));
         if was_hdr && !self.hdr_active() && may_issue() {
-            self.controller.set_color_transform(self.color_transform);
+            self.stage_output_color();
         }
         let buffer = item
             .buffer
@@ -1388,7 +1392,12 @@ impl DrmOutputFrames {
                 return;
             }
         }
-        self.cursor = cursor.map(|cursor| Rc::new(RefCell::new(cursor)));
+        self.cursor = cursor.map(|mut cursor| {
+            if self.cursor_awaits_neutral_crtc {
+                cursor.await_neutral_crtc();
+            }
+            Rc::new(RefCell::new(cursor))
+        });
         self.controller.set_hardware_cursor(self.cursor.is_some());
     }
     pub(crate) fn cursor_handle(&self) -> Option<Rc<RefCell<DrmCursor>>> {
@@ -1590,9 +1599,32 @@ impl DrmOutputFrames {
         if was_hdr && !self.hdr_active() {
             // The source's SDR output reconfiguration restores the current
             // desired transform on its scanout controller.
-            self.controller.set_color_transform(self.color_transform);
+            self.stage_output_color();
         }
         self.reconcile_vrr_admission();
+    }
+    fn await_neutral_cursor_color(&mut self) {
+        self.cursor_awaits_neutral_crtc = true;
+        if let Some(cursor) = &self.cursor {
+            cursor.borrow_mut().await_neutral_crtc();
+        }
+    }
+    fn stage_output_color(&mut self) -> bool {
+        let hardware = self.supports_color_transform();
+        let staged = self
+            .controller
+            .stage_composited_output_color(self.color_transform);
+        // Queued (not issued) pixels were prepared for KMS color. Do not
+        // attach them to a neutral CRTC after switching to composition.
+        // The already submitted flip and all its storage stay untouched.
+        if hardware && !self.supports_color_transform() {
+            self.await_neutral_cursor_color();
+            if let Some(stale) = self.frames.discard_queued() {
+                self.discard(stale);
+                self.scheduler.failed(stale);
+            }
+        }
+        staged
     }
     pub fn supports_color_transform(&self) -> bool {
         self.controller.supports_color_transform()
@@ -1612,7 +1644,7 @@ impl DrmOutputFrames {
         if self.hdr_active() {
             return;
         }
-        if self.controller.set_color_transform(transform) {
+        if self.stage_output_color() {
             if self.enabled && (self.session_active)() {
                 self.force_frame = true;
                 self.schedule_frame(Reason::Scene, false);
@@ -1796,6 +1828,9 @@ impl DrmOutputFrames {
         let mut fence = SyncFence::default();
         let incoming = self.incoming.clone();
         let ready = self.event_ready.clone();
+        let was_hardware_color = !self.color_transform.is_identity()
+            && !self.hdr_active()
+            && self.controller.supports_color_transform();
         let mut issued_at = None;
         let token = self.source.submit(
             self.controller.crtc_id(),
@@ -1853,6 +1888,10 @@ impl DrmOutputFrames {
             },
         );
         let (token, issued_at) = token.zip(issued_at)?;
+        let neutral_color_retry = was_hardware_color && self.blends_color_transform();
+        if neutral_color_retry {
+            self.await_neutral_cursor_color();
+        }
         self.counters.kms_commits = self.counters.kms_commits.saturating_add(1);
         if !modeset {
             self.counters.normal_commits = self.counters.normal_commits.saturating_add(1);
@@ -1867,6 +1906,10 @@ impl DrmOutputFrames {
             frame,
             FlipToken {
                 cookie: token,
+                neutral_color_retry,
+                // This accepted request cleared the properties or followed
+                // an accepted clear on this permanently downgraded CRTC.
+                confirms_neutral_color: self.cursor_awaits_neutral_crtc,
                 acquires: planes
                     .iter()
                     .filter_map(|plane| plane.acquire_fence.clone())
@@ -2407,6 +2450,25 @@ impl DrmOutputFrames {
         token: &FlipToken,
     ) {
         self.timeout_deadline = (!self.tokens.is_empty()).then(|| (self.now)() + self.flip_timeout);
+        // Only a cookie issued after the route switched can prove that
+        // applying shader gains to the independent cursor plane is safe.
+        // A failed clear, stale flip or older in-flight frame cannot.
+        if token.confirms_neutral_color
+            && self.cursor_awaits_neutral_crtc
+            && self.enabled
+            && (self.session_active)()
+            && self.accepts_frame_requests()
+        {
+            self.cursor_awaits_neutral_crtc = false;
+            let desired = if self.blends_color_transform() {
+                self.color_transform
+            } else {
+                ColorTransform::default()
+            };
+            if let Some(cursor) = &self.cursor {
+                cursor.borrow_mut().observe_neutral_crtc(desired);
+            }
+        }
         // Release deferred cursor only on a matching observed flip.
         if self.tokens.is_empty() {
             self.settle_cursor_flip();
@@ -2432,6 +2494,21 @@ impl DrmOutputFrames {
                 monotonic_ns: presented.map(|stamp| stamp.nanos() as u64),
             });
             self.events.push(OutputFrameEvent::Presented { frame });
+        }
+        // The accepted identity retry preserved the original prepared pixels
+        // and presentation cookie; it did not paint the requested tint. If
+        // nothing newer is already submitted, wake the *existing* scene
+        // after this actual flip even when all clients are idle. Exact token
+        // consumption makes this a single repair, not a periodic repaint.
+        if token.neutral_color_retry
+            && self.blends_color_transform()
+            && self.frames.pending_frame().is_none()
+            && self.enabled
+            && (self.session_active)()
+            && self.accepts_frame_requests()
+        {
+            self.force_frame = true;
+            self.schedule_frame(Reason::Scene, true);
         }
         self.reconcile_vrr_admission();
     }
