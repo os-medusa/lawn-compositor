@@ -13,6 +13,7 @@ use lawn_toolkit::base::{
 pub enum RendererBackend {
     #[default]
     Gles,
+    Vulkan,
 }
 
 #[derive(Clone, Debug)]
@@ -84,7 +85,12 @@ impl CompositorOptions {
             "",
             "",
         );
-        add("renderer", "Render backend: gles.", "backend", "gles");
+        add(
+            "renderer",
+            "Render backend: gles (default), vulkan (experimental; native requires exact DRM/driver support, no DRM uses offscreen qualification).",
+            "backend",
+            "gles",
+        );
         add(
             "backdrop-scratch-cache-mib",
             "Soft cap on historical backdrop scratch textures in MiB (0 disables).",
@@ -266,12 +272,8 @@ impl CompositorOptions {
         let no_drm = parser.is_set("no-drm");
         let renderer = match parser.value("renderer") {
             "gles" => RendererBackend::Gles,
-            "vulkan" => {
-                return invalid(
-                    "Vulkan renderer is available only in the vulkan development branch",
-                );
-            }
-            _ => return invalid("Invalid --renderer; expected gles"),
+            "vulkan" => RendererBackend::Vulkan,
+            _ => return invalid("Invalid --renderer; expected gles or vulkan"),
         };
         let Some(backdrop_scratch_cache_cap_mib) =
             to_number::<u64>(parser.value("backdrop-scratch-cache-mib"), 10)
@@ -321,8 +323,40 @@ impl CompositorOptions {
             log_rules: value("log-rules"),
         })
     }
-    /// Renderer selection is validated during argument parsing.
+    /// Admission before a compositor runtime, native seat or listener exists.
+    /// Native admission additionally requires the actual DRM-matched device,
+    /// modifier pool, reservation synchronization and a lit KMS route before ready.
+    /// Experimental Vulkan is never used for the privileged login session.
     pub fn validate_renderer(&self) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        if self.renderer != RendererBackend::Vulkan {
+            return Ok(());
+        }
+        if self.login {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Experimental Vulkan rendering cannot present a secure login screen",
+            ));
+        }
+        if !cfg!(feature = "vulkan") {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Vulkan renderer was not compiled; rebuild with --features vulkan",
+            ));
+        }
+        if !self.no_drm && !self.drm_device.is_empty() {
+            use std::os::unix::fs::FileTypeExt;
+            // An absent requested node is rejected before acquiring a seat or
+            // constructing any session. Real admission uses the seat-loaned fd.
+            if !std::fs::metadata(&self.drm_device)
+                .is_ok_and(|meta| meta.file_type().is_char_device())
+            {
+                return Err(Error::new(
+                    ErrorKind::NotFound,
+                    "Native Vulkan requested DRM device is unavailable",
+                ));
+            }
+        }
         Ok(())
     }
     pub fn demo_enabled(&self) -> bool {

@@ -129,6 +129,81 @@ impl<const N: usize> CompositedTarget for EglTarget<N> {
     }
 }
 
+#[cfg(feature = "vulkan")]
+mod vk_target {
+    use super::*;
+    use lawn_compositor::{
+        backend::drm::scene_output_host::{DrawCompletion, FrameFinish},
+        render::{
+            output_scheduler::monotonic_now, vulkan_device::VulkanDevice,
+            vulkan_image::VulkanTarget, vulkan_renderer::VulkanRenderer,
+        },
+    };
+    struct LocalVkStorage {
+        _target: Rc<VulkanTarget>,
+    }
+    impl CompositedFrameStorage for LocalVkStorage {}
+    pub(super) struct VkTarget {
+        pub device: Rc<VulkanDevice>,
+        pub recording: Option<Rc<VulkanTarget>>,
+        pub observed: Rc<Observation>,
+        pub samples: [(i32, i32); 2],
+    }
+    impl VkTarget {
+        fn complete(&mut self, renderer: &mut VulkanRenderer) -> FrameFinish {
+            let target = self
+                .recording
+                .take()
+                .expect("actual local recording target");
+            let final_token = renderer.state().output_context().frame;
+            let bitmap = renderer
+                .finish_frame_readback()
+                .expect("actual Vulkan fence and readback");
+            assert!(!target.busy());
+            assert!(!renderer.in_frame());
+            assert!(!renderer.frame_failed());
+            self.observed.final_tokens.borrow_mut().push(final_token);
+            let mut frames = self.observed.pixels.borrow_mut();
+            frames.push(self.samples.map(|(x, y)| bitmap.pixel(x, y)));
+            FrameFinish {
+                swapped: true,
+                buffer: Some(CompositedBuffer {
+                    primary: composed(55 + frames.len() as u32),
+                    storage: Box::new(LocalVkStorage { _target: target }),
+                }),
+                // Already proved actual local GPU completion, no invented SyncFD.
+                completion: DrawCompletion {
+                    drawn_at: Some(monotonic_now()),
+                    ..Default::default()
+                },
+            }
+        }
+    }
+    impl CompositedTarget<VulkanRenderer> for VkTarget {
+        fn begin(&mut self, renderer: &mut VulkanRenderer) -> bool {
+            assert!(Rc::ptr_eq(renderer.device(), &self.device));
+            // Never render into the storage retained by the recording KMS
+            // ledger. Separate local images, not a claimed native scanout pool.
+            let target = VulkanTarget::new(&self.device, SIZE).expect("real local Vk image");
+            let context = renderer.state().output_context().clone();
+            if !renderer.begin_frame(target.clone()) {
+                return false;
+            }
+            self.recording = Some(target);
+            self.observed.begins.set(self.observed.begins.get() + 1);
+            self.observed.contexts.borrow_mut().push(context);
+            true
+        }
+        fn finish(&mut self, renderer: &mut VulkanRenderer) -> (bool, Option<CompositedBuffer>) {
+            let frame = self.complete(renderer);
+            (frame.swapped, frame.buffer)
+        }
+        fn finish_with_completion(&mut self, renderer: &mut VulkanRenderer) -> FrameFinish {
+            self.complete(renderer)
+        }
+    }
+}
+
 fn shm(bgra: [u8; 4]) -> Rc<dyn SurfaceBuffer> {
     let mut file = std::fs::File::from(
         rustix::fs::memfd_create("lawn-stage2-shm", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
@@ -778,6 +853,21 @@ fn stage2_frame_plan_efficiency_actual_gles() {
     });
 }
 
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires actual software Vulkan ICD; KMS is recording only"]
+fn stage2_frame_plan_efficiency_actual_vulkan() {
+    use lawn_compositor::render::{vulkan_device::VulkanDevice, vulkan_renderer::VulkanRenderer};
+    let device = VulkanDevice::open_offscreen().expect("actual software Vk device");
+    let renderer = Rc::new(RefCell::new(VulkanRenderer::new(device.clone()).unwrap()));
+    workload("vulkan", renderer, |observed| vk_target::VkTarget {
+        device: device.clone(),
+        recording: None,
+        observed,
+        samples: [(6, 5), (7, 6)],
+    });
+}
+
 /// Actual recording target and common SceneOutputHost with a nonzero
 /// logical origin, quarter-turn transform and offset native content.
 /// Reject one real composition KMS attempt: the source prepared retry must
@@ -936,6 +1026,21 @@ fn stage2_common_context_rotated_retry_actual_gles() {
         target: Rc::new(RefCell::new(
             EglRenderTarget::create_pbuffer(&context, SIZE).unwrap(),
         )),
+        observed,
+        samples: [(12, 28), (25, 20)],
+    });
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires actual software Vulkan ICD; KMS is recording only"]
+fn stage2_common_context_rotated_retry_actual_vulkan() {
+    use lawn_compositor::render::{vulkan_device::VulkanDevice, vulkan_renderer::VulkanRenderer};
+    let device = VulkanDevice::open_offscreen().expect("actual software Vk device");
+    let renderer = Rc::new(RefCell::new(VulkanRenderer::new(device.clone()).unwrap()));
+    projection_retry_workload(renderer, |observed| vk_target::VkTarget {
+        device: device.clone(),
+        recording: None,
         observed,
         samples: [(12, 28), (25, 20)],
     });

@@ -7,6 +7,10 @@ set -euo pipefail
 [[ $# = 1 || $# = 2 ]]
 case "${2:-gles}" in
     gles) exec_line='Exec=/usr/bin/lawn-session' ;;
+    vulkan)
+        exec_line='Exec=/usr/bin/lawn-session --renderer=vulkan'
+        grep -Fx 'Name=Lawn (Vulkan)' "$1"
+        ;;
     *) exit 2 ;;
 esac
 grep -Fx 'DesktopNames=Lawn;Cutefish;' "$1"

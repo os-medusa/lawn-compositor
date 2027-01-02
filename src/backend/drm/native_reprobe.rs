@@ -119,6 +119,8 @@ pub(crate) enum ReprobeRetirementFailure {
     /// The irreversible phase started. Earlier physical retirements stay true;
     /// rejected or untouched owners retain their existing storage claims.
     RetirementStarted,
+    /// A concrete retirement operation failed after entering the irreversible phase.
+    RetirementError(io::ErrorKind),
 }
 
 impl StagedNativeReprobe {
@@ -141,15 +143,17 @@ impl StagedNativeReprobe {
             return Err(ReprobeRetirementFailure::BeforeRetirement);
         }
         for (head, retirement) in &self.surviving {
-            if !exact_current()
-                || !matches!(
-                    head.output
-                        .runtime
-                        .retire_for_reprobe(retirement.connector_exists, retirement.keep_route,),
-                    Ok(true)
-                )
-            {
+            if !exact_current() {
                 return Err(ReprobeRetirementFailure::RetirementStarted);
+            }
+            match head
+                .output
+                .runtime
+                .retire_for_reprobe(retirement.connector_exists, retirement.keep_route)
+            {
+                Ok(true) => (),
+                Ok(false) => return Err(ReprobeRetirementFailure::RetirementStarted),
+                Err(error) => return Err(ReprobeRetirementFailure::RetirementError(error.kind())),
             }
         }
         if !exact_current() {

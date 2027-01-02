@@ -7,7 +7,8 @@ import select
 import subprocess
 import tempfile
 
-NOT_COMPILED = "Vulkan renderer is available only in the vulkan development branch"
+NOT_COMPILED = "Vulkan renderer was not compiled; rebuild with --features vulkan"
+DEVICE_UNAVAILABLE = "Native Vulkan requested DRM device is unavailable"
 NO_RUNTIME_DIR = "the display manager must supply XDG_RUNTIME_DIR"
 
 
@@ -47,7 +48,7 @@ def verify(root, profile):
                 ready = os.read(read_fd, 2) if select.select([read_fd], [], [], 0)[0] else b""
             finally:
                 os.close(read_fd)
-            expected = NOT_COMPILED
+            expected = DEVICE_UNAVAILABLE if profile == "vulkan" else NOT_COMPILED
             log = result.stdout + result.stderr
             if result.returncode == 0 or ready or list(runtime.glob("lawn-profile-check*")) or expected not in log:
                 raise RuntimeError(f"Wrong compositor profile or unexpected session start: {log[-2000:]}")
@@ -58,8 +59,8 @@ def verify(root, profile):
         del env["XDG_RUNTIME_DIR"]
         launcher = root / "usr/bin/lawn-session"
         reject(launcher, ["--renderer=vulkan"], env,
-               NOT_COMPILED)
-        # GLES is the only supported renderer.
+               NO_RUNTIME_DIR if profile == "vulkan" else NOT_COMPILED)
+        # GLES is available in both profiles and remains the default.
         reject(launcher, [], env, NO_RUNTIME_DIR)
         reject(launcher, ["--renderer=gles"], env, NO_RUNTIME_DIR)
 
@@ -67,7 +68,7 @@ def verify(root, profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package_root", type=Path)
-    parser.add_argument("profile", choices=("gles",))
+    parser.add_argument("profile", choices=("gles", "vulkan"))
     args = parser.parse_args()
     verify(args.package_root.resolve(), args.profile)
 

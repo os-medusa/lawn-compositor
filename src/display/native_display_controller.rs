@@ -13,7 +13,7 @@ use super::{
     },
     display_types::{
         AppliedConfiguration, ConfigurationResult, DisplayCapability, DisplayError,
-        DisplayErrorCode, DisplayId, HardwareSnapshot,
+        DisplayErrorCode, DisplayId,
     },
     hdr_state::{HdrOutputState, HdrRequestResult},
     native_exact_configuration::{
@@ -764,6 +764,31 @@ impl NativeDisplayController {
         });
     }
 
+    /// Native Vulkan has one exact DRM/renderer ownership domain. A current,
+    /// non-retryable reprobe failure cannot leave that owner accepting new
+    /// frames or report the old route as ready. Borrowed/stale configurations
+    /// remain ordinary retries; the GLES policy is unchanged.
+    fn terminal_native_reprobe(&self, epoch: u64, error: &io::Error) -> bool {
+        if !self.backend.backend.renderer.is_vulkan()
+            || self.backend.runtime.is_stopped()
+            || !self.backend.backend.session.is_active()
+            || self.backend.runtime.topology_epoch() != epoch
+            || error.kind() == io::ErrorKind::WouldBlock
+        {
+            return false;
+        }
+        let reason = format!("Native Vulkan reprobe cannot continue: {error}");
+        // No policy/driver/host borrow is held. Revoke the seat and use the
+        // existing native output disable/retirement path before ending the
+        // shared device lifetime; unproved storage stays quarantined.
+        self.backend.runtime.stop();
+        self.backend.backend.renderer.fail_native_topology(&reason);
+        crate::core::logging::cf_drm().log(crate::core::logging::LogLevel::Critical, |log| {
+            log.append(&reason);
+        });
+        self.backend.backend.event_loop().quit(1);
+        true
+    }
     /// Source current-device reprobe, invoked by the source topology
     /// coordinator after any pending native configuration completes. All
     /// replacement EGL/GBM targets and callback owners are prepared before
@@ -779,10 +804,12 @@ impl NativeDisplayController {
             return None;
         }
         let mut policy = self.policy.try_borrow_mut().ok()?;
+        let epoch = self.backend.runtime.topology_epoch();
         let refresh = match self.backend.backend.plan_secondary_refresh() {
             Ok(refresh) => refresh,
-            Err(_) => {
+            Err(error) => {
                 drop(policy);
+                self.terminal_native_reprobe(epoch, &error);
                 return None;
             }
         };
@@ -832,13 +859,14 @@ impl NativeDisplayController {
                     },
                 );
                 drop(policy);
-                if removed_any {
+                if !self.terminal_native_reprobe(epoch, &error) && removed_any {
                     self.manager.clear_applied(hardware.topology_generation);
                 }
                 return None;
             }
         };
         let identity = self.identity.borrow().clone();
+        let prepared_epoch = prepared.epoch;
         let staged = match prepared.stage(&old, removed_head, identity, |heads, identity| {
             self.backend.bind_reprobe_heads(
                 heads,
@@ -849,9 +877,9 @@ impl NativeDisplayController {
             )
         }) {
             Ok(staged) => staged,
-            Err(_) => {
+            Err(error) => {
                 drop(policy);
-                if removed_any {
+                if !self.terminal_native_reprobe(prepared_epoch, &error) && removed_any {
                     self.manager.clear_applied(hardware.topology_generation);
                 }
                 return None;
@@ -869,7 +897,12 @@ impl NativeDisplayController {
                 // even if later KMS work was rejected. Hold unproven owners and
                 // never advertise the stale physical layout as applied.
                 drop(policy);
-                if removed_any || failure == ReprobeRetirementFailure::RetirementStarted {
+                if let ReprobeRetirementFailure::RetirementError(kind) = failure
+                    && kind != io::ErrorKind::NotConnected
+                {
+                    self.terminal_native_reprobe(prepared_epoch, &io::Error::from(kind));
+                }
+                if removed_any || failure != ReprobeRetirementFailure::BeforeRetirement {
                     self.manager.clear_applied(hardware.topology_generation);
                 }
                 return None;

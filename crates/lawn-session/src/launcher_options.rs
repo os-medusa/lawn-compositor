@@ -16,11 +16,13 @@ use std::{
 enum SessionRenderer {
     #[default]
     Gles,
+    Vulkan,
 }
 impl SessionRenderer {
     fn argument(self) -> &'static str {
         match self {
             Self::Gles => "--renderer=gles",
+            Self::Vulkan => "--renderer=vulkan",
         }
     }
 }
@@ -97,12 +99,8 @@ pub fn parse_launcher_args(args: impl IntoIterator<Item = OsString>) -> io::Resu
             "--renderer" if renderer.is_none() => {
                 renderer = Some(match value {
                     "gles" => SessionRenderer::Gles,
-                    "vulkan" => {
-                        return Err(invalid_option(
-                            "Vulkan renderer is available only in the vulkan development branch",
-                        ));
-                    }
-                    _ => return Err(invalid_option("renderer must be gles")),
+                    "vulkan" => SessionRenderer::Vulkan,
+                    _ => return Err(invalid_option("renderer must be gles or vulkan")),
                 });
             }
             "--drm-device" if drm_device.is_none() => {
@@ -151,6 +149,12 @@ impl SessionOptions {
     }
 
     pub fn validate_renderer(&self) -> io::Result<()> {
+        if self.renderer == SessionRenderer::Vulkan && !cfg!(feature = "vulkan") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Vulkan renderer was not compiled; rebuild with --features vulkan",
+            ));
+        }
         Ok(())
     }
 
@@ -242,7 +246,14 @@ mod tests {
     #[test]
     fn compiled_renderer_gate_preserves_gles_and_rejects_deferred_backend() {
         assert!(SessionOptions::default().validate_renderer().is_ok());
-        assert!(parse(&["--renderer=vulkan"]).is_err());
+        let LauncherAction::Launch(options) = parse(&["--renderer=vulkan"]).unwrap() else {
+            panic!("expected launch");
+        };
+        assert_eq!(
+            options.validate_renderer().is_ok(),
+            cfg!(feature = "vulkan")
+        );
+        assert_eq!(options.arguments(), [OsString::from("--renderer=vulkan")]);
     }
 
     #[test]

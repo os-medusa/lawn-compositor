@@ -29,6 +29,10 @@ BASE_NOTICES = {
     "LICENSE.gbm", "LICENSE.gpui-fast-linux", "LICENSE.lawn-launcher", "LICENSE.smithay",
     "LICENSE.sommelier", "LICENSE.wayland-rs",
 }
+VULKAN_NOTICES = {
+    "LICENSE.ash-MIT", "LICENSE.ash-APACHE",
+    "LICENSE.scopeguard-MIT", "LICENSE.scopeguard-APACHE",
+}
 LEDGER = "usr/share/lawn-compositor/package-files.sha256"
 
 
@@ -67,7 +71,7 @@ def parse_ledger(text):
 
 
 def verify_stage(root, renderer):
-    require(renderer == "gles", "invalid renderer profile")
+    require(renderer in ("gles", "vulkan"), "invalid renderer profile")
     for name in EXECUTABLES:
         path = root / name
         mode = path.lstat().st_mode
@@ -79,7 +83,7 @@ def verify_stage(root, renderer):
         path = root / name
         require(path.is_symlink() and os.readlink(path) == target,
                 f"missing or incorrect compatibility command link: {name}")
-    expected = BASE_NOTICES
+    expected = BASE_NOTICES | (VULKAN_NOTICES if renderer == "vulkan" else set())
     actual = {p.name for p in (root / LICENSE_DIR).glob("LICENSE*")}
     require(actual == expected, "incorrect exact renderer license inventory")
     for name, digest in base_notice_hashes().items():
@@ -88,6 +92,10 @@ def verify_stage(root, renderer):
         require(stat.S_ISREG(mode) and stat.S_IMODE(mode) == 0o644
                 and hashlib.sha256(path.read_bytes()).hexdigest() == digest,
                 f"missing/mutated base notice: {name}")
+    for name in expected - BASE_NOTICES:
+        mode = (root / LICENSE_DIR / name).lstat().st_mode
+        require(stat.S_ISREG(mode) and stat.S_IMODE(mode) == 0o644,
+                f"invalid optional notice: {name}")
     # The existing sha256sum invocation validates bytes. Also require exact
     # ledger coverage (no missing compatibility binary or unlisted files).
     ledger = root / LEDGER
@@ -177,22 +185,27 @@ class Tests(unittest.TestCase):
                 verify_stage(root, "gles")
             (root / LICENSE_DIR / "LICENSE.gpui-fast-linux").write_bytes(
                 (ROOT / "LICENSE.gpui-fast-linux").read_bytes())
-            obsolete = root / LICENSE_DIR / "LICENSE.ash-MIT"
-            obsolete.write_text("obsolete renderer notice")
-            obsolete.chmod(0o644)
+            for name in VULKAN_NOTICES:
+                (root / LICENSE_DIR / name).write_bytes(b"optional metadata test only")
+                (root / LICENSE_DIR / name).chmod(0o644)
             with self.assertRaises(ValueError):
                 verify_stage(root, "gles")
-            obsolete.unlink()
+            ledger = root / LEDGER
+            for name in VULKAN_NOTICES:
+                target = root / LICENSE_DIR / name
+                with ledger.open("a") as file:
+                    file.write(f"{hashlib.sha256(target.read_bytes()).hexdigest()}  ./{target.relative_to(root)}\n")
+            verify_stage(root, "vulkan")
             (root / "usr/unlisted").write_text("extra")
             with self.assertRaises(ValueError):
-                verify_stage(root, "gles")
+                verify_stage(root, "vulkan")
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         unittest.main(argv=[sys.argv[0]])
     if len(sys.argv) != 3:
-        sys.exit("usage: package_metadata.py STAGE gles | --self-test")
+        sys.exit("usage: package_metadata.py STAGE GLES|VULKAN | --self-test")
     try:
         verify_stage(Path(sys.argv[1]).resolve(), sys.argv[2])
     except (OSError, ValueError) as error:

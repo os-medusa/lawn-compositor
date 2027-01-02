@@ -108,6 +108,17 @@ impl AnimationLandingTexture {
             accepted: Rc::new(Cell::new(Some(true))),
         }
     }
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn pending(texture: Box<dyn Texture>) -> (Self, Rc<Cell<Option<bool>>>) {
+        let accepted = Rc::new(Cell::new(None));
+        (
+            Self {
+                texture,
+                accepted: accepted.clone(),
+            },
+            accepted,
+        )
+    }
     pub fn texture_if_ready(&self, renderer: &dyn Renderer) -> Option<&dyn Texture> {
         let issuing_frame_only = match self.accepted.get() {
             Some(false) => return None,

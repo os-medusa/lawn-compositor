@@ -185,6 +185,17 @@ impl SessionController {
     fn ordinary_seat_active(&self) -> bool {
         self.state() == SessionState::Active && self.seat_active() && !self.is_sleeping()
     }
+    /// A terminal native render owner may fail inside a borrowed Wayland
+    /// import, scene paint or KMS configuration. Revoke the effective seat
+    /// and authentication/capture/shell epoch synchronously without invoking
+    /// observers that could reenter those owners. The deferred normal
+    /// shutdown changes the raw seat edge and notifies existing observers.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn withdraw_terminal_renderer_authority(&self) {
+        if !self.terminal_renderer_withdrawn.replace(true) {
+            self.advance_transition_epoch();
+        }
+    }
     /// Narrow external Dock/Panel protocol admission. A supervised process
     /// may retain its connection for empty/revoked snapshots, but no
     /// application metadata or controls may cross sleep, VT or lock edges.

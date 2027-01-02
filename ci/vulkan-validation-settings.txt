@@ -1,0 +1,6 @@
+# Test-only independent Khronos logger, even when tracing is absent.
+khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG
+khronos_validation.report_flags = error
+khronos_validation.log_filename = stdout
+khronos_validation.validate_sync = true
+khronos_validation.enable_message_limit = false

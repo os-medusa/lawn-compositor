@@ -15,6 +15,9 @@ path = "src/main.rs"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
+[features]
+vulkan = []
+
 [dependencies]
 # Use the exact existing Toolkit Value parser, without optional UI or bus features.
 lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", branch = "main", default-features = false }

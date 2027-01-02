@@ -632,12 +632,12 @@ fn main() -> ExitCode {
         Ok(LauncherAction::Help) => {
             println!("lawn-session — display-manager entry for the native Lawn Wayland desktop");
             println!(
-                "Usage: lawn-session [--renderer=gles] [--drm-device=/dev/dri/cardN] [--vrr-output=<persistent-display-key>]..."
+                "Usage: lawn-session [--renderer=gles|vulkan] [--drm-device=/dev/dri/cardN] [--vrr-output=<persistent-display-key>]..."
             );
             println!(
                 "Fixed refresh is the default; --vrr-output is repeatable and experimental for selected physical monitors."
             );
-            println!("EGL/GLES is the native renderer.");
+            println!("EGL/GLES is the default. Vulkan is experimental and opt-in.");
             ExitCode::SUCCESS
         }
         Ok(LauncherAction::Launch(options)) => match launch(options) {

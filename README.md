@@ -116,11 +116,7 @@ pass is not evidence about physical presentation, power use or display quality.
 
 ## Renderer policy
 
-The main branch is EGL/OpenGL ES only. The experimental Vulkan backend, its
-session entry, dependencies, shaders and dedicated qualification workflows are
-preserved in the [vulkan development branch](https://github.com/os-medusa/lawn-compositor/tree/vulkan).
-Shared DRM/KMS, Wayland, damage tracking and output scheduling remain in main.
-Historical port documents may describe the deferred Vulkan implementation.
+This development branch restores the experimental Vulkan implementation on the latest main, with the native session and shared DRM/KMS ownership preserved. EGL/GLES remains the default. Build the opt-in profile with `cargo build --workspace --features vulkan`. Physical qualification of the updated branch is separate. The restored Vulkan qualification scripts and fixtures are retained for reference; their historical test inventory and target names must be requalified before enabling a new CI workflow.
 
 ## Experimental no-DRM entry point
 

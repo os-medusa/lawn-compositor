@@ -18,6 +18,8 @@ usr/share/licenses/lawn-compositor/LICENSE*	Repository LICENSE*	staged-data	GPL-
 usr/share/licenses/lawn-compositor/*.xml (vendored protocols)	Repository protocols/*.xml	staged-data	All exact vendored source notices including wlr-layer-shell and wlr-data-control
 usr/share/licenses/lawn-compositor/xwayland-shell-v1.xml	Locked crate wayland-protocols 0.32.8/staging	xwayland-source	Exact protocol XML/license used by Rust scanner
 usr/share/wayland-sessions/lawn.desktop	Packaging/lawn.desktop	staged-data	Separate native Wayland session; default GLES and no overriding existing Cutefish session
+usr/share/wayland-sessions/lawn-vulkan.desktop	Packaging/lawn-vulkan.desktop	conditional-vulkan	Only Vulkan-compiled profile; explicit --renderer=vulkan experimental SDR; ordinary Lawn stays GLES
+usr/share/licenses/lawn-compositor/LICENSE.{ash,scopeguard}-{MIT,APACHE}	Locked official crate archives	conditional-vulkan	Only Vulkan-compiled profile: four exact original license texts, verified pinned archives and notice hashes
 usr/share/lawn-compositor/{reference-assets.tsv,install-manifest.tsv,package-files.sha256}	Packaging stage provenance	staged-data	Audit every source asset and staged regular file
 usr/bin/cutefish-{services,appruntime,polkit-agent}	Cutefish core	external	Optional compatible session daemons; no fake service binaries
 usr/libexec/xdg-desktop-portal-cutefish	External portal service owner	external	Compatible trusted executable path/permissions and real isolated capture lifecycle

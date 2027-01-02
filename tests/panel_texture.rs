@@ -845,6 +845,260 @@ fn actual_embedded_panel_early_latch_hide_remap_and_retirement() {
     dispatcher.read(|tree| assert!(tree.surface(surface).is_none()));
 }
 
+/// A native output's producer callback is the same source WindowRenderer
+/// pass on Vulkan and EGL. Use actual Toolkit windows and their retained
+/// Frame API with the real opt-in Vulkan offscreen renderer; no DRM device
+/// or synthetic renderer is needed.
+#[cfg(feature = "vulkan")]
+#[test]
+fn actual_vulkan_native_panel_callbacks_share_source_pass_and_textures() {
+    use lawn_compositor::{
+        backend::drm::scene_output_host::SceneDrawCallbacks,
+        compositor::fence_watch::SurfaceDispatcher,
+        core::main_loop::MainLoop,
+        input::seat::Seat,
+        render::{
+            vulkan_device::VulkanDevice, vulkan_image::VulkanTarget,
+            vulkan_renderer::VulkanRenderer,
+        },
+        scene::scene::Scene,
+        shell::{
+            panel_runtime::{BatchHooks, ShellPanelRuntime},
+            shell_window_surface::ShellWindowSurface,
+            window_renderer::ShellWindowId,
+        },
+        wm::{types::WindowRole, window_manager::WindowManager},
+    };
+    use lawn_toolkit::ui::theme::Theme;
+    use std::cell::Cell;
+
+    let size = Size::new(10, 2);
+    let viewport = Rect::from(size);
+    let bounds = [Rect::new(0, 0, 2, 2), Rect::new(5, 0, 2, 2)];
+    let ids = [ShellWindowId::new(1), ShellWindowId::new(2)];
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(size);
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(Seat::new()),
+    );
+    let starts = Rc::new(Cell::new(0));
+    let ends = Rc::new(Cell::new(0));
+    let runtime = ShellPanelRuntime::new(
+        dispatcher.clone(),
+        Rc::new(Theme::light),
+        BatchHooks {
+            begin: Rc::new({
+                let starts = starts.clone();
+                move || starts.set(starts.get() + 1)
+            }),
+            end: Rc::new({
+                let ends = ends.clone();
+                move || ends.set(ends.get() + 1)
+            }),
+        },
+    );
+    // Two mirror destinations share one logical viewport/renderer owner.
+    let mut first_output = SceneDrawCallbacks::<VulkanRenderer>::default();
+    let mut second_output = SceneDrawCallbacks::<VulkanRenderer>::default();
+    runtime.attach_callbacks(&mut first_output);
+    runtime.attach_callbacks(&mut second_output);
+    let device = VulkanDevice::open_offscreen().expect("real Vulkan 1.3 ICD");
+    let target = VulkanTarget::new(&device, size).unwrap();
+    let mut renderer = VulkanRenderer::new(device).unwrap();
+    renderer.set_output_context(OutputRenderContext {
+        logical_viewport: viewport,
+        native_content_rect: viewport,
+        native_target_size: size,
+        ..Default::default()
+    });
+    let windows = dispatcher
+        .mutate(|tree| {
+            manager.set_output_bounds(tree, viewport);
+            [0, 1].map(|i| {
+                let mut window = ShellWindowSurface::new(
+                    tree,
+                    dispatcher.clone(),
+                    manager.clone(),
+                    ids[i].get(),
+                    WindowRole::Osd,
+                )
+                .unwrap();
+                window.set_geometry(tree, bounds[i]);
+                window.embedded_window().borrow_mut().set_has_content(true);
+                window.show(tree);
+                Rc::new(RefCell::new(window))
+            })
+        })
+        .unwrap();
+    let surfaces = windows.each_ref().map(|window| window.borrow().surface());
+    let colors = [
+        Rc::new(Cell::new([255, 0, 0, 255])),
+        Rc::new(Cell::new([0, 0, 255, 255])),
+    ];
+    let renders = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+    let releases = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+    for i in 0..2 {
+        assert!(runtime.register(
+            ids[i],
+            &windows[i],
+            Box::new(EmbeddedFixtureBackend {
+                embedded: windows[i].borrow().embedded_window().clone(),
+                frame: Frame::default(),
+                color: colors[i].clone(),
+                renders: renders[i].clone(),
+                releases: releases[i].clone(),
+                hook: None,
+            })
+        ));
+    }
+    let pending_first = first_output.producer_pending.as_ref().unwrap();
+    let pending_second = second_output.producer_pending.as_ref().unwrap();
+    assert!(pending_first(bounds[0]));
+    assert!(pending_second(bounds[1]));
+
+    let mut paint = |callbacks: &SceneDrawCallbacks<VulkanRenderer>, first_frame: bool| {
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.state_mut().frame_time = if first_frame { 1. } else { 2. };
+        renderer.clear(Color {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        });
+        let textures = dispatcher
+            .mutate(|tree| {
+                callbacks.produce_content.as_ref().unwrap()(tree, &mut renderer);
+                [0, 1].map(|i| {
+                    let buffer = tree.surface(surfaces[i]).unwrap().buffer().unwrap();
+                    let texture = buffer.shared_texture().unwrap();
+                    // Install the real producer texture through the source
+                    // Surface's update path. The untouched second window
+                    // keeps its existing scene texture on the refresh.
+                    assert_eq!(
+                        tree.update_surface_texture(surfaces[i], &mut renderer),
+                        first_frame || i == 0
+                    );
+                    assert!(renderer.can_reuse_texture(texture.as_ref()));
+                    renderer.draw_texture(texture.as_ref(), bounds[i], 1.);
+                    (buffer, texture)
+                })
+            })
+            .unwrap();
+        let image = renderer.finish_frame_readback().unwrap();
+        assert_eq!(
+            image.pixel(1, 1),
+            if first_frame { 0xffff0000 } else { 0xff00ff00 }
+        );
+        assert_eq!(image.pixel(6, 1), 0xff0000ff);
+        assert_eq!(image.pixel(3, 1), 0xff000000);
+        textures
+    };
+
+    // The first mirror destination asks for the shared logical viewport;
+    // both source windows intersect it and are produced in one batch.
+    let initial = paint(&first_output, true);
+    assert_eq!((starts.get(), ends.get()), (1, 1));
+    assert_eq!((renders[0].get(), renders[1].get()), (1, 1));
+    assert!(!pending_second(viewport));
+
+    // The other mirror destination can service this same logical viewport.
+    // A new frame refreshes native pixel storage without replacing the panel buffer or
+    // texture wrapper, and does not re-render the unaffected window.
+    colors[0].set([0, 255, 0, 255]);
+    windows[0]
+        .borrow()
+        .embedded_window()
+        .borrow_mut()
+        .invalidate_full();
+    assert!(pending_first(bounds[0]));
+    assert!(!pending_second(bounds[1]));
+    let refreshed = paint(&second_output, false);
+    assert_eq!((starts.get(), ends.get()), (2, 2));
+    assert_eq!((renders[0].get(), renders[1].get()), (2, 1));
+    for i in 0..2 {
+        assert!(Rc::ptr_eq(&initial[i].0, &refreshed[i].0));
+        assert!(Rc::ptr_eq(&initial[i].1, &refreshed[i].1));
+    }
+    assert!(!pending_first(viewport));
+    drop(paint);
+
+    // Now select disjoint logical output viewports on the exact same
+    // native Vulkan renderer. The first output must not execute the other
+    // producer, and the second still uses its original shared texture.
+    let left = Rect::new(0, 0, 5, 2);
+    let right = Rect::new(5, 0, 5, 2);
+    colors[0].set([255, 0, 255, 255]);
+    colors[1].set([255, 255, 0, 255]);
+    for window in &windows {
+        window
+            .borrow()
+            .embedded_window()
+            .borrow_mut()
+            .invalidate_full();
+    }
+    assert!(pending_first(left) && pending_second(right));
+    let mut local = |callbacks: &SceneDrawCallbacks<VulkanRenderer>, viewport: Rect, time: f64| {
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: viewport,
+            native_content_rect: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        });
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.state_mut().frame_time = time;
+        renderer.clear(Color::default());
+        dispatcher
+            .mutate(|tree| callbacks.produce_content.as_ref().unwrap()(tree, &mut renderer))
+            .unwrap();
+        renderer.finish_frame_readback().unwrap();
+    };
+    local(&first_output, left, 3.);
+    assert_eq!((renders[0].get(), renders[1].get()), (3, 1));
+    assert!(!pending_first(left) && pending_second(right));
+    local(&first_output, left, 4.);
+    assert_eq!((starts.get(), ends.get()), (3, 3));
+    local(&second_output, right, 5.);
+    assert_eq!((renders[0].get(), renders[1].get()), (3, 2));
+    assert_eq!((starts.get(), ends.get()), (4, 4));
+    assert!(!pending_first(left) && !pending_second(right));
+    drop(local);
+    renderer.set_output_context(OutputRenderContext {
+        logical_viewport: viewport,
+        native_content_rect: viewport,
+        native_target_size: size,
+        ..Default::default()
+    });
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(Color::default());
+    dispatcher
+        .mutate(|tree| {
+            for i in 0..2 {
+                let buffer = tree.surface(surfaces[i]).unwrap().buffer().unwrap();
+                let texture = buffer.shared_texture().unwrap();
+                assert!(Rc::ptr_eq(&initial[i].0, &buffer));
+                assert!(Rc::ptr_eq(&initial[i].1, &texture));
+                assert!(tree.update_surface_texture(surfaces[i], &mut renderer));
+                renderer.draw_texture(texture.as_ref(), bounds[i], 1.);
+            }
+        })
+        .unwrap();
+    let image = renderer.finish_frame_readback().unwrap();
+    assert_eq!(image.pixel(1, 1), 0xffff00ff);
+    assert_eq!(image.pixel(6, 1), 0xffffff00);
+    drop(windows);
+    assert_eq!((releases[0].get(), releases[1].get()), (1, 1));
+    dispatcher.read(|tree| {
+        assert!(surfaces.iter().all(|&id| tree.surface(id).is_none()));
+    });
+    drop(runtime);
+    assert!(!pending_second(viewport), "weak output callback retired");
+}
+
 #[test]
 fn actual_source_panel_demand_follows_real_output_geometry_scale_and_hide() {
     use lawn_compositor::{

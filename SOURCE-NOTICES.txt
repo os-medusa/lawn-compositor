@@ -785,3 +785,15 @@ tests/desk_switch.rs : 1,2
 // Use of this source code is governed by the BSD-style LICENSE file.
 Paths (original nonblank line numbers):
 tests/hdr_color_pipeline.rs : 1
+
+--- Original notices restored from the Vulkan branch 73e9efca5c7c5e03713f748aff877572d89b0d2a ---
+// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+Paths (original nonblank line numbers):
+src/backend/drm/vulkan_native_outputs.rs : 1,2
+src/backend/headless/vulkan_headless.rs : 1,2
+src/render/vulkan_device.rs : 1,2
+src/render/vulkan_image.rs : 1,2
+src/render/vulkan_pipeline.rs : 1,2
+src/render/vulkan_renderer.rs : 1,2
+tests/vulkan_renderer.rs : 1,2
