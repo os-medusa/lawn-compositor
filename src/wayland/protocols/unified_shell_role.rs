@@ -1,6 +1,6 @@
 //! Typed passive lifecycle on the existing native session/root owner.
-//! This module does not register a global, start a host, or authorize any
-//! service child. The manager is deliberately unavailable until the complete
+//! This module does not register a global or start a host. Only the accepted
+//! Panel appearance child is implemented. The manager stays unavailable until the complete
 //! host and operation lifecycle is ready.
 
 pub mod protocol {
@@ -272,26 +272,37 @@ impl Dispatch<manager::LawnShellRoleManagerV1, ()> for ProtocolState {
     }
 }
 
-// No child constructor has an operation owner in this slice. Posting a
+// Unimplemented child constructors must not create a service. Posting a
 // terminal protocol error on the parent consumes an unsupported new_id
 // without ever dispatching or creating an existing service child. The
 // pinned wayland-backend accepts no object data after protocol error in
 // both its Rust and libwayland server backends.
 impl Dispatch<panel::LawnPanelRoleV1, ()> for ProtocolState {
     fn request(
-        _: &mut Self,
-        _: &Client,
+        state: &mut Self,
+        client: &Client,
         resource: &panel::LawnPanelRoleV1,
         request: panel::Request,
         _: &(),
         _: &DisplayHandle,
-        _: &mut DataInit<'_, Self>,
+        init: &mut DataInit<'_, Self>,
     ) {
         match request {
             panel::Request::Destroy => {}
-            panel::Request::GetGlobalMenu { .. }
-            | panel::Request::GetAppearance { .. }
-            | panel::Request::GetStatusHost { .. } => {
+            panel::Request::GetAppearance { id } => {
+                let bound = state
+                    .panel_appearance
+                    .upgrade()
+                    .zip(state.panel_appearance_role(&resource.id()))
+                    .is_some_and(|(runtime, role)| runtime.bind_role(client, &role, id, init));
+                if !bound {
+                    resource.post_error(
+                        0u32,
+                        "Panel appearance requires a current mapped Panel role",
+                    );
+                }
+            }
+            panel::Request::GetGlobalMenu { .. } | panel::Request::GetStatusHost { .. } => {
                 resource.post_error(0u32, "unavailable passive Shell service");
             }
         }

@@ -1,6 +1,9 @@
-//! Read-only appearance for the exact supervised Panel connection. Complete
+//! Read-only appearance for the supervised Panel or an exact scoped Panel child. Complete
 //! replacement snapshots make output teardown and lock transitions atomic.
-use super::ProtocolState;
+use super::{
+    ProtocolState,
+    layer_shell::{LayerGeometryObservation, LayerGeometrySample, PassiveShellAssociation},
+};
 use crate::{
     core::wallpaper_runtime::WallpaperRuntime,
     session::session_controller::SessionController,
@@ -10,15 +13,16 @@ use crate::{
         server::Server,
     },
 };
-use lawn_toolkit::base::signal::Subscription;
+use lawn_toolkit::base::{event_loop::EventLoop, signal::Subscription};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     io,
     rc::{Rc, Weak},
 };
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
-    backend::{ClientId, GlobalId},
+    backend::{ClientId, GlobalId, ObjectId},
 };
 pub mod protocol {
     #![allow(
@@ -47,7 +51,40 @@ type ResourceType = panel::CutefishPanelAppearanceV1;
 pub struct GlobalData {
     gate: PrivilegeGate,
 }
+#[derive(Default)]
+struct LastPanelSnapshot {
+    previous: Option<(u64, Option<(String, PanelAppearance)>)>,
+    revision: u64,
+}
+impl LastPanelSnapshot {
+    // An unrelated output may bump the shared source revision. Only republish
+    // the scoped view when it changes or the source's admission must be renewed.
+    fn next(&mut self, epoch: u64, state: &Option<(String, PanelAppearance)>) -> Option<u64> {
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|(old, prior)| *old == epoch && prior == state)
+        {
+            return None;
+        }
+        self.revision = self.revision.checked_add(1)?;
+        self.previous = Some((epoch, state.clone()));
+        Some(self.revision)
+    }
+}
+struct RoleAppearance {
+    role: Weak<PassiveShellAssociation>,
+    resource: WlWeak<ResourceType>,
+    _retirement: Subscription,
+    geometry: LayerGeometryObservation,
+    _geometry_changes: Subscription,
+    last: RefCell<LastPanelSnapshot>,
+}
 pub struct PanelAppearanceRuntime {
+    event_loop: Weak<EventLoop>,
+    prepare: Cell<Option<u64>>,
+    dirtied: Cell<bool>,
+    polling: Cell<bool>,
     server: Weak<Server<ProtocolState>>,
     wallpaper: Weak<WallpaperRuntime>,
     session: Weak<SessionController>,
@@ -55,6 +92,7 @@ pub struct PanelAppearanceRuntime {
     global: RefCell<Option<GlobalId>>,
     changes: RefCell<Option<Subscription>>,
     resources: RefCell<Vec<WlWeak<ResourceType>>>,
+    role_resources: RefCell<HashMap<ObjectId, Rc<RoleAppearance>>>,
 }
 fn flags(state: PanelAppearance) -> panel::Flag {
     let mut bits = panel::Flag::empty();
@@ -80,6 +118,10 @@ impl PanelAppearanceRuntime {
         gate: PrivilegeGate,
     ) -> io::Result<Rc<Self>> {
         let runtime = Rc::new(Self {
+            event_loop: wallpaper.panel_event_loop(),
+            prepare: Cell::new(None),
+            dirtied: Cell::new(false),
+            polling: Cell::new(false),
             server: Rc::downgrade(server),
             wallpaper: Rc::downgrade(wallpaper),
             session: Rc::downgrade(session),
@@ -87,6 +129,7 @@ impl PanelAppearanceRuntime {
             global: RefCell::default(),
             changes: RefCell::default(),
             resources: RefCell::default(),
+            role_resources: RefCell::default(),
         });
         server.with_state_mut(|state| {
             if state.panel_appearance.upgrade().is_some() {
@@ -111,6 +154,164 @@ impl PanelAppearanceRuntime {
                 },
             )));
         Ok(runtime)
+    }
+    /// A fixed v1 child constructor, not another global. Its registration
+    /// is removed on destruction of this exact child or retirement of its role.
+    pub(super) fn bind_role(
+        self: &Rc<Self>,
+        client: &Client,
+        role: &Rc<PassiveShellAssociation>,
+        id: New<ResourceType>,
+        init: &mut DataInit<'_, ProtocolState>,
+    ) -> bool {
+        if self.global.borrow().is_none()
+            || self.wallpaper.upgrade().is_none()
+            || self.event_loop.upgrade().is_none()
+            || self
+                .session
+                .upgrade()
+                .and_then(|session| role.panel_appearance_context(client, &session))
+                .is_none()
+        {
+            return false;
+        }
+        let Some(geometry) = role.panel_appearance_geometry() else {
+            return false;
+        };
+        let runtime = Rc::downgrade(self);
+        let Some(geometry_changes) = geometry.on_invalidated(move |()| {
+            if let Some(runtime) = runtime.upgrade() {
+                runtime.queue_scoped();
+            }
+        }) else {
+            return false;
+        };
+        let resource = init.init(id, ());
+        let child_id = resource.id();
+        let runtime = Rc::downgrade(self);
+        let retirement = role.on_panel_appearance_retired(move |()| {
+            if let Some(runtime) = runtime.upgrade() {
+                runtime.remove_scoped(&child_id);
+            }
+        });
+        let binding = Rc::new(RoleAppearance {
+            role: Rc::downgrade(role),
+            resource: resource.downgrade(),
+            _retirement: retirement,
+            geometry,
+            _geometry_changes: geometry_changes,
+            last: RefCell::default(),
+        });
+        self.role_resources
+            .borrow_mut()
+            .insert(resource.id(), binding.clone());
+        self.queue_scoped();
+        true
+    }
+    fn remove_scoped(&self, id: &ObjectId) {
+        self.role_resources.borrow_mut().remove(id);
+    }
+    // Sample only after native output/WM publication settles. An invalidation
+    // during an existing pass, or a nested busy prepare, retains the same hook.
+    fn queue_scoped(self: &Rc<Self>) {
+        if self.role_resources.borrow().is_empty() {
+            return;
+        }
+        self.dirtied.set(true);
+        if self.prepare.get().is_some() {
+            return;
+        }
+        let Some(ev) = self.event_loop.upgrade() else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        self.prepare.set(Some(ev.add_prepare_hook(move |ev| {
+            let Some(runtime) = weak.upgrade() else {
+                return;
+            };
+            if runtime.polling.replace(true) {
+                return;
+            }
+            runtime.dirtied.set(false);
+            let bindings: Vec<_> = runtime.role_resources.borrow().values().cloned().collect();
+            let mut busy = false;
+            for binding in bindings {
+                busy |= runtime.scoped_snapshot(&binding);
+            }
+            runtime.polling.set(false);
+            if !busy && !runtime.dirtied.get() {
+                if let Some(hook) = runtime.prepare.take() {
+                    ev.remove_prepare_hook(hook);
+                }
+            }
+        })));
+        ev.post(|_| {});
+    }
+    /// Returns true only when a nested or unsettled publication needs another prepare.
+    fn scoped_snapshot(&self, binding: &RoleAppearance) -> bool {
+        let (Ok(resource), Some(role), Some(source), Some(session)) = (
+            binding.resource.upgrade(),
+            binding.role.upgrade(),
+            self.wallpaper.upgrade(),
+            self.session.upgrade(),
+        ) else {
+            return false;
+        };
+        let Some(client) = resource.client() else {
+            return false;
+        };
+        let Some((output_id, manager)) = role.panel_appearance_context(&client, &session) else {
+            return false;
+        };
+        let output = match manager
+            .display_manager()
+            .map(|display| binding.geometry.sample_for(&display))
+        {
+            Some(LayerGeometrySample::Busy) => return true,
+            Some(LayerGeometrySample::Ready(current)) => current
+                .outputs
+                .into_iter()
+                .find(|current| current.output == output_id)
+                .map(|found| found.logical.wayland_name),
+            _ => None,
+        };
+        let Some(state) = source.scoped_panel_appearance(&session, &manager, output.as_deref())
+        else {
+            return false;
+        };
+        if self.global.borrow().is_none()
+            || role
+                .panel_appearance_context(&client, &session)
+                .is_none_or(|(id, wm)| id != output_id || !Rc::ptr_eq(&manager, &wm))
+            || !self
+                .role_resources
+                .borrow()
+                .get(&resource.id())
+                .is_some_and(|live| std::ptr::eq(live.as_ref(), binding))
+        {
+            return false;
+        }
+        let state = output.zip(state);
+        let Some(revision) = binding
+            .last
+            .borrow_mut()
+            .next(session.transition_epoch(), &state)
+        else {
+            return false;
+        };
+        if let Some((output, state)) = state {
+            resource.state(
+                output,
+                flags(state),
+                state.look.fill.argb(),
+                state.look.gradient.map_or(0, |color| color.argb()),
+            );
+        }
+        resource.done((revision >> 32) as u32, revision as u32);
+        if let Some(server) = self.server.upgrade() {
+            let _ = server.flush_client(&client.id());
+        }
+        false
     }
     fn allowed(&self, resource: &ResourceType) -> bool {
         self.global.borrow().is_some()
@@ -146,7 +347,7 @@ impl PanelAppearanceRuntime {
             let _ = server.flush_client(&client.id());
         }
     }
-    fn publish(&self) {
+    fn publish(self: &Rc<Self>) {
         let resources: Vec<_> = self
             .resources
             .borrow()
@@ -159,10 +360,15 @@ impl PanelAppearanceRuntime {
         for resource in resources {
             self.snapshot(&resource);
         }
+        self.queue_scoped();
     }
     pub fn shutdown(&self) {
         self.changes.borrow_mut().take();
         self.resources.borrow_mut().clear();
+        self.role_resources.borrow_mut().clear();
+        if let Some((ev, hook)) = self.event_loop.upgrade().zip(self.prepare.take()) {
+            ev.remove_prepare_hook(hook);
+        }
         if let Some((server, global)) = self.server.upgrade().zip(self.global.borrow_mut().take()) {
             server.handle().remove_global::<ProtocolState>(global);
         }
@@ -210,6 +416,7 @@ impl Dispatch<ResourceType, ()> for ProtocolState {
     }
     fn destroyed(state: &mut Self, _: ClientId, resource: &ResourceType, _: &()) {
         if let Some(runtime) = state.panel_appearance.upgrade() {
+            runtime.remove_scoped(&resource.id());
             runtime
                 .resources
                 .borrow_mut()
@@ -329,6 +536,27 @@ mod tests {
             assert!(Instant::now() < deadline);
         }
     }
+    #[test]
+    fn scoped_appearance_suppresses_unrelated_changes_but_clears_and_renews() {
+        let appearance = PanelAppearance {
+            look: Default::default(),
+            wallpaper_valid: false,
+            fullscreen: false,
+            blur_allowed: false,
+        };
+        let first = Some(("DP-1".to_string(), appearance));
+        let mut history = LastPanelSnapshot::default();
+        assert_eq!(history.next(1, &None), Some(1));
+        assert_eq!(history.next(1, &first), Some(2));
+        assert_eq!(history.next(1, &first), None);
+        assert_eq!(history.next(1, &None), Some(3));
+        assert_eq!(history.next(1, &None), None);
+        assert_eq!(history.next(2, &None), Some(4));
+        assert_eq!(history.next(2, &first), Some(5));
+        assert_eq!(history.next(3, &first), Some(6));
+        assert_eq!(history.next(3, &Some(("DP-2".into(), appearance))), Some(7));
+    }
+
     #[test]
     fn ordinary_and_dock_cannot_bind_panel_snapshot_clears_on_sleep() {
         let tmp =

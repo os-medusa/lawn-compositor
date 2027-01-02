@@ -23,7 +23,7 @@ use crate::{
     wm::{
         types::{WindowRole, WindowStateType},
         window::{Window, WindowObserverId},
-        window_manager::{ManagerObserverId, WindowManager},
+        window_manager::{ManagerObserverId, OutputArea, WindowManager},
         window_manager_observer::WindowManagerObserver,
         window_observer::WindowObserver,
     },
@@ -61,6 +61,7 @@ pub struct WallpaperDependencies<'a> {
 }
 
 pub struct WallpaperRuntime {
+    event_loop: Weak<EventLoop>,
     this: Weak<Self>,
     pub wallpaper: Rc<Wallpaper>,
     compositor: SurfaceDispatcher,
@@ -103,6 +104,7 @@ impl WallpaperRuntime {
             )
         })?;
         let this = Rc::new_cyclic(|weak| Self {
+            event_loop: Rc::downgrade(d.event_loop),
             this: weak.clone(),
             wallpaper,
             compositor: d.compositor,
@@ -271,6 +273,49 @@ impl WallpaperRuntime {
     pub fn panel_appearance_snapshot(&self) -> (u64, BTreeMap<String, PanelAppearance>) {
         (self.panel_revision.get(), self.panel_state.borrow().clone())
     }
+    pub(crate) fn panel_event_loop(&self) -> Weak<EventLoop> {
+        self.event_loop.clone()
+    }
+
+    /// Read the existing published appearance for one current output only.
+    /// A retained publication or a newly reused output name must not lend
+    /// an old projection to a new native Panel. Withhold the state until
+    /// the source and the current applied WM appearance agree.
+    pub(crate) fn scoped_panel_appearance(
+        &self,
+        session: &Rc<SessionController>,
+        manager: &Rc<WindowManager>,
+        output: Option<&str>,
+    ) -> Option<Option<PanelAppearance>> {
+        if self.stopped.get()
+            || !session.allows_supervised_shell()
+            || !Rc::ptr_eq(&self.windows.upgrade()?, manager)
+            || !Rc::ptr_eq(&self.session.upgrade()?, session)
+        {
+            return None;
+        }
+        let state = output.and_then(|name| {
+            if self.panel_admission_epoch.get()? < session.last_lifecycle_transition() {
+                return None;
+            }
+            let cached = self.panel_state.borrow().get(name).copied()?;
+            let theme = self.theme.upgrade()?;
+            let mut areas = manager
+                .output_areas()
+                .into_iter()
+                .filter(|area| area.name == name);
+            let area = areas.next()?;
+            if areas.next().is_some() {
+                return None;
+            }
+            let prefs = BackgroundPreferences::read(&mut self.panel_settings.borrow_mut());
+            let opaque = opaque_backdrop().is_some() || theme.reduce_transparency();
+            (cached == self.appearance_for_area(manager, &area, prefs, theme.dark_mode(), opaque))
+                .then_some(cached)
+        });
+        Some(state)
+    }
+
     fn publish_panel_appearance(
         &self,
         states: BTreeMap<String, PanelAppearance>,
@@ -340,39 +385,40 @@ impl WallpaperRuntime {
         let opaque = opaque_backdrop().is_some() || theme.reduce_transparency();
         let mut states = BTreeMap::new();
         for area in manager.output_areas() {
-            let maxed = manager.has_maximized_window(area.bounds);
-            let fullscreen = manager.windows().iter().any(|w| {
-                w.role() == WindowRole::Normal
-                    && !w.is_popup()
-                    && w.is_visible()
-                    && w.state().is_fullscreen()
-                    && manager.output_bounds_for_window(Some(w)) == area.bounds
-            });
-            let backdrop = if (area.primary || self.wallpaper.background().kind != 0)
-                && self.wallpaper.is_judged()
-                && self.wallpaper.node(&area.name).is_some()
-            {
-                Some(if area.primary {
-                    self.wallpaper.style()
-                } else {
-                    style_for_sample(sample_color(self.wallpaper.background().color))
-                })
-            } else {
-                None
-            };
-            states.insert(
-                area.name,
-                PanelAppearance::new(
-                    prefs,
-                    theme.dark_mode(),
-                    opaque,
-                    maxed,
-                    fullscreen,
-                    backdrop,
-                ),
-            );
+            let state = self.appearance_for_area(&manager, &area, prefs, theme.dark_mode(), opaque);
+            states.insert(area.name, state);
         }
         self.publish_panel_appearance(states, admission);
+    }
+    fn appearance_for_area(
+        &self,
+        manager: &WindowManager,
+        area: &OutputArea,
+        prefs: BackgroundPreferences,
+        dark: bool,
+        opaque: bool,
+    ) -> PanelAppearance {
+        let maxed = manager.has_maximized_window(area.bounds);
+        let fullscreen = manager.windows().iter().any(|w| {
+            w.role() == WindowRole::Normal
+                && !w.is_popup()
+                && w.is_visible()
+                && w.state().is_fullscreen()
+                && manager.output_bounds_for_window(Some(w)) == area.bounds
+        });
+        let backdrop = if (area.primary || self.wallpaper.background().kind != 0)
+            && self.wallpaper.is_judged()
+            && self.wallpaper.node(&area.name).is_some()
+        {
+            Some(if area.primary {
+                self.wallpaper.style()
+            } else {
+                style_for_sample(sample_color(self.wallpaper.background().color))
+            })
+        } else {
+            None
+        };
+        PanelAppearance::new(prefs, dark, opaque, maxed, fullscreen, backdrop)
     }
     fn refresh(&self, tree: &mut SurfaceHierarchy) {
         if self.stopped.get() || self.refreshing.replace(true) {

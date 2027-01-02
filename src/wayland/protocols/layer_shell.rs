@@ -250,7 +250,7 @@ impl ShellLayerMappingObservation {
 }
 
 /// Restrictive owner of the native non-login session. The typed passive
-/// lifecycle has no registered global, process startup or service child.
+/// lifecycle has no registered global or process startup.
 pub(crate) struct PassiveShellSession {
     registry: Weak<LayerRegistry>,
     gate: PrivilegeGate,
@@ -279,6 +279,9 @@ pub(super) struct PassiveShellAssociation {
     layer_bound: Cell<bool>,
     applied_passive: Cell<Option<Commit>>,
     accepted: Cell<bool>,
+    // A scoped appearance child must not follow the same layer through a remap.
+    accepted_panel_window: RefCell<Weak<Window>>,
+    panel_appearance_retired: Signal<()>,
     retired: Cell<bool>,
     retirement_queued: Cell<bool>,
 }
@@ -505,6 +508,51 @@ impl PassiveShellAssociation {
         }
     }
 
+    pub(super) fn on_panel_appearance_retired(
+        &self,
+        callback: impl Fn(()) + 'static,
+    ) -> Subscription {
+        self.panel_appearance_retired.connect(callback)
+    }
+
+    pub(super) fn panel_appearance_geometry(&self) -> Option<LayerGeometryObservation> {
+        Some(LayerGeometryObservation(
+            self.owner.upgrade()?.registry.clone(),
+        ))
+    }
+
+    /// The original accepted Panel window, supervisor, native root/output and
+    /// session must still match. Never select a role by client identity alone.
+    pub(super) fn panel_appearance_context(
+        &self,
+        client: &Client,
+        session: &Rc<SessionController>,
+    ) -> Option<(OutputId, Rc<WindowManager>)> {
+        if !self.accepted.get()
+            || self.component != ShellComponent::Panel
+            || !self.wire.live(client)
+            || !self.current_for_admission()
+        {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        if !Rc::ptr_eq(&owner.session.upgrade()?, session) {
+            return None;
+        }
+        let registry = owner.registry.upgrade()?;
+        let layer = self.layer.borrow().upgrade()?;
+        let window = layer.current_mapped_window(self.root)?;
+        let spec = layer.spec.get();
+        if !Rc::ptr_eq(&window, &self.accepted_panel_window.borrow().upgrade()?)
+            || spec.zone != 0
+            || spec.exclusive_keyboard
+            || spec.anchors != 13
+        {
+            return None;
+        }
+        Some((self.output, registry.manager.upgrade()?))
+    }
+
     fn host_current(&self) -> bool {
         if self.retired.get() {
             return false;
@@ -607,11 +655,17 @@ impl PassiveShellAssociation {
         {
             return;
         }
+        if self.component == ShellComponent::Panel {
+            let Some(window) = layer.current_mapped_window(self.root) else {
+                return;
+            };
+            self.accepted_panel_window.replace(Rc::downgrade(&window));
+        }
         self.applied_passive.take();
         self.accepted.set(true);
         self.wire.accepted();
-        // The association remains passive. No existing permission,
-        // component child, input region or reservation is enabled here.
+        // Association acceptance does not itself construct a child, change
+        // input policy or enable a reservation.
     }
 
     fn permits_commit(&self, commit: Commit) -> bool {
@@ -649,6 +703,7 @@ impl PassiveShellRootOwner for PassiveShellAssociation {
     fn mark_retired(&self) {
         self.applied_passive.take();
         if !self.retired.replace(true) {
+            self.panel_appearance_retired.emit(());
             self.wire.revoked();
         }
     }
@@ -1899,14 +1954,26 @@ impl ProtocolState {
         }
     }
 
+    pub(super) fn panel_appearance_role(
+        &self,
+        id: &ObjectId,
+    ) -> Option<Rc<PassiveShellAssociation>> {
+        self.passive_shell_owner()?
+            .roots
+            .borrow()
+            .iter()
+            .find(|role| role.component == ShellComponent::Panel && role.wire.id() == *id)
+            .cloned()
+    }
+
     pub(super) fn retire_passive_shell_role(&self, id: &ObjectId, component: ShellComponent) {
         if let Some(owner) = self.passive_shell_owner() {
             owner.retire_role(id, component);
         }
     }
 
-    /// Prepare through the live typed manager, but no registered global or
-    /// operation adapter exists. A denied role is inert; a successfully
+    /// Prepare through the typed manager, without registering a global.
+    /// A denied role is inert; a successfully
     /// prepared root remains permanently restricted even on role destruction.
     pub(super) fn prepare_passive_shell_root(
         &self,
@@ -1969,6 +2036,8 @@ impl ProtocolState {
                 layer_bound: Cell::new(false),
                 applied_passive: Cell::new(None),
                 accepted: Cell::new(false),
+                accepted_panel_window: Default::default(),
+                panel_appearance_retired: Default::default(),
                 retired: Cell::new(false),
                 retirement_queued: Cell::new(false),
             });
