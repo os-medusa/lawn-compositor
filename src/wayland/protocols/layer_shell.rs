@@ -6,8 +6,9 @@ mod layer_geometry_tests;
 use super::{
     ProtocolState,
     shell_geometry_observer::{self, Placement, Publisher, PublisherBinding, Targets},
+    shell_surface_policy::{PlacementTarget, SurfaceProfile},
     unified_shell_role::{
-        self, HostScope, ManagerBinding, PassiveHostAvailability, RoleWire,
+        self, DataScope, HostScope, ManagerBinding, PassiveHostAvailability, RoleWire,
         protocol::{
             lawn_shell_panel_observation_factory_v1::LawnShellPanelObservationFactoryV1,
             lawn_shell_role_manager_v1::LawnShellRoleManagerV1,
@@ -381,7 +382,8 @@ pub(super) struct PassiveShellAssociation {
     manager: Weak<ManagerBinding>,
     wire: RoleWire,
     lifecycle: u64,
-    component: ShellComponent,
+    profile: SurfaceProfile,
+    data_scope: DataScope,
     resources: SurfaceResources,
     root: SurfaceId,
     root_resource: WlWeak<WlSurface>,
@@ -730,13 +732,13 @@ impl PassiveShellSession {
         }
         let registry = self.registry.upgrade()?;
         let windows = registry.manager.upgrade()?;
-        let existing_panel = self
+        let existing_selected = self
             .placement
             .borrow()
             .as_ref()
             .filter(|placement| placement.matches(&manager, epoch))
-            .map(|placement| placement.targets.panel);
-        let targets = Targets::select(&rows, existing_panel, windows.output_for_new_window())?;
+            .map(|placement| placement.targets.selected);
+        let targets = Targets::select(&rows, existing_selected, windows.output_for_new_window())?;
         let placement = Placement {
             manager: Rc::downgrade(&manager),
             epoch,
@@ -782,7 +784,7 @@ impl PassiveShellSession {
         &self,
         manager: &Rc<ManagerBinding>,
         epoch: u64,
-        component: ShellComponent,
+        target: PlacementTarget,
         output: OutputId,
     ) -> bool {
         let Some(registry) = self.registry.upgrade() else {
@@ -797,15 +799,15 @@ impl PassiveShellSession {
         };
         self.placement.borrow().as_ref().is_some_and(|placement| {
             placement.matches(manager, epoch)
-                && placement.targets.output(component) == output
+                && placement.targets.output(target) == output
                 && display.read_applied_geometry(|_, _, _, _, logicals| {
-                    if component == ShellComponent::Dock
+                    if target == PlacementTarget::Primary
                         && logicals.iter().filter(|logical| logical.primary).count() != 1
                     {
                         return false;
                     }
                     let mut eligible = logicals.iter().filter(|logical| {
-                        (component != ShellComponent::Dock || logical.primary)
+                        (target != PlacementTarget::Primary || logical.primary)
                             && registry
                                 .outputs
                                 .unique_active_output(&logical.wayland_name)
@@ -925,12 +927,12 @@ impl PassiveShellSession {
         }
     }
 
-    fn retire_role(&self, id: &ObjectId, component: ShellComponent) {
+    fn retire_role(&self, id: &ObjectId, scope: DataScope) {
         let role = self
             .roots
             .borrow()
             .iter()
-            .find(|role| role.component == component && role.wire.id() == *id)
+            .find(|role| role.data_scope == scope && role.wire.id() == *id)
             .cloned();
         if let Some(role) = role {
             role.retire();
@@ -1046,7 +1048,7 @@ impl PassiveShellAssociation {
         session: &Rc<SessionController>,
     ) -> Option<(OutputId, Rc<WindowManager>)> {
         if !self.accepted.get()
-            || self.component != ShellComponent::Panel
+            || self.data_scope != DataScope::PanelObservations
             || !self.wire.live(client)
             || !self.current_for_admission()
         {
@@ -1079,7 +1081,7 @@ impl PassiveShellAssociation {
         windows: &Rc<WindowManager>,
     ) -> bool {
         if !self.accepted.get()
-            || self.component != ShellComponent::Dock
+            || self.data_scope != DataScope::DockInventory
             || !self.wire.live(client)
             || !self.current_for_admission()
         {
@@ -1152,7 +1154,12 @@ impl PassiveShellAssociation {
         };
         self.resources.surface_from_resource(&root) == Some(self.root)
             && manager.current(&client, self.lifecycle)
-            && owner.placement_allows(&manager, self.lifecycle, self.component, self.output)
+            && owner.placement_allows(
+                &manager,
+                self.lifecycle,
+                self.profile.placement(),
+                self.output,
+            )
             && self.wire.live(&client)
             && output.client().is_some_and(|c| c.id() == client.id())
             && registry.outputs.active_id_from_resource(&output) == Some(self.output)
@@ -1239,14 +1246,7 @@ impl PassiveShellAssociation {
     }
 
     fn permits_commit(&self, commit: Commit) -> bool {
-        self.current_for_admission()
-            && !commit.reset
-            && commit.spec.zone == 0
-            && !commit.spec.exclusive_keyboard
-            && match self.component {
-                ShellComponent::Panel => commit.spec.anchors == 13,
-                ShellComponent::Dock => matches!(commit.spec.anchors, 14 | 2 | 7 | 4 | 11 | 8),
-            }
+        self.current_for_admission() && self.profile.permits_passive_commit(commit)
     }
 }
 
@@ -2573,7 +2573,7 @@ impl ProtocolState {
             .roots
             .borrow()
             .iter()
-            .find(|role| role.component == ShellComponent::Panel && role.wire.id() == *id)
+            .find(|role| role.data_scope == DataScope::PanelObservations && role.wire.id() == *id)
             .cloned()
     }
 
@@ -2582,13 +2582,13 @@ impl ProtocolState {
             .roots
             .borrow()
             .iter()
-            .find(|role| role.component == ShellComponent::Dock && role.wire.id() == *id)
+            .find(|role| role.data_scope == DataScope::DockInventory && role.wire.id() == *id)
             .cloned()
     }
 
-    pub(super) fn retire_passive_shell_role(&self, id: &ObjectId, component: ShellComponent) {
+    pub(super) fn retire_passive_shell_role(&self, id: &ObjectId, scope: DataScope) {
         if let Some(owner) = self.passive_shell_owner() {
-            owner.retire_role(id, component);
+            owner.retire_role(id, scope);
         }
     }
 
@@ -2600,10 +2600,12 @@ impl ProtocolState {
         client: &Client,
         resource: &LawnShellRoleManagerV1,
         wire: RoleWire,
+        profile: SurfaceProfile,
         root: &WlSurface,
         output: &WlOutput,
     ) {
-        let role = self.prepare_passive_shell_association(client, resource, &wire, root, output);
+        let role =
+            self.prepare_passive_shell_association(client, resource, &wire, profile, root, output);
         if let Some(role) = role {
             if !role.host_current() {
                 role.retire();
@@ -2618,6 +2620,7 @@ impl ProtocolState {
         client: &Client,
         resource: &LawnShellRoleManagerV1,
         wire: &RoleWire,
+        profile: SurfaceProfile,
         root: &WlSurface,
         output: &WlOutput,
     ) -> Option<Rc<PassiveShellAssociation>> {
@@ -2629,7 +2632,7 @@ impl ProtocolState {
         }
         let lifecycle = session.last_lifecycle_transition();
         let manager = owner.manager_for(client, resource, lifecycle)?;
-        let component = wire.component();
+        let data_scope = wire.data_scope();
         // The first role must explicitly choose the native output selected
         // by a current verified geometry scope. No arbitrary client fallback.
         owner.refresh_geometry();
@@ -2639,12 +2642,12 @@ impl ProtocolState {
         self.mutate_surfaces(|tree| {
             let facts = self.shell_bootstrap_root_facts(tree, root, output)?;
             if facts.client != client.id()
-                || !owner.placement_allows(&manager, lifecycle, component, facts.output)
-                || owner
-                    .roots
-                    .borrow()
-                    .iter()
-                    .any(|role| role.component == component || role.root == facts.surface.root)
+                || !owner.placement_allows(&manager, lifecycle, profile.placement(), facts.output)
+                || owner.roots.borrow().iter().any(|role| {
+                    role.profile == profile
+                        || role.data_scope == data_scope
+                        || role.root == facts.surface.root
+                })
             {
                 return None;
             }
@@ -2653,7 +2656,8 @@ impl ProtocolState {
                 manager: Rc::downgrade(&manager),
                 wire: wire.clone(),
                 lifecycle,
-                component,
+                profile,
+                data_scope,
                 resources: self.surface_resources.clone(),
                 root: facts.surface.root,
                 root_resource: root.downgrade(),

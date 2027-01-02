@@ -24,6 +24,7 @@ pub mod main_menu;
 pub mod panel_appearance;
 pub mod primary_selection;
 pub mod shell_geometry_observer;
+mod shell_surface_policy;
 pub mod status_host;
 pub mod status_item;
 pub mod surface_blur;

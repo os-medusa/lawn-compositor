@@ -27,13 +27,11 @@ pub mod protocol {
 use super::{
     ProtocolState,
     layer_shell::SettledRestingGeometry,
+    shell_surface_policy::PlacementTarget,
     unified_shell_role::{ManagerBinding, PassiveHostAvailability},
     wl_output::OutputId,
 };
-use crate::{
-    ipc::display_config_service::{DisplayConfigPublisherObservation, DisplayConfigService},
-    wayland::privileged_client::ShellComponent,
-};
+use crate::ipc::display_config_service::{DisplayConfigPublisherObservation, DisplayConfigService};
 use lawn_toolkit::base::geometry::Rect;
 use protocol::{
     lawn_shell_geometry_observer_v1 as observer, lawn_shell_geometry_publisher_v1 as publisher,
@@ -50,64 +48,68 @@ use wayland_server::{
 pub(super) type Publisher = publisher::LawnShellGeometryPublisherV1;
 
 /// Initial native placement selection is pinned to this manager/session.
-/// Renewal of a read-only geometry observation never silently moves a Panel.
+/// Renewal of a read-only geometry observation never silently moves a
+/// surface pinned to the native owner's selected output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Targets {
-    pub dock: OutputId,
-    pub panel: OutputId,
+    pub primary: OutputId,
+    pub selected: OutputId,
 }
 impl Targets {
-    pub(super) fn output(self, component: ShellComponent) -> OutputId {
-        match component {
-            ShellComponent::Dock => self.dock,
-            ShellComponent::Panel => self.panel,
+    pub(super) fn output(self, target: PlacementTarget) -> OutputId {
+        match target {
+            PlacementTarget::Primary => self.primary,
+            PlacementTarget::Selected => self.selected,
         }
     }
 
     pub(super) fn select(
         settled: &SettledRestingGeometry,
-        existing_panel: Option<OutputId>,
-        panel_target: Rect,
+        existing_selected: Option<OutputId>,
+        selected_target: Rect,
     ) -> Option<Self> {
         let rows = settled
             .outputs
             .iter()
             .map(|row| (row.output, row.logical.primary, row.logical.bounds));
-        let (dock, panel) = select_targets(rows, existing_panel, panel_target)?;
-        Some(Self { dock, panel })
+        let (primary, selected) = select_targets(rows, existing_selected, selected_target)?;
+        Some(Self { primary, selected })
     }
 
     fn matches(self, settled: &SettledRestingGeometry) -> bool {
         let mut primary = settled.outputs.iter().filter(|row| row.logical.primary);
-        primary.next().is_some_and(|row| row.output == self.dock)
+        primary.next().is_some_and(|row| row.output == self.primary)
             && primary.next().is_none()
-            && settled.outputs.iter().any(|row| row.output == self.panel)
+            && settled
+                .outputs
+                .iter()
+                .any(|row| row.output == self.selected)
     }
 }
 
 fn select_targets<T: Copy + PartialEq>(
     rows: impl Iterator<Item = (T, bool, Rect)> + Clone,
-    existing_panel: Option<T>,
-    panel_target: Rect,
+    existing_selected: Option<T>,
+    selected_target: Rect,
 ) -> Option<(T, T)> {
     let mut primary = rows.clone().filter(|(_, primary, _)| *primary);
-    let dock = primary.next()?.0;
+    let primary_target = primary.next()?.0;
     if primary.next().is_some() {
         return None;
     }
-    let panel = if let Some(existing) =
-        existing_panel.filter(|id| rows.clone().any(|(output, _, _)| output == *id))
+    let selected = if let Some(existing) =
+        existing_selected.filter(|id| rows.clone().any(|(output, _, _)| output == *id))
     {
         existing
     } else {
-        let mut targets = rows.filter(|(_, _, bounds)| *bounds == panel_target);
-        let panel = targets.next()?.0;
+        let mut targets = rows.filter(|(_, _, bounds)| *bounds == selected_target);
+        let selected = targets.next()?.0;
         if targets.next().is_some() {
             return None;
         }
-        panel
+        selected
     };
-    Some((dock, panel))
+    Some((primary_target, selected))
 }
 
 pub(super) struct Placement {
@@ -193,8 +195,9 @@ impl PublisherBinding {
         let split = |value: u64| ((value >> 32) as u32, value as u32);
         let (lh, ll) = split(self.source.lifecycle_revision());
         let (gh, gl) = split(self.revision);
-        let (dh, dl) = split(self.targets.dock.incarnation());
-        let (ph, pl) = split(self.targets.panel.incarnation());
+        // Preserve the current v1 wire order: primary then selected.
+        let (dh, dl) = split(self.targets.primary.incarnation());
+        let (ph, pl) = split(self.targets.selected.incarnation());
         resource.publisher(
             self.source.bus_guid().into(),
             self.source.unique_owner().into(),

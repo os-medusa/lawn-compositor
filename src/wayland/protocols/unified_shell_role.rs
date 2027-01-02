@@ -41,8 +41,10 @@ pub mod protocol {
     wayland_scanner::generate_server_code!("protocols/lawn-shell-role-v1.xml");
 }
 
-use super::{ProtocolState, layer_shell::PassiveAvailabilityLoss};
-use crate::wayland::privileged_client::{PrivilegeGate, ShellComponent, UnifiedHostObservation};
+use super::{
+    ProtocolState, layer_shell::PassiveAvailabilityLoss, shell_surface_policy::SurfaceProfile,
+};
+use crate::wayland::privileged_client::{PrivilegeGate, UnifiedHostObservation};
 use protocol::{
     lawn_dock_role_v1 as dock, lawn_panel_role_v1 as panel,
     lawn_shell_dock_task_factory_v1 as task_factory,
@@ -256,11 +258,19 @@ pub(super) enum RoleWire {
     Dock(WlWeak<dock::LawnDockRoleV1>),
 }
 
+/// Data scope of the existing typed observation wire. It does not
+/// describe or select a native surface's placement or commit policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DataScope {
+    PanelObservations,
+    DockInventory,
+}
+
 impl RoleWire {
-    pub(super) fn component(&self) -> ShellComponent {
+    pub(super) fn data_scope(&self) -> DataScope {
         match self {
-            Self::Panel(_) => ShellComponent::Panel,
-            Self::Dock(_) => ShellComponent::Dock,
+            Self::Panel(_) => DataScope::PanelObservations,
+            Self::Dock(_) => DataScope::DockInventory,
         }
     }
 
@@ -352,6 +362,7 @@ impl Dispatch<manager::LawnShellRoleManagerV1, ()> for ProtocolState {
                     client,
                     resource,
                     RoleWire::Panel(role.downgrade()),
+                    SurfaceProfile::SelectedTopOverlay,
                     &root,
                     &output,
                 );
@@ -362,6 +373,7 @@ impl Dispatch<manager::LawnShellRoleManagerV1, ()> for ProtocolState {
                     client,
                     resource,
                     RoleWire::Dock(role.downgrade()),
+                    SurfaceProfile::PrimaryEdgeOverlay,
                     &root,
                     &output,
                 );
@@ -507,7 +519,7 @@ impl Dispatch<panel::LawnPanelRoleV1, ()> for ProtocolState {
     }
 
     fn destroyed(state: &mut Self, _: ClientId, resource: &panel::LawnPanelRoleV1, _: &()) {
-        state.retire_passive_shell_role(&resource.id(), ShellComponent::Panel);
+        state.retire_passive_shell_role(&resource.id(), DataScope::PanelObservations);
     }
 }
 
@@ -533,7 +545,7 @@ impl Dispatch<dock::LawnDockRoleV1, ()> for ProtocolState {
     }
 
     fn destroyed(state: &mut Self, _: ClientId, resource: &dock::LawnDockRoleV1, _: &()) {
-        state.retire_passive_shell_role(&resource.id(), ShellComponent::Dock);
+        state.retire_passive_shell_role(&resource.id(), DataScope::DockInventory);
     }
 }
 
