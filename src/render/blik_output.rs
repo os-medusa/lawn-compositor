@@ -909,7 +909,10 @@ mod tests {
                 surface::SurfaceBuffer,
             },
             core::main_loop::MainLoop,
-            render::{output_render_context::OutputRenderContext, renderer::Color as LawnColor},
+            render::{
+                output_render_context::OutputRenderContext,
+                renderer::{Color as LawnColor, Renderer},
+            },
             scene::scene::Scene,
         };
         use lawn_toolkit::base::geometry::{Point, Rect as LawnRect};
@@ -1026,9 +1029,20 @@ mod tests {
         assert!(competing.finish_recorded().is_err());
         drop(cancelled); // actual pre-submit rollback must restore binding
         assert!(!buffer.buffer().is_released());
-        recorder.begin(context).unwrap();
-        scene.draw_tree(&mut recorder);
+        recorder.begin(context.clone()).unwrap();
+        let mut cached = None;
+        assert!(recorder.render_to_texture(
+            &mut cached,
+            LawnRect::from(size),
+            LawnRect::default(),
+            &mut |r| scene.draw_tree(r)
+        ));
+        // Parent clear must discard only parent draws. The imported
+        // sample owners used in the staged child still issue with the root.
+        recorder.clear(LawnColor::default());
+        recorder.draw_texture(cached.as_deref().unwrap(), LawnRect::from(size), 1.);
         let recorded = recorder.finish_recorded().unwrap();
+        assert!(!recorder.can_reuse_texture(cached.as_deref().unwrap()));
         assert_eq!(recorded.samples.test_counts(), (1, 2));
         let mut tx =
             unsafe { output.submit_recorded(&mut renderer, recorded, &SyncFence::default()) }
@@ -1054,6 +1068,7 @@ mod tests {
             "raw target fence is not host reader retirement"
         );
         let released = tx.wait(&mut renderer).unwrap();
+        assert!(recorder.can_reuse_texture(cached.as_deref().unwrap()));
         buffer.buffer().poll_completion();
         assert!(
             buffer.buffer().is_released(),
@@ -1081,6 +1096,49 @@ mod tests {
                 }
             })
             .unwrap();
+        // Fresh independent native consumer release after the CPU read
+        // above. Cache is now an owned Vulkan image; no external sample
+        // claims are needed for this second nested graph.
+        recorder.begin(context).unwrap();
+        let mut next_cache = None;
+        assert!(recorder.render_to_texture(
+            &mut next_cache,
+            LawnRect::from(size),
+            LawnRect::default(),
+            &mut |r| r.draw_texture(cached.as_deref().unwrap(), LawnRect::from(size), 1.)
+        ));
+        recorder.draw_texture(next_cache.as_deref().unwrap(), LawnRect::from(size), 1.);
+        let recorded = recorder.finish_recorded().unwrap();
+        assert!(recorded.samples.is_empty());
+        let mut tx =
+            unsafe { released.submit_recorded(&mut renderer, recorded, &SyncFence::default()) }
+                .unwrap();
+        assert!(tx.export_for_consumer().unwrap().wait(5000));
+        assert!(!recorder.can_reuse_texture(next_cache.as_deref().unwrap()));
+        let released = tx.wait(&mut renderer).unwrap();
+        assert!(recorder.can_reuse_texture(next_cache.as_deref().unwrap()));
+        output_bo
+            .map(0, 0, W, H, |map| {
+                let stride = map.stride() as usize;
+                for y in 0..H as usize {
+                    for x in 0..W as usize {
+                        let blue = ((7..39).contains(&x) && (5..29).contains(&y))
+                            || ((50..82).contains(&x) && (40..64).contains(&y));
+                        let expected = if blue {
+                            [255, 0, 0, 255]
+                        } else {
+                            [0, 0, 255, 255]
+                        };
+                        let o = y * stride + x * 4;
+                        assert_eq!(
+                            &map.buffer()[o..o + 4],
+                            &expected,
+                            "reused nested pixel {x},{y}"
+                        );
+                    }
+                }
+            })
+            .unwrap();
         drop(released);
 
         // Exercise the exact existing buffer ledger with two independent
@@ -1101,8 +1159,8 @@ mod tests {
         older.complete(SyncFence::default());
         assert!(buffer.buffer().is_released());
         println!(
-            "actual trusted XRGB client scene: two attachments, {} exact output pixels and out-of-order reader ledger",
-            W * H
+            "actual trusted XRGB client scene: two nested graph frames, two attachments, {} exact output pixels and out-of-order reader ledger",
+            2 * W * H
         );
     }
 }

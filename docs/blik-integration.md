@@ -346,3 +346,12 @@ passed. Real GBM root graph with nested children remains a separate
 qualification from the offscreen differential and existing real native
 single-list and core external graph tests. Secure output, readback,
 backdrop/blur and activation remain gated.
+
+The native render-node follow-up used the actual trusted XRGB source
+attached to two Lawn surfaces in a retained nested scene. The root was
+cleared after child recording, then sampled only the child. Both source
+reader claims survived detachment and consumer-fence observation until
+the issuing graph fence. A second actual GBM submission reused the
+retained image through another nested graph without an external sample;
+24,576 checked pixel positions matched exactly across both frames.
+No real KMS or display-state change was performed.
