@@ -4,8 +4,10 @@
 use crate::{
     core::logging::{LogLevel, cf_wayland},
     wayland::{
-        privileged_client::{ShellComponent, SupervisedShellConnections, SupervisedShellLease},
-        protocols::ProtocolState,
+        privileged_client::{
+            ShellComponent, SupervisedShellConnections, SupervisedShellLease, SupervisedTarget,
+        },
+        protocols::{ProtocolState, layer_shell::PassiveShellSession},
     },
 };
 use lawn_toolkit::base::{
@@ -26,10 +28,65 @@ use std::{
 const MAX_FAILURES: u32 = 4;
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
 const STOP_WAIT: Duration = Duration::from_millis(500);
-const COMPONENTS: [(&str, &str, ShellComponent); 2] = [
-    ("lawn-dock", "--dock", ShellComponent::Dock),
-    ("lawn-panel", "--panel", ShellComponent::Panel),
-];
+/// Selected once by the native session owner, never inferred from package
+/// presence, environment or the connecting client's process details.
+pub(super) enum ShellLaunchMode {
+    Separate,
+    // No selector exists until the required native role paths are ready.
+    #[allow(dead_code)]
+    Unified(Weak<PassiveShellSession>),
+}
+enum ShellProgram {
+    Legacy(ShellComponent),
+    Unified(Weak<PassiveShellSession>),
+}
+impl ShellLaunchMode {
+    fn programs(self) -> Vec<ShellProgram> {
+        match self {
+            Self::Separate => vec![
+                ShellProgram::Legacy(ShellComponent::Dock),
+                ShellProgram::Legacy(ShellComponent::Panel),
+            ],
+            Self::Unified(owner) => vec![ShellProgram::Unified(owner)],
+        }
+    }
+}
+impl ShellProgram {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Legacy(ShellComponent::Dock) => "lawn-dock",
+            Self::Legacy(ShellComponent::Panel) => "lawn-panel",
+            Self::Unified(_) => "lawn-shell",
+        }
+    }
+    fn arguments(&self) -> &'static [&'static str] {
+        match self {
+            Self::Legacy(ShellComponent::Dock) => &["--dock"],
+            Self::Legacy(ShellComponent::Panel) => &["--panel"],
+            Self::Unified(_) => &[],
+        }
+    }
+    fn target(&self) -> SupervisedTarget {
+        match self {
+            Self::Legacy(component) => SupervisedTarget::Component(*component),
+            Self::Unified(_) => SupervisedTarget::Unified,
+        }
+    }
+    // Checked both when planning and before each actual spawn/restart.
+    // A current local owner is necessary, not a role grant or readiness.
+    fn supports_route(
+        &self,
+        connections: Option<&SupervisedShellConnections<ProtocolState>>,
+    ) -> bool {
+        match self {
+            Self::Legacy(_) => true,
+            Self::Unified(owner) => owner
+                .upgrade()
+                .zip(connections)
+                .is_some_and(|(owner, connections)| owner.has_supervisor(connections)),
+        }
+    }
+}
 
 fn warn(message: &str) {
     cf_wayland().log(LogLevel::Warning, |log| {
@@ -128,10 +185,8 @@ fn retry_delay(attempt: u32) -> Option<Duration> {
 }
 
 struct Component {
-    name: &'static str,
+    program: ShellProgram,
     executable: PathBuf,
-    argument: &'static str,
-    role: ShellComponent,
     connections: Option<SupervisedShellConnections<ProtocolState>>,
     authority: RefCell<Option<SupervisedShellLease<ProtocolState>>>,
     process: Rc<Process>,
@@ -143,10 +198,8 @@ struct Component {
 impl Component {
     fn new(
         ev: &Rc<EventLoop>,
-        name: &'static str,
+        program: ShellProgram,
         executable: PathBuf,
-        argument: &'static str,
-        role: ShellComponent,
         environment: Vec<(OsString, OsString)>,
         connections: Option<SupervisedShellConnections<ProtocolState>>,
     ) -> Rc<Self> {
@@ -159,10 +212,8 @@ impl Component {
             environment
         });
         let this = Rc::new(Self {
-            name,
+            program,
             executable,
-            argument,
-            role,
             connections,
             authority: RefCell::default(),
             process,
@@ -192,7 +243,7 @@ impl Component {
         }
         self.started_at.set(Some(Instant::now()));
         if let Err(error) = self.start_child() {
-            warn(&format!("Cannot start {}: {error}", self.name));
+            warn(&format!("Cannot start {}: {error}", self.program.name()));
             if self.process.is_running() {
                 // A successful spawn without a resolvable live pidfd is not
                 // authorized; kill the direct child and let its reap retry.
@@ -203,20 +254,25 @@ impl Component {
         }
     }
     fn start_child(&self) -> io::Result<()> {
+        if !self.program.supports_route(self.connections.as_ref()) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let name = self.program.name();
+        let arguments = self.program.arguments();
         let Some(connections) = self.connections.as_ref() else {
-            return self.process.start(&self.executable, &[self.argument]);
+            return self.process.start(&self.executable, arguments);
         };
-        if !trusted_binary(&self.executable, self.name) {
+        if !trusted_binary(&self.executable, name) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "shell install changed",
             ));
         }
-        let (peer, lease) = connections.create(self.role)?;
+        let (peer, lease) = connections.create_for(self.program.target())?;
         let started = self
             .process
             .set_inherited_fd(Some(peer.as_fd()))
-            .and_then(|_| self.process.start(&self.executable, &[self.argument]));
+            .and_then(|_| self.process.start(&self.executable, arguments));
         // The Toolkit owns a CLOEXEC duplicate. Closing both parent copies
         // is essential: only the actual supervised child's peer may survive.
         let _ = self.process.set_inherited_fd(None);
@@ -241,16 +297,19 @@ impl Component {
         if let Some(delay) = retry_delay(attempts) {
             warn(&format!(
                 "{} exited ({code}, signaled={signal}); restarting in {}s",
-                self.name,
+                self.program.name(),
                 delay.as_secs()
             ));
             if let Err(error) = self.timer.start_with(delay) {
-                warn(&format!("Cannot schedule {} restart: {error}", self.name));
+                warn(&format!(
+                    "Cannot schedule {} restart: {error}",
+                    self.program.name()
+                ));
             }
         } else {
             warn(&format!(
                 "{} unavailable after repeated startup failures",
-                self.name
+                self.program.name()
             ));
         }
     }
@@ -298,10 +357,25 @@ impl ExternalShell {
         bindir: &Path,
         environment: Vec<(OsString, OsString)>,
     ) {
-        if self.stopped.get() || self.planned.replace(true) {
-            return;
+        let _ = self.plan_start_mode(ShellLaunchMode::Separate, ev, bindir, environment);
+    }
+
+    pub(super) fn plan_start_mode(
+        self: &Rc<Self>,
+        mode: ShellLaunchMode,
+        ev: &Rc<EventLoop>,
+        bindir: &Path,
+        environment: Vec<(OsString, OsString)>,
+    ) -> io::Result<()> {
+        if self.stopped.get() {
+            return Err(io::ErrorKind::NotConnected.into());
         }
-        for (name, argument, role) in COMPONENTS {
+        if self.planned.get() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let mut components = Vec::new();
+        for program in mode.programs() {
+            let name = program.name();
             if let Some(executable) = installed(bindir, name) {
                 let connections = self
                     .connections
@@ -309,22 +383,36 @@ impl ExternalShell {
                     .as_ref()
                     .filter(|_| trusted_bindir(bindir) && trusted_binary(&executable, name))
                     .cloned();
+                // The unified program is never started as an ordinary client.
+                // Preflight failure commits nothing. Only the session owner
+                // may explicitly choose another plan, never this code.
+                if !program.supports_route(connections.as_ref()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "lawn-shell has no verified installed supervisor route",
+                    ));
+                }
                 if connections.is_none() && self.connections.borrow().is_some() {
                     warn(&format!(
                         "{name} is not a trusted system installation; ordinary Wayland only"
                     ));
                 }
-                self.components.borrow_mut().push(Component::new(
+                components.push(Component::new(
                     ev,
-                    name,
+                    program,
                     executable,
-                    argument,
-                    role,
                     environment.clone(),
                     connections,
                 ));
+            } else if matches!(program, ShellProgram::Unified(_)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "lawn-shell not installed",
+                ));
             }
         }
+        self.planned.set(true);
+        self.components.replace(components);
         let weak: Weak<Self> = Rc::downgrade(self);
         ev.post(move |_| {
             if let Some(this) = weak.upgrade().filter(|this| !this.stopped.get()) {
@@ -333,6 +421,7 @@ impl ExternalShell {
                 }
             }
         });
+        Ok(())
     }
     pub fn stop(&self) {
         if self.stopped.replace(true) {
@@ -365,6 +454,65 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn selected_plan_binds_argv_and_identity_to_the_same_executable() {
+        let separate = ShellLaunchMode::Separate.programs();
+        let description = |p: &ShellProgram| (p.name(), p.arguments(), p.target());
+        assert_eq!(
+            separate.iter().map(description).collect::<Vec<_>>(),
+            [
+                (
+                    "lawn-dock",
+                    &["--dock"][..],
+                    SupervisedTarget::Component(ShellComponent::Dock)
+                ),
+                (
+                    "lawn-panel",
+                    &["--panel"][..],
+                    SupervisedTarget::Component(ShellComponent::Panel)
+                ),
+            ]
+        );
+        let unified = ShellLaunchMode::Unified(Weak::new()).programs();
+        assert_eq!(
+            unified.iter().map(description).collect::<Vec<_>>(),
+            [("lawn-shell", &[][..], SupervisedTarget::Unified),]
+        );
+        assert!(!unified[0].supports_route(None));
+    }
+
+    #[test]
+    fn missing_unified_owner_neither_plans_an_ordinary_shell_nor_falls_back() {
+        let root = Temp(std::env::temp_dir().join(format!(
+            "lawn-shell-unified-plan-{}",
+            lawn_toolkit::base::uuid::Uuid::generate()
+        )));
+        fs::create_dir(&root.0).unwrap();
+        for name in ["lawn-shell", "lawn-dock", "lawn-panel"] {
+            let path = root.0.join(name);
+            fs::write(&path, b"not a program").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let ev = EventLoop::new().unwrap();
+        let shell = Rc::new(ExternalShell::default());
+        let unified =
+            || shell.plan_start_mode(ShellLaunchMode::Unified(Weak::new()), &ev, &root.0, vec![]);
+        assert_eq!(
+            unified().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!shell.planned.get());
+        assert!(shell.components.borrow().is_empty());
+        // Explicit recovery before a single child is posted. Once one plan
+        // is committed, a second plan cannot start alongside it.
+        shell
+            .plan_start_mode(ShellLaunchMode::Separate, &ev, &root.0, vec![])
+            .unwrap();
+        assert_eq!(shell.components.borrow().len(), 2);
+        assert_eq!(unified().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        shell.stop();
+    }
+
     #[test]
     fn optional_components_use_only_installed_executable_and_bounded_retry() {
         let root = Temp(std::env::temp_dir().join(format!(

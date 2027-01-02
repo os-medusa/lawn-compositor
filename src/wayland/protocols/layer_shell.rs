@@ -33,7 +33,7 @@ use crate::{
         session_state::{SessionObserver, SessionState},
     },
     wayland::{
-        privileged_client::{PrivilegeGate, ShellComponent},
+        privileged_client::{PrivilegeGate, ShellComponent, SupervisedShellConnections},
         serial_tracker::EventType,
         server::Server,
     },
@@ -304,6 +304,23 @@ impl PassiveShellSession {
         let observer: Rc<dyn SessionObserver> = owner.clone();
         owner.observer.set(Some(session.add_observer(&observer)));
         owner
+    }
+
+    /// The supervisor may launch on this route only while this installed
+    /// native owner and the connection factory belong to the same server.
+    /// This does not admit any client, role or request.
+    pub(crate) fn has_supervisor(
+        &self,
+        connections: &SupervisedShellConnections<ProtocolState>,
+    ) -> bool {
+        !self.stopped.get()
+            && self.session.strong_count() != 0
+            && self
+                .registry
+                .upgrade()
+                .and_then(|r| r.passive_shell.borrow().upgrade())
+                .is_some_and(|owner| std::ptr::eq(self, owner.as_ref()))
+            && connections.belongs_to(&self.gate)
     }
 
     fn root(&self, id: SurfaceId) -> Option<Rc<PassiveShellAssociation>> {

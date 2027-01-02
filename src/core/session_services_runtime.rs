@@ -2,7 +2,7 @@
 //! optional external shell uses narrowly supervised private connections;
 //! renderer/UI services are not claimed without their real presenter.
 use super::{
-    external_shell::ExternalShell,
+    external_shell::{ExternalShell, ShellLaunchMode},
     logging::{LogLevel, cf_wayland},
     process_environment::{child_environment, session_environment},
     wayland_initialization::WaylandInitialization,
@@ -615,25 +615,29 @@ impl SessionServicesRuntime {
         if self.stopped.get() || !self.bound.get() || socket.is_empty() {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        if self.started.replace(true) {
+        if self.started.get() {
             return Ok(());
         }
-        self.launch.socket.replace(Some(socket.clone()));
-        self.launch.x11.replace(x11);
         if self.native && !self.login {
             // The supervisor gives only verified installed components their
             // own narrow private Wayland endpoints, never parent X11 state.
             // Absent packages and user-owned ordinary clients remain normal.
-            self.external.plan_start(
+            // Change the owner-selected mode only together with the complete
+            // native GPUI/role route; installing lawn-shell is not a switch.
+            self.external.plan_start_mode(
+                ShellLaunchMode::Separate,
                 &self.ev,
                 &self.bindir,
                 session_environment(child_environment(), OsStr::new(&socket), None, ""),
-            );
+            )?;
             if self.bus.is_some() {
                 self.mpris
                     .replace(Some(MprisManager::new(&self.ev, self.bus.clone())));
             }
         }
+        self.launch.socket.replace(Some(socket));
+        self.launch.x11.replace(x11);
+        self.started.set(true);
         Ok(())
     }
     pub fn stop(&self) {

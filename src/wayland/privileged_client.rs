@@ -99,9 +99,10 @@ impl UnifiedHostObservation {
     /// exact owner. A matching raw client ID alone cannot establish this.
     pub fn matches(&self, client: &Client) -> bool {
         client.id() == self.client
-            && self.owner.upgrade().is_some_and(|owner| {
-                PrivilegeGate(owner).is_supervised_unified_host(client)
-            })
+            && self
+                .owner
+                .upgrade()
+                .is_some_and(|owner| PrivilegeGate(owner).is_supervised_unified_host(client))
     }
 }
 
@@ -246,6 +247,12 @@ impl<S: 'static> Clone for SupervisedShellConnections<S> {
     }
 }
 impl<S: 'static> SupervisedShellConnections<S> {
+    /// Identity of the installed server owner, not a client authorization.
+    pub(crate) fn belongs_to(&self, gate: &PrivilegeGate) -> bool {
+        self.server.strong_count() != 0 && Arc::ptr_eq(&self.gate.0, &gate.0)
+    }
+
+    #[cfg(test)]
     pub(crate) fn create(
         &self,
         component: ShellComponent,
@@ -253,9 +260,8 @@ impl<S: 'static> SupervisedShellConnections<S> {
         self.create_for(SupervisedTarget::Component(component))
     }
 
-    /// Same existing process/connection lease owner for either explicit
-    /// supervisor launch mode. Unified is not used by the current startup
-    /// path or any registered protocol.
+    /// Same process/connection lease owner for either explicit launch mode.
+    /// The native session still selects separate components by default.
     pub(crate) fn create_for(
         &self,
         target: SupervisedTarget,
