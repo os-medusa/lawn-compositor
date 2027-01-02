@@ -158,6 +158,16 @@ fn run() -> io::Result<i32> {
             None
         }
     };
+    // Start after signal setup so the optional writer inherits the loop's signal mask.
+    // Profiling is advisory: a bad path or full filesystem must not stop the desktop.
+    let _profile = if options.login || options.recovery {
+        None
+    } else {
+        lawn_compositor::core::frame_profile::from_environment().unwrap_or_else(|error| {
+            eprintln!("compositor: frame profiling disabled: {error}");
+            None
+        })
+    };
     let main = MainLoop::new()?;
     if !options.log_rules.is_empty() {
         set_logging_rules(&options.log_rules);
