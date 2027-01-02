@@ -87,3 +87,25 @@ impl RoundedShape {
         }
     }
 }
+
+/// Disjoint logical painter strips covering the analytic outline fringe.
+#[cfg(feature = "vulkan")]
+pub(crate) fn outline_fringe_rects(shape: RoundedShape, width: f64, scale: f64) -> [RectF; 4] {
+    let fringe = 0.5 / scale;
+    let bounds = shape.bounds.adjusted(-fringe, -fringe, fringe, fringe);
+    let bx = (bounds.width() / 2.)
+        .min((shape.radius * shape.radius_scale.width).max(width / scale) + 2. * fringe);
+    let by = (bounds.height() / 2.)
+        .min((shape.radius * shape.radius_scale.height).max(width / scale) + 2. * fringe);
+    [
+        RectF::new(bounds.x(), bounds.y(), bounds.width(), by),
+        RectF::new(bounds.x(), bounds.bottom() - by, bounds.width(), by),
+        RectF::new(bounds.x(), bounds.y() + by, bx, bounds.height() - 2. * by),
+        RectF::new(
+            bounds.right() - bx,
+            bounds.y() + by,
+            bx,
+            bounds.height() - 2. * by,
+        ),
+    ]
+}

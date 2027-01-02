@@ -276,3 +276,14 @@ rounded-outline draw remains unqualified until its fringe geometry
 and compositing are independently compared. Nested private effects,
 arbitrary transformed/mesh surfaces and secure frame admission remain
 activation gates; no session or physical KMS state was changed.
+
+### Analytic window outlines
+
+The existing disjoint fringe-strip geometry now comes from a shared
+renderer-neutral shape helper. The Blik scene recorder attaches an
+analytic outline mask to the same ordered draw-run machinery as nested
+inside/outside clips; no mask texture, extra render pass or separate
+pipeline is necessary. 72 offscreen comparisons across three radii,
+three widths, all output rotations and both scales, with a nested
+excluded mask and translucent color, matched all 31,104 pixels exactly
+on Radeon. Nine Blik tests and 35 legacy Vulkan tests passed.

@@ -4035,24 +4035,9 @@ impl Renderer for VulkanRenderer {
         }
         self.outline = shape;
         self.outline_width = width;
-        let scale = self.state.raster_scale();
-        let fringe = 0.5 / scale;
-        let bounds = shape.bounds.adjusted(-fringe, -fringe, fringe, fringe);
-        let bx = (bounds.width() / 2.)
-            .min((shape.radius * shape.radius_scale.width).max(width / scale) + 2. * fringe);
-        let by = (bounds.height() / 2.)
-            .min((shape.radius * shape.radius_scale.height).max(width / scale) + 2. * fringe);
-        for rect in [
-            RectF::new(bounds.x(), bounds.y(), bounds.width(), by),
-            RectF::new(bounds.x(), bounds.bottom() - by, bounds.width(), by),
-            RectF::new(bounds.x(), bounds.y() + by, bx, bounds.height() - 2. * by),
-            RectF::new(
-                bounds.right() - bx,
-                bounds.y() + by,
-                bx,
-                bounds.height() - 2. * by,
-            ),
-        ] {
+        for rect in
+            super::rounded_shape::outline_fringe_rects(shape, width, self.state.raster_scale())
+        {
             self.fill_color(rect, color);
         }
         self.outline_width = 0.;

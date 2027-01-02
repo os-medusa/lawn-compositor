@@ -820,7 +820,7 @@ mod tests {
             // Fail closed: a missing effect must never become a successful
             // complete frame, even after a later supported command.
             recorder.begin(context).unwrap();
-            recorder.draw_rounded_outline(Default::default(), LawnColor::default(), 1.);
+            recorder.render_to_image(Size::new(1, 1), &mut |_| {});
             recorder.clear(LawnColor::default());
             assert!(recorder.finish().is_err());
             println!(

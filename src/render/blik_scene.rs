@@ -403,7 +403,7 @@ impl BlikSceneRecorder {
         }
     }
 
-    fn update_clip_run(&mut self) -> bool {
+    fn update_clip_run(&mut self, outline: Option<(RoundedShape, f64)>) -> bool {
         let context = self.context.as_ref().unwrap();
         let curve = if super::rounded_shape::continuous_corners() {
             ClipCornerCurve::CubicSuperellipse
@@ -415,8 +415,26 @@ impl BlikSceneRecorder {
             self.fail("Blik rounded clip stack overflow");
             return false;
         }
-        for shape in self.state.rounded_clips() {
-            if shape.bounds.is_empty() && shape.excluded {
+        let ordinary_masks = self.state.rounded_clips().iter().copied().map(|shape| {
+            (
+                shape,
+                if shape.excluded {
+                    ClipOperation::Outside
+                } else {
+                    ClipOperation::Inside
+                },
+            )
+        });
+        let outline_mask = outline.map(|(shape, width)| {
+            (
+                shape,
+                ClipOperation::Outline {
+                    width: width as f32,
+                },
+            )
+        });
+        for (shape, operation) in ordinary_masks.chain(outline_mask) {
+            if shape.bounds.is_empty() && matches!(operation, ClipOperation::Outside) {
                 continue;
             }
             let p = Self::device_point(context, shape.bounds.top_left());
@@ -440,14 +458,7 @@ impl BlikSceneRecorder {
                 [rx as f32; 4],
                 [ry as f32; 4],
             );
-            let coverage = RoundedClipCoverage::Analytic {
-                curve,
-                operation: if shape.excluded {
-                    ClipOperation::Outside
-                } else {
-                    ClipOperation::Inside
-                },
-            };
+            let coverage = RoundedClipCoverage::Analytic { curve, operation };
             if shape.bounds.is_empty()
                 || ClipScope::new(0..0, rounded)
                     .with_coverage(coverage)
@@ -470,6 +481,36 @@ impl BlikSceneRecorder {
             });
         }
         self.failure.is_none()
+    }
+
+    fn record_fill(&mut self, rect: RectF, color: Color, outline: Option<(RoundedShape, f64)>) {
+        if !self.valid() || rect.is_empty() {
+            return;
+        }
+        let Some(bounds) = self.covered_rect(rect) else {
+            return;
+        };
+        if bounds.is_empty() {
+            return;
+        }
+        let Some(clip) = self.device_clip() else {
+            return;
+        };
+        let Some(color) = self.color(color) else {
+            return;
+        };
+        if self.list.as_ref().unwrap().draws.len() >= MAX_RECORDED_DRAWS {
+            self.fail("Blik recording draw budget");
+            return;
+        }
+        if !self.update_clip_run(outline) {
+            return;
+        }
+        self.paint_started = true;
+        self.list
+            .as_mut()
+            .unwrap()
+            .push_quad(Quad::new(bounds, color).with_clip(clip));
     }
 
     fn color(&mut self, color: Color) -> Option<BlikColor> {
@@ -605,7 +646,7 @@ impl BlikSceneRecorder {
             self.fail("Blik recording draw budget");
             return;
         }
-        if !self.update_clip_run() {
+        if !self.update_clip_run(None) {
             return;
         }
         self.paint_started = true;
@@ -705,33 +746,7 @@ impl Renderer for BlikSceneRecorder {
         self.fill_rect_f(RectF::from(rect), color);
     }
     fn fill_rect_f(&mut self, rect: RectF, color: Color) {
-        if !self.valid() || rect.is_empty() {
-            return;
-        }
-        let Some(bounds) = self.covered_rect(rect) else {
-            return;
-        };
-        if bounds.is_empty() {
-            return;
-        }
-        let Some(clip) = self.device_clip() else {
-            return;
-        };
-        let Some(color) = self.color(color) else {
-            return;
-        };
-        if self.list.as_ref().unwrap().draws.len() >= MAX_RECORDED_DRAWS {
-            self.fail("Blik recording draw budget");
-            return;
-        }
-        if !self.update_clip_run() {
-            return;
-        }
-        self.paint_started = true;
-        self.list
-            .as_mut()
-            .unwrap()
-            .push_quad(Quad::new(bounds, color).with_clip(clip));
+        self.record_fill(rect, color, None);
     }
     fn draw_texture(&mut self, texture: &dyn Texture, target: Rect, alpha: f32) {
         self.draw_texture_f(texture, RectF::from(target), alpha);
@@ -802,8 +817,19 @@ impl Renderer for BlikSceneRecorder {
             self.fail("unbalanced Blik clip pop");
         }
     }
-    fn draw_rounded_outline(&mut self, _: RoundedShape, _: Color, _: f64) {
-        self.fail("rounded outline not qualified");
+    fn draw_rounded_outline(&mut self, shape: RoundedShape, color: Color, width: f64) {
+        if !self.valid() || width <= 0. {
+            return;
+        }
+        if !width.is_finite() || shape.bounds.is_empty() {
+            self.fail("invalid Blik rounded outline");
+            return;
+        }
+        for rect in
+            super::rounded_shape::outline_fringe_rects(shape, width, self.state.raster_scale())
+        {
+            self.record_fill(rect, color, Some((shape, width)));
+        }
     }
     fn render_to_texture(
         &mut self,
@@ -1332,5 +1358,96 @@ mod geometry_tests {
             }
         }
         println!("8 rounded/excluded clip frames, 3456 pixels, max channel delta {max_diff}");
+    }
+    #[test]
+    #[ignore = "requires Vulkan ICD; offscreen only"]
+    fn rounded_outline_matches_legacy_fringe_and_nested_mask() {
+        use lawn_toolkit::base::geometry::SizeF;
+        let size = Size::new(24, 18);
+        let mut blik = OffscreenRenderer::new(24, 18).unwrap();
+        let atlas = blik.create_atlas(1, 1, 1).unwrap();
+        let mut recorder = BlikSceneRecorder::new(blik.texture_factory());
+        let device = VulkanDevice::open_offscreen().unwrap();
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut legacy = VulkanRenderer::new(device).unwrap();
+        let mut max_diff = 0;
+        let color = Color {
+            r: 1.,
+            g: 0.4,
+            b: 0.2,
+            a: 0.7,
+        };
+        let black = Color {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        };
+        for scale in [1., 1.5] {
+            for transform in 0..4 {
+                let (w, h) = if transform % 2 == 0 {
+                    (24., 18.)
+                } else {
+                    (18., 24.)
+                };
+                let context = OutputRenderContext {
+                    logical_viewport: Rect::new(-12, 20, (w / scale) as i32, (h / scale) as i32),
+                    native_target_size: size,
+                    native_content_rect: Rect::from(size),
+                    scale,
+                    transform,
+                    ..Default::default()
+                };
+                for radius in [0., 2.25, 5.] {
+                    for width in [0.5, 1.25, 3.] {
+                        legacy.set_output_context(context.clone());
+                        assert!(legacy.begin_frame(target.clone()));
+                        recorder.begin(context.clone()).unwrap();
+                        let outline = RoundedShape {
+                            bounds: RectF::new(-11.25, 20.75, 10.25, 10.5),
+                            radius,
+                            radius_scale: SizeF::new(1., 0.7),
+                            excluded: false,
+                        };
+                        let hole = RoundedShape {
+                            bounds: RectF::new(-8.25, 20.25, 4.5, 3.75),
+                            radius: 1.6,
+                            radius_scale: SizeF::new(0.8, 1.),
+                            excluded: true,
+                        };
+                        for r in [
+                            &mut recorder as &mut dyn Renderer,
+                            &mut legacy as &mut dyn Renderer,
+                        ] {
+                            r.clear(black);
+                            r.push_rounded_clip(hole);
+                            r.draw_rounded_outline(outline, color, width);
+                            r.pop_rounded_clip();
+                        }
+                        let list = recorder.finish().unwrap();
+                        assert_eq!(list.clip_scopes().len(), 2);
+                        let actual = blik.render_display_list(&list, &atlas).unwrap();
+                        let expected = legacy.finish_frame_readback().unwrap();
+                        for y in 0..18 {
+                            for x in 0..24 {
+                                let [a, r, g, b] = expected.pixel(x, y).to_be_bytes();
+                                let start = (y * 24 + x) as usize * 4;
+                                for (p, q) in
+                                    actual[start..start + 4].iter().copied().zip([r, g, b, a])
+                                {
+                                    let diff = p.abs_diff(q);
+                                    max_diff = max_diff.max(diff);
+                                    assert!(
+                                        diff <= 2,
+                                        "scale {scale}, rotation {transform}, radius {radius}, width {width}, {x},{y}: {p} vs {q}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("72 rounded outline frames, 31104 pixels, max channel delta {max_diff}");
     }
 }
