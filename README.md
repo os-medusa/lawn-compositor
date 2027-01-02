@@ -114,6 +114,11 @@ In [headless mode](src/backend/headless/headless_backend.rs), virtual outputs
 pace callbacks without DRM scanout or a rendered desktop. A headless protocol
 pass is not evidence about physical presentation, power use or display quality.
 
+## Profiling
+
+See [profiling the compositor](docs/profiling.md) for CPU hotspots in a running
+session and per-output frame traces with Perfetto. Neither is enabled by default.
+
 ## Renderer policy
 
 The main branch is EGL/OpenGL ES only. The experimental Vulkan backend, its

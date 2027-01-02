@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Summarize a Lawn frame trace or sample userspace CPU hotspots in a running compositor."""
+import argparse
+from collections import Counter, defaultdict
+import json
+import math
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def number(value, *, signed=False):
+    if type(value) not in (int, float) or not math.isfinite(value) or (not signed and value < 0):
+        raise ValueError("invalid numeric measurement")
+    return value
+
+
+def uint(value):
+    if type(value) is not int or not 0 <= value < 2**64:
+        raise ValueError("expected an unsigned integer")
+    return value
+
+
+def identity(raw):
+    # Identifiers are strings on the wire: a JS round-trip must not truncate a u64.
+    if not isinstance(raw, str) or not re.fullmatch(r"0|[1-9][0-9]{0,19}", raw):
+        raise ValueError("invalid capture-local identifier")
+    return uint(int(raw))
+
+
+def summary(path):
+    # The producer emits a bounded capture, never a stream of arbitrary size.
+    limit = 64 * 1024 * 1024
+    with path.open("rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("trace exceeds 64 MiB")
+    trace = json.loads(data)
+    if not isinstance(trace, dict) or not isinstance(trace.get("lawnProfile"), dict):
+        raise ValueError("not a Lawn compositor frame trace")
+    meta = trace["lawnProfile"]
+    if uint(meta.get("version")) != 1 or not isinstance(trace.get("traceEvents"), list):
+        raise ValueError("unsupported trace version or invalid event list")
+    dropped = uint(meta.get("dropped"))
+    if meta.get("reason") not in ("duration", "shutdown") or uint(meta.get("capacity")) == 0:
+        raise ValueError("missing or invalid completed-capture metadata")
+    duration_us = uint(meta.get("durationUs"))
+    groups = defaultdict(lambda: (defaultdict(list), Counter(), defaultdict(list)))
+    transactions = defaultdict(lambda: defaultdict(lambda: ([], [])))
+    for e in trace["traceEvents"]:
+        if not isinstance(e, dict):
+            raise ValueError("invalid trace event")
+        phase = e.get("ph")
+        if phase == "M":  # Perfetto track metadata; not a measured event.
+            continue
+        name, args = e.get("name"), e.get("args", {})
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.:/ -]{1,96}", name):
+            raise ValueError("invalid trace event name")
+        if not isinstance(args, dict):
+            raise ValueError("invalid trace event arguments")
+        ts = number(e.get("ts"))
+        # Chrome/Perfetto treats *every* C argument as a counter series.
+        # The recorder keeps counter identity outside args for that phase.
+        ids = e.get("lawn") if phase == "C" else args
+        if not isinstance(ids, dict):
+            raise ValueError("missing event identity")
+        output = identity(ids.get("output"))
+        frame = identity(ids.get("frame"))
+        if "cookie" in args:
+            identity(args["cookie"])
+        durations, points, counters = groups[output]
+        if phase == "X":
+            durations[name].append(number(e.get("dur")))
+        elif phase == "i":
+            points[name] += 1
+            if name in ("kms.commit_accepted", "kms.modeset_accepted", "kms.flip_dispatched"):
+                cookie = identity(args.get("cookie"))
+                pair = transactions[output][(frame, cookie)]
+                pair[name == "kms.flip_dispatched"].append(ts)
+        elif phase == "C":
+            counters[name].append(number(args.get("value"), signed=True))
+        else:
+            raise ValueError(f"unsupported event phase for {name}")
+    lines = [f"Recorder dropped events: {dropped}" + (" (incomplete trace)" if dropped else "")]
+    lines.append(f"Capture window: {duration_us / 1_000_000:.3f} s; ended by {meta['reason']}")
+    if not groups:
+        lines.append("No measured events in this capture.")
+    for output, (durations, points, counters) in sorted(groups.items()):
+        lines.append(f"Output {output} (capture-local)" if output else "No output attribution")
+        if output in transactions:
+            delays = []
+            rows = transactions[output]
+            for (frame, cookie), (start, end) in rows.items():
+                if output and frame and cookie and len(start) == len(end) == 1 and end[0] >= start[0]:
+                    delays.append(end[0] - start[0])
+            lines.append(f"  KMS transactions: {len(delays)} matched, {len(rows)-len(delays)} "
+                         "unpaired/ambiguous keys (not a dropped-frame count)")
+            if delays:
+                durations["KMS accept to flip dispatch (software)"] = delays
+        for name, values in sorted(durations.items()):
+            values.sort()
+            p = [values[(len(values)*q + 99)//100 - 1]/1000 for q in (50, 95, 99)]
+            lines.append(f"  {name}: n={len(values)}  elapsed ms p50={p[0]:.3f} "
+                         f"p95={p[1]:.3f} p99={p[2]:.3f}")
+        # No fixed-mode sample does not mean the compositor hit every deadline:
+        # VRR, idle, direct scanout and missing timing evidence are all possible.
+        measured = sum(points[n] for n in ("frame.fixed_measured_on_time",
+            "frame.fixed_measured_miss", "frame.fixed_measured_late_demand"))
+        lines.append(f"  Fixed mode: {points['frame.fixed_measured_miss']} missed with timely demand, "
+                     f"{points['frame.fixed_measured_late_demand']} late demand / "
+                     f"{measured} recorded qualified presentations"
+                     if measured else "  Fixed mode: no qualified timing samples")
+        for name, count in sorted(points.items()):
+            lines.append(f"  {name}: {count} observed events")
+        for name, values in sorted(counters.items()):
+            lines.append(f"  {name}: n={len(values)}  recorded values min={min(values)} max={max(values)}")
+    return "\n".join(lines)
+
+
+def is_target(proc, binary):
+    try:
+        return proc.stat().st_uid == os.getuid() and (proc / "exe").samefile(binary)
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        return False
+
+
+def ordinary_session(proc):
+    # Read only the selected process's arguments, not its environment. Never
+    # log the command line. Do not sample greeter or recovery generations.
+    with (proc / "cmdline").open("rb") as cmdline:
+        args = cmdline.read(131073)
+    if not args or len(args) > 131072 or not args.endswith(b"\0"):
+        return False
+    return not any(a.partition(b"=")[0].lstrip(b"-") in (b"login", b"recovery")
+                   for a in args.split(b"\0")[1:] if a.startswith(b"-"))
+
+
+def sample_cpu(binary, chosen, seconds, output, call_graph):
+    if os.geteuid() == 0:
+        raise ValueError("run this as the desktop user, not root")
+    if not binary.is_file():
+        raise ValueError("compositor executable not found; use --binary for a development build")
+    if os.path.lexists(output):
+        raise ValueError("output already exists; choose a new path")
+    proc = Path("/proc")
+    targets = [p for p in ([proc / str(chosen)] if chosen else proc.iterdir())
+               if p.name.isdecimal() and is_target(p, binary)]
+    if len(targets) != 1:
+        raise ValueError("expected one running compositor matching --binary; specify its exact --pid")
+    perf = shutil.which("perf")
+    if not perf:
+        raise ValueError("Linux perf is not installed; frame trace summary does not require it")
+    target = targets[0]
+    pid = int(target.name)
+    fd = os.pidfd_open(pid)
+    try:
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        if poll.poll(0) or not is_target(target, binary):
+            raise ValueError("compositor changed before sampling")
+        if not ordinary_session(target):
+            raise ValueError("sampling requires an ordinary desktop, not login/recovery")
+        with tempfile.TemporaryDirectory(dir=output.parent, prefix=".lawn-perf-") as temp:
+            recording = Path(temp) / "sample.data"
+            # Keep raw samples local. No stack memory dumps and no inherited child tasks.
+            subprocess.run([perf, "record", "--no-inherit", "--no-buildid-cache",
+                            "-e", "cpu-clock:u", "-F", "99", "-p", str(pid),
+                            *(["--call-graph", "fp"] if call_graph else []),
+                            "-o", str(recording), "--", "sleep", str(seconds)], check=True)
+            if poll.poll(0) or not is_target(target, binary) or not ordinary_session(target):
+                raise ValueError("compositor exited or changed; discarded the sample")
+            # Some kernels return success and only synthesize COMM/MMAP records.
+            # Count actual PERF_RECORD_SAMPLE records, not bytes in the header.
+            stats = subprocess.run([perf, "report", "--stdio", "--stats", "-i", str(recording)],
+                                   env=dict(os.environ, LC_ALL="C"), stdout=subprocess.PIPE,
+                                   check=True).stdout
+            match = re.search(rb"^\s*SAMPLE events:\s*([1-9][0-9]*)\b", stats, re.MULTILINE)
+            if not match:
+                raise ValueError("perf recorded no CPU samples; repeat with an active workload "
+                                 "or use the native frame trace")
+            recording.chmod(0o600)
+            os.link(recording, output)  # No overwrite, including a concurrent creator.
+    finally:
+        os.close(fd)
+    print(f"Saved {int(match[1])} userspace CPU samples: {output}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    modes = p.add_subparsers(dest="mode", required=True)
+    frame = modes.add_parser("summary", help="summarize an existing native frame trace")
+    frame.add_argument("trace", type=Path)
+    cpu = modes.add_parser("cpu", help="sample the running compositor without restarting it")
+    cpu.add_argument("--binary", type=Path, default=Path("/usr/bin/compositor"),
+                     help="exact executable to match (default: %(default)s)")
+    cpu.add_argument("--pid", type=int, help="select this matching process if several are running")
+    cpu.add_argument("--seconds", type=int, default=10, help="record 1–300 seconds (default: 10)")
+    cpu.add_argument("--call-graph", action="store_true",
+                     help="record frame-pointer call chains (build with frame pointers for reliable stacks)")
+    cpu.add_argument("--output", type=Path, required=True, help="new, private perf.data output path")
+    args = p.parse_args()
+    try:
+        if args.mode == "summary":
+            print(summary(args.trace))
+        else:
+            if not 1 <= args.seconds <= 300 or (args.pid is not None and args.pid <= 0):
+                raise ValueError("expected --seconds 1–300 and a positive PID")
+            sample_cpu(args.binary, args.pid, args.seconds, args.output, args.call_graph)
+    except (KeyError, OSError, ValueError, OverflowError, subprocess.CalledProcessError) as e:
+        print(f"profile-compositor: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
