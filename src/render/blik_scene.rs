@@ -6,14 +6,14 @@
 #![allow(unsafe_code)]
 
 use super::{
-    blik_samples::{BlikImportedTexture, FrameSamples},
+    blik_samples::{BlikImportedTexture, DrawSamples, FrameSamples},
     color_description::ColorDescription,
     color_transform::ColorTransform,
     foreign_storage::ForeignStorageClaims,
     glass::{BackdropItem, GlassParams},
     output_render_context::OutputRenderContext,
-    raster_geometry::{RasterGeometry, Vertex},
-    renderer::{Color, RenderState, Renderer, ShadowLobe, TextureUploader},
+    raster_geometry::{NestedTextureGeometry, RasterGeometry, Vertex},
+    renderer::{Color, RenderPaintState, RenderState, Renderer, ShadowLobe, TextureUploader},
     rounded_shape::RoundedShape,
     sync_fence::{FenceStatus, SyncFence},
     texture::{PixelFormat, Texture, TextureMetadata},
@@ -21,8 +21,9 @@ use super::{
 };
 use blik_runtime::{
     ClipCornerCurve, ClipOperation, ClipScope, Color as BlikColor, DisplayList, GpuTexture,
-    ImageBrushSprite, MeshVertex, Quad, Rect as BlikRect, RoundedClip, RoundedClipCoverage,
-    SpriteKind, SpriteTransform, TextureFactory, TextureMesh,
+    ImageBrushSprite, LayerFrameGraph, LayerRenderBatch, MeshVertex, Quad, Rect as BlikRect,
+    RoundedClip, RoundedClipCoverage, Sampling, SourceRect, SpriteKind, SpriteTransform,
+    TextureFactory, TextureMesh, TextureSprite,
 };
 use lawn_toolkit::{
     base::{
@@ -32,7 +33,11 @@ use lawn_toolkit::{
     },
     ui::{bitmap::Bitmap, path::Path},
 };
-use std::{io, rc::Rc, sync::Arc};
+use std::{
+    io,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 
 // Bound retained primitive/texture owners just like the existing Vulkan
 // recorder. Blik independently checks its own generated GPU workloads.
@@ -43,6 +48,9 @@ struct BlikTexture {
     size: Size,
     format: PixelFormat,
     metadata: TextureMetadata,
+    owner: Weak<()>,
+    produced_in: Option<Weak<()>>,
+    content: Option<RectF>,
 }
 impl Texture for BlikTexture {
     fn metadata(&self) -> &TextureMetadata {
@@ -72,6 +80,14 @@ pub struct BlikSceneRecorder {
     retryable_failure: bool,
     clip_run: Option<ClipRun>,
     mesh_vertices: usize,
+    paint_origin: PointF,
+    paint_size: Size,
+    nested: Option<NestedPaint>,
+    nested_depth: usize,
+    graph_generation: Rc<()>,
+    layers: LayerRenderBatch,
+    draw_samples: DrawSamples,
+    layer_samples: DrawSamples,
 }
 
 // Adjacent draws with the same mask stack share one painter range rather
@@ -81,15 +97,32 @@ struct ClipRun {
     masks: Vec<(RoundedClip, RoundedClipCoverage)>,
 }
 
+struct NestedPaint {
+    scissor: Rect,
+    previous: Option<GpuTexture>,
+}
+
 /// A complete scene recording and its exact moved input owners. Dropping
 /// it before submission rolls back unsubmitted sample preparations.
 pub struct BlikRecordedFrame {
     pub(super) list: DisplayList,
     pub(super) samples: FrameSamples,
+    layers: LayerRenderBatch,
     device: Arc<blik_runtime::context::Device>,
     context: OutputRenderContext,
 }
 impl BlikRecordedFrame {
+    pub(super) fn take_graph(&mut self) -> io::Result<Option<LayerFrameGraph>> {
+        if self.layers.staged_usage().0 == 0 {
+            return Ok(None);
+        }
+        let list = std::mem::replace(&mut self.list, DisplayList::new(BlikColor::TRANSPARENT));
+        let size = self.context.native_target_size;
+        std::mem::take(&mut self.layers)
+            .into_frame_graph(list, size.width as u32, size.height as u32)
+            .map(Some)
+            .map_err(io::Error::other)
+    }
     pub(crate) fn revalidate_samples(&mut self) -> io::Result<()> {
         self.samples.revalidate()
     }
@@ -124,6 +157,14 @@ impl BlikSceneRecorder {
             retryable_failure: false,
             clip_run: None,
             mesh_vertices: 0,
+            paint_origin: PointF::default(),
+            paint_size: Size::default(),
+            nested: None,
+            nested_depth: 0,
+            graph_generation: Rc::new(()),
+            layers: LayerRenderBatch::new(),
+            draw_samples: DrawSamples::default(),
+            layer_samples: DrawSamples::default(),
         }
     }
 
@@ -192,6 +233,14 @@ impl BlikSceneRecorder {
         self.retryable_failure = false;
         self.clip_run = None;
         self.mesh_vertices = 0;
+        self.paint_origin = PointF::new(f64::from(viewport.x()), f64::from(viewport.y()));
+        self.paint_size = size;
+        self.nested = None;
+        self.nested_depth = 0;
+        self.graph_generation = Rc::new(());
+        self.layers = LayerRenderBatch::new();
+        self.draw_samples = DrawSamples::default();
+        self.layer_samples = DrawSamples::default();
         self.list = Some(DisplayList::new(BlikColor::TRANSPARENT));
         Ok(())
     }
@@ -199,9 +248,9 @@ impl BlikSceneRecorder {
     /// The ordinary list path cannot discard live input-owner obligations.
     pub fn finish(&mut self) -> io::Result<DisplayList> {
         let recorded = self.finish_recorded()?;
-        if !recorded.samples.is_empty() {
+        if !recorded.samples.is_empty() || recorded.layers.staged_usage().0 != 0 {
             return Err(io::Error::other(
-                "external samples require a recorded output submission",
+                "external samples or nested layers require a recorded output submission",
             ));
         }
         Ok(recorded.list)
@@ -217,7 +266,12 @@ impl BlikSceneRecorder {
             .take()
             .ok_or_else(|| io::Error::other("no Blik recording"))?;
         let mut samples = std::mem::take(&mut self.samples);
-        samples.prune_unused();
+        let mut uses = std::mem::take(&mut self.layer_samples);
+        uses.append(std::mem::take(&mut self.draw_samples));
+        samples.prune_unused(&uses);
+        let layers = std::mem::take(&mut self.layers);
+        self.graph_generation = Rc::new(());
+
         if !self.state.rounded_clips().is_empty() {
             self.fail("unbalanced Blik clips");
         }
@@ -236,6 +290,7 @@ impl BlikSceneRecorder {
         Ok(BlikRecordedFrame {
             list,
             samples,
+            layers,
             device: self.factory.device().clone(),
             context,
         })
@@ -257,6 +312,12 @@ impl BlikSceneRecorder {
         self.list = None;
         self.clip_run = None;
         self.mesh_vertices = 0;
+        self.layers = LayerRenderBatch::new();
+        self.graph_generation = Rc::new(());
+        self.draw_samples = DrawSamples::default();
+        self.layer_samples = DrawSamples::default();
+        self.nested = None;
+        self.nested_depth = 0;
         self.context = None;
         self.samples = FrameSamples::default();
         self.state.paint_clip = None;
@@ -292,12 +353,16 @@ impl BlikSceneRecorder {
         true
     }
 
-    fn device_point(context: &OutputRenderContext, logical: PointF) -> PointF {
-        let origin = context.logical_viewport.top_left();
-        let x = (logical.x - f64::from(origin.x)) * context.scale;
-        let y = (logical.y - f64::from(origin.y)) * context.scale;
-        let w = f64::from(context.native_target_size.width);
-        let h = f64::from(context.native_target_size.height);
+    fn device_point(
+        context: &OutputRenderContext,
+        origin: PointF,
+        size: Size,
+        logical: PointF,
+    ) -> PointF {
+        let x = (logical.x - origin.x) * context.scale;
+        let y = (logical.y - origin.y) * context.scale;
+        let w = f64::from(size.width);
+        let h = f64::from(size.height);
         match context.transform {
             1 => PointF::new(y, h - x),
             2 => PointF::new(w - x, h - y),
@@ -312,9 +377,19 @@ impl BlikSceneRecorder {
     // preserve that step and its bottom-inclusive horizontal tie rule.
     fn covered_rect(&mut self, logical: RectF) -> Option<BlikRect> {
         let context = self.context.as_ref()?;
-        let size = context.native_target_size;
-        let a = Self::device_point(context, logical.top_left());
-        let b = Self::device_point(context, logical.bottom_right());
+        let size = self.paint_size;
+        let a = Self::device_point(
+            context,
+            self.paint_origin,
+            self.paint_size,
+            logical.top_left(),
+        );
+        let b = Self::device_point(
+            context,
+            self.paint_origin,
+            self.paint_size,
+            logical.bottom_right(),
+        );
         let width = f64::from(size.width);
         let height = f64::from(size.height);
         let grid = 2f64.powi(
@@ -349,8 +424,18 @@ impl BlikSceneRecorder {
 
     fn device_rect(&mut self, logical: RectF) -> Option<BlikRect> {
         let context = self.context.as_ref()?;
-        let a = Self::device_point(context, logical.top_left());
-        let b = Self::device_point(context, logical.bottom_right());
+        let a = Self::device_point(
+            context,
+            self.paint_origin,
+            self.paint_size,
+            logical.top_left(),
+        );
+        let b = Self::device_point(
+            context,
+            self.paint_origin,
+            self.paint_size,
+            logical.bottom_right(),
+        );
         if [a.x, a.y, b.x, b.y].iter().any(|v| !v.is_finite()) {
             self.fail("nonfinite Blik raster edge");
             return None;
@@ -380,6 +465,15 @@ impl BlikSceneRecorder {
     }
 
     fn device_clip(&mut self) -> Option<BlikRect> {
+        if let Some(nested) = &self.nested {
+            let r = nested.scissor;
+            return Some(BlikRect::new(
+                r.x() as f32,
+                r.y() as f32,
+                r.width() as f32,
+                r.height() as f32,
+            ));
+        }
         let size = self.viewport_size();
         let mut clip = BlikRect::new(0., 0., size.width as f32, size.height as f32);
         if let Some(logical) = self.state.paint_clip {
@@ -442,8 +536,18 @@ impl BlikSceneRecorder {
             if shape.bounds.is_empty() && matches!(operation, ClipOperation::Outside) {
                 continue;
             }
-            let p = Self::device_point(context, shape.bounds.top_left());
-            let q = Self::device_point(context, shape.bounds.bottom_right());
+            let p = Self::device_point(
+                context,
+                self.paint_origin,
+                self.paint_size,
+                shape.bounds.top_left(),
+            );
+            let q = Self::device_point(
+                context,
+                self.paint_origin,
+                self.paint_size,
+                shape.bounds.bottom_right(),
+            );
             let mut rx = shape.radius * shape.radius_scale.width * context.scale;
             let mut ry = shape.radius * shape.radius_scale.height * context.scale;
             if matches!(context.transform, 1 | 3) {
@@ -527,8 +631,31 @@ impl BlikSceneRecorder {
         Some(converted)
     }
 
+    fn content_mapping(&self, texture: &dyn Texture) -> AffineTransform {
+        let Some(local) = texture.downcast_ref::<BlikTexture>() else {
+            return AffineTransform::default();
+        };
+        let Some(content) = local.content else {
+            return AffineTransform::default();
+        };
+        let w = f64::from(local.size.width);
+        let h = f64::from(local.size.height);
+        AffineTransform::new(
+            content.width() / w,
+            0.,
+            0.,
+            content.height() / h,
+            content.x() / w,
+            content.y() / h,
+        )
+    }
+
     fn texture_for_draw(&mut self, texture: &dyn Texture, alpha: f32) -> Option<GpuTexture> {
         let gpu = if let Some(local) = texture.downcast_ref::<BlikTexture>() {
+            if !self.can_reuse_texture(texture) {
+                self.fail("stale or foreign Blik texture owner");
+                return None;
+            }
             local.gpu.clone()
         } else if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
             let Some(gpu) = self.samples.texture(imported) else {
@@ -554,13 +681,10 @@ impl BlikSceneRecorder {
     fn raster_geometry(&self) -> Option<RasterGeometry> {
         let c = self.context.as_ref()?;
         Some(RasterGeometry {
-            origin: PointF::new(
-                f64::from(c.logical_viewport.x()),
-                f64::from(c.logical_viewport.y()),
-            ),
+            origin: self.paint_origin,
             scale: c.scale,
             transform: c.transform,
-            size: c.native_target_size,
+            size: self.paint_size,
             precision_bits: self.factory.device().raster_subpixel_precision_bits(),
         })
     }
@@ -614,7 +738,7 @@ impl BlikSceneRecorder {
                 .with_tint(BlikColor::rgba(1., 1., 1., alpha)),
         );
         if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
-            self.samples.mark_drawn(imported);
+            self.draw_samples.mark_drawn(imported);
         }
     }
 
@@ -680,9 +804,24 @@ impl BlikSceneRecorder {
             return;
         };
         let context = self.context.as_ref().unwrap();
-        let d0 = Self::device_point(context, target.top_left());
-        let d1 = Self::device_point(context, target.top_right());
-        let d2 = Self::device_point(context, target.bottom_left());
+        let d0 = Self::device_point(
+            context,
+            self.paint_origin,
+            self.paint_size,
+            target.top_left(),
+        );
+        let d1 = Self::device_point(
+            context,
+            self.paint_origin,
+            self.paint_size,
+            target.top_right(),
+        );
+        let d2 = Self::device_point(
+            context,
+            self.paint_origin,
+            self.paint_size,
+            target.bottom_left(),
+        );
         let sx = s1 - s0;
         let sy = s2 - s0;
         let dx = d1 - d0;
@@ -738,7 +877,7 @@ impl BlikSceneRecorder {
         self.paint_started = true;
         self.list.as_mut().unwrap().push_image_brush(sprite);
         if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
-            self.samples.mark_drawn(imported);
+            self.draw_samples.mark_drawn(imported);
         }
     }
 
@@ -765,9 +904,140 @@ impl BlikSceneRecorder {
             size,
             format,
             metadata: TextureMetadata::default(),
+            owner: self.state.identity(),
+            produced_in: None,
+            content: None,
         };
         texture.metadata.content_opaque.set(!format.has_alpha());
         Some(Box::new(texture))
+    }
+}
+
+/// Scoped child paint: preserves the actual recorder/cache owner while
+/// restoring the parent context, masks and ordered list even on unwind.
+struct NestedPaintGuard<'a> {
+    renderer: &'a mut BlikSceneRecorder,
+    state: RenderPaintState,
+    parent_list: Option<DisplayList>,
+    parent_context: Option<OutputRenderContext>,
+    parent_origin: PointF,
+    parent_size: Size,
+    parent_nested: Option<NestedPaint>,
+    parent_depth: usize,
+    parent_clips: Option<ClipRun>,
+    parent_samples: DrawSamples,
+    parent_mesh_vertices: usize,
+    parent_painted: bool,
+    completed: bool,
+}
+impl<'a> NestedPaintGuard<'a> {
+    fn new(
+        renderer: &'a mut BlikSceneRecorder,
+        geometry: &NestedTextureGeometry,
+        clip: Rect,
+        scissor: Rect,
+        previous: Option<GpuTexture>,
+    ) -> Self {
+        let state = RenderPaintState::take(&mut renderer.state);
+        let parent_list = renderer.list.take();
+        let parent_context = renderer.context.take();
+        let parent_origin = renderer.paint_origin;
+        let parent_size = renderer.paint_size;
+        let parent_nested = renderer.nested.take();
+        let parent_depth = renderer.nested_depth;
+        let parent_clips = renderer.clip_run.take();
+        let parent_samples = std::mem::take(&mut renderer.draw_samples);
+        let parent_mesh_vertices = renderer.mesh_vertices;
+        let parent_painted = renderer.paint_started;
+        let mut output = parent_context.as_ref().expect("validated parent").clone();
+        output.transform = 0;
+        renderer.state.set_output_context(output.clone());
+        renderer
+            .state
+            .set_source_color_description(ColorDescription::default());
+        renderer.state.paint_clip = Some(clip);
+        renderer.state.auth_ui_painted = false;
+        renderer.context = Some(output);
+        renderer.paint_origin = geometry.origin;
+        renderer.paint_size = geometry.size;
+        renderer.nested = Some(NestedPaint { scissor, previous });
+        renderer.nested_depth = parent_depth + 1;
+        renderer.list = Some(DisplayList::new(BlikColor::TRANSPARENT));
+        renderer.mesh_vertices = 0;
+        renderer.paint_started = false;
+        Self {
+            renderer,
+            state,
+            parent_list,
+            parent_context,
+            parent_origin,
+            parent_size,
+            parent_nested,
+            parent_depth,
+            parent_clips,
+            parent_samples,
+            parent_mesh_vertices,
+            parent_painted,
+            completed: false,
+        }
+    }
+    fn finish(&mut self, geometry: &NestedTextureGeometry) -> Option<Box<dyn Texture>> {
+        if !self.renderer.valid()
+            || self.renderer.state.auth_ui_painted
+            || self.renderer.state.rounded_clips() != self.state.rounded.as_slice()
+        {
+            self.renderer
+                .fail("invalid or unbalanced Blik nested paint");
+            return None;
+        }
+        self.renderer.flush_clip_run();
+        if self.renderer.failure.is_some() {
+            return None;
+        }
+        let Some(list) = self.renderer.list.take() else {
+            self.renderer.fail("missing Blik child paint");
+            return None;
+        };
+        let Ok(gpu) = self.renderer.layers.push_retained_on(
+            &self.renderer.factory,
+            list,
+            geometry.size.width as u32,
+            geometry.size.height as u32,
+        ) else {
+            self.renderer.fail("Blik nested layer allocation or budget");
+            return None;
+        };
+        self.renderer
+            .layer_samples
+            .append(std::mem::take(&mut self.renderer.draw_samples));
+        self.completed = true;
+        Some(Box::new(BlikTexture {
+            gpu,
+            size: geometry.size,
+            format: PixelFormat::Rgba8888,
+            metadata: TextureMetadata::default(),
+            owner: self.renderer.state.identity(),
+            produced_in: Some(Rc::downgrade(&self.renderer.graph_generation)),
+            content: Some(geometry.content),
+        }))
+    }
+}
+impl Drop for NestedPaintGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.renderer.fail("Blik nested pass aborted");
+        }
+        self.renderer.list = self.parent_list.take();
+        self.renderer.context = self.parent_context.take();
+        self.renderer.paint_origin = self.parent_origin;
+        self.renderer.paint_size = self.parent_size;
+        self.renderer.nested = self.parent_nested.take();
+        self.renderer.nested_depth = self.parent_depth;
+        self.renderer.clip_run = self.parent_clips.take();
+        self.renderer.draw_samples = std::mem::take(&mut self.parent_samples);
+        self.renderer.mesh_vertices = self.parent_mesh_vertices;
+        self.renderer.paint_started = self.parent_painted || self.completed;
+        self.state.restore(&mut self.renderer.state);
     }
 }
 
@@ -803,9 +1073,11 @@ impl Renderer for BlikSceneRecorder {
         self.state.set_output_context(context);
     }
     fn viewport_size(&self) -> Size {
-        self.context
-            .as_ref()
-            .map_or(Size::default(), |c| c.native_target_size)
+        if self.context.is_some() {
+            self.paint_size
+        } else {
+            Size::default()
+        }
     }
     fn fail_frame(&mut self) {
         self.fail("Lawn scene failed");
@@ -814,19 +1086,66 @@ impl Renderer for BlikSceneRecorder {
         if !self.valid() {
             return;
         }
-        if !self.state.rounded_clips().is_empty() || self.state.paint_clip.is_some() {
+        if self.nested.is_none()
+            && (!self.state.rounded_clips().is_empty() || self.state.paint_clip.is_some())
+        {
             self.fail("clipped clear not qualified");
             return;
         }
         if let Some(color) = self.color(color) {
-            // Clear is a whole-target overwrite; previously recorded color
-            // draws are no longer visible. Unsupported earlier draws still
-            // latch failure and cannot be hidden by clear.
             self.paint_started = true;
-            self.list = Some(DisplayList::new(color));
+            let mut list = DisplayList::new(color);
+            if let Some(nested) = &self.nested {
+                if let Some(previous) = &nested.previous {
+                    // Exact unchanged pixels are copied by integer-nearest
+                    // sprite draws into transparent backing. Only the repair
+                    // scissor receives the clear and newly painted contents.
+                    list = DisplayList::new(BlikColor::TRANSPARENT);
+                    let r = nested.scissor;
+                    let w = self.paint_size.width;
+                    let h = self.paint_size.height;
+                    for outside in [
+                        Rect::from_edges(0, 0, w, r.top()),
+                        Rect::from_edges(0, r.bottom(), w, h),
+                        Rect::from_edges(0, r.top(), r.left(), r.bottom()),
+                        Rect::from_edges(r.right(), r.top(), w, r.bottom()),
+                    ] {
+                        if !outside.is_empty() {
+                            list.push_texture(
+                                TextureSprite::new(
+                                    previous.clone(),
+                                    BlikRect::new(
+                                        outside.x() as f32,
+                                        outside.y() as f32,
+                                        outside.width() as f32,
+                                        outside.height() as f32,
+                                    ),
+                                )
+                                .with_source(SourceRect::new(
+                                    outside.x() as u32,
+                                    outside.y() as u32,
+                                    outside.width() as u32,
+                                    outside.height() as u32,
+                                ))
+                                .with_sampling(Sampling::Nearest),
+                            );
+                        }
+                    }
+                    list.push_quad(Quad::new(
+                        BlikRect::new(
+                            r.x() as f32,
+                            r.y() as f32,
+                            r.width() as f32,
+                            r.height() as f32,
+                        ),
+                        color,
+                    ));
+                }
+            }
+            self.list = Some(list);
             self.clip_run = None;
             self.mesh_vertices = 0;
-            self.samples = FrameSamples::default();
+            self.draw_samples = DrawSamples::default();
         }
     }
     fn fill_rect(&mut self, rect: Rect, color: Color) {
@@ -839,7 +1158,7 @@ impl Renderer for BlikSceneRecorder {
         self.draw_texture_f(texture, RectF::from(target), alpha);
     }
     fn draw_texture_f(&mut self, texture: &dyn Texture, target: RectF, alpha: f32) {
-        self.record_texture(texture, target, alpha, &AffineTransform::default());
+        self.record_texture(texture, target, alpha, &self.content_mapping(texture));
     }
     fn draw_texture_mapped(
         &mut self,
@@ -882,7 +1201,7 @@ impl Renderer for BlikSceneRecorder {
         }
         let Some(vertices) = self
             .raster_geometry()
-            .and_then(|g| g.quad(target, transform, &AffineTransform::default()))
+            .and_then(|g| g.quad(target, transform, &self.content_mapping(texture)))
         else {
             self.fail("invalid Blik transformed geometry");
             return;
@@ -935,7 +1254,7 @@ impl Renderer for BlikSceneRecorder {
         }
         let Some(vertices) = self
             .raster_geometry()
-            .and_then(|g| g.grid(points, columns, rows, &AffineTransform::default(), false))
+            .and_then(|g| g.grid(points, columns, rows, &self.content_mapping(texture), false))
         else {
             self.fail("invalid Blik texture grid");
             return;
@@ -974,13 +1293,61 @@ impl Renderer for BlikSceneRecorder {
     }
     fn render_to_texture(
         &mut self,
-        _: &mut Option<Box<dyn Texture>>,
-        _: Rect,
-        _: Rect,
-        _: &mut dyn FnMut(&mut dyn Renderer),
+        texture: &mut Option<Box<dyn Texture>>,
+        bounds: Rect,
+        repaint: Rect,
+        paint: &mut dyn FnMut(&mut dyn Renderer),
     ) -> bool {
-        self.fail("nested texture pass not qualified");
-        false
+        if !self.valid() || self.nested_depth >= 16 {
+            self.fail("Blik nested paint unavailable or too deep");
+            return false;
+        }
+        let origin = self.state.output_context().logical_viewport.top_left();
+        let Some(geometry) = NestedTextureGeometry::new(
+            bounds,
+            PointF::new(f64::from(origin.x), f64::from(origin.y)),
+            self.state.raster_scale(),
+        ) else {
+            self.fail("invalid Blik nested texture geometry");
+            return false;
+        };
+        let mut scissor = Rect::from(geometry.size);
+        let mut previous = None;
+        if !repaint.is_empty()
+            && let Some(old) = texture
+                .as_deref()
+                .and_then(|t| t.downcast_ref::<BlikTexture>())
+            && old.content.is_some()
+            && old.size == geometry.size
+            && self.can_reuse_texture(old)
+        {
+            let partial = geometry.repaint_scissor(repaint);
+            if !partial.is_empty() && partial != scissor {
+                scissor = partial;
+                previous = Some(old.gpu.clone());
+            }
+        }
+        let clip = if previous.is_none() {
+            bounds
+        } else {
+            bounds.intersected(repaint.adjusted(-1, -1, 1, 1))
+        };
+        let mut guard = NestedPaintGuard::new(self, &geometry, clip, scissor, previous);
+        guard.renderer.clear(Color {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 0.,
+        });
+        paint(guard.renderer);
+        let result = guard.finish(&geometry);
+        drop(guard);
+        if let Some(result) = result {
+            *texture = Some(result);
+            true
+        } else {
+            false
+        }
     }
     fn render_to_image(
         &mut self,
@@ -1091,9 +1458,23 @@ impl Renderer for BlikSceneRecorder {
         }
     }
     fn can_reuse_texture(&self, texture: &dyn Texture) -> bool {
-        texture
-            .downcast_ref::<BlikTexture>()
-            .is_some_and(|t| self.factory.owns(&t.gpu))
+        self.failure.is_none()
+            && texture.downcast_ref::<BlikTexture>().is_some_and(|t| {
+                t.owner.ptr_eq(&self.state.identity())
+                    && self.factory.owns(&t.gpu)
+                    && (t.gpu.is_ready()
+                        || (self.list.is_some()
+                            && t.produced_in
+                                .as_ref()
+                                .is_some_and(|p| p.ptr_eq(&Rc::downgrade(&self.graph_generation)))))
+            })
+    }
+    fn texture_cache_set_ready(&self, set: &super::renderer::TextureSet) -> bool {
+        self.failure.is_none()
+            && set
+                .iter()
+                .flatten()
+                .all(|t| self.can_reuse_texture(t.as_ref()))
     }
 }
 impl TextureUploader for BlikSceneRecorder {
@@ -1708,5 +2089,144 @@ mod geometry_tests {
             }
         }
         println!("24 transformed/grid frames, 10368 pixels, max channel delta {max_diff}");
+    }
+    #[test]
+    #[ignore = "requires Vulkan ICD; offscreen only"]
+    fn retained_nested_passes_and_partial_repair_match_legacy() {
+        use blik_runtime::TargetFrameRenderer;
+        let size = Size::new(24, 18);
+        let mut blik = TargetFrameRenderer::new().unwrap();
+        let factory = blik.texture_factory();
+        let atlas = blik.create_atlas(1, 1, 1).unwrap();
+        let mut recorder = BlikSceneRecorder::new(factory.clone());
+        let other = BlikSceneRecorder::new(factory.clone());
+        let device = VulkanDevice::open_offscreen().unwrap();
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut legacy = VulkanRenderer::new(device).unwrap();
+        let color = |r, g, b, a| Color { r, g, b, a };
+        let mut max_diff = 0;
+        for scale in [1., 1.5] {
+            for transform in 0..4 {
+                let (w, h) = if transform % 2 == 0 {
+                    (24., 18.)
+                } else {
+                    (18., 24.)
+                };
+                let context = OutputRenderContext {
+                    logical_viewport: Rect::new(-12, 20, (w / scale) as i32, (h / scale) as i32),
+                    native_target_size: size,
+                    native_content_rect: Rect::from(size),
+                    scale,
+                    transform,
+                    ..Default::default()
+                };
+                let mut cached_a = None;
+                let mut cached_b = None;
+                let bounds = Rect::new(-11, 21, 8, 8);
+                let inner = Rect::new(-10, 22, 3, 3);
+                for frame in 0..2 {
+                    legacy.set_output_context(context.clone());
+                    assert!(legacy.begin_frame(target.clone()));
+                    recorder.begin(context.clone()).unwrap();
+                    let repair = if frame == 0 {
+                        Rect::default()
+                    } else {
+                        Rect::new(-9, 24, 2, 2)
+                    };
+                    for (r, cached) in [
+                        (&mut recorder as &mut dyn Renderer, &mut cached_a),
+                        (&mut legacy as &mut dyn Renderer, &mut cached_b),
+                    ] {
+                        r.clear(color(0.1, 0.2, 0.3, 1.));
+                        assert!(r.render_to_texture(cached, bounds, repair, &mut |r| {
+                            r.fill_rect(
+                                bounds,
+                                if frame == 0 {
+                                    color(1., 0., 0., 0.6)
+                                } else {
+                                    color(0., 1., 0., 0.5)
+                                },
+                            );
+                            let mut child = None;
+                            assert!(r.render_to_texture(
+                                &mut child,
+                                inner,
+                                Rect::default(),
+                                &mut |r| {
+                                    r.fill_rect(inner, color(0., 0., 1., 0.8));
+                                }
+                            ));
+                            r.draw_texture(child.as_deref().unwrap(), inner, 1.);
+                        }));
+                        assert!(r.can_reuse_texture(cached.as_deref().unwrap()));
+                        r.draw_texture(cached.as_deref().unwrap(), bounds, 1.);
+                    }
+                    let a = cached_a
+                        .as_deref()
+                        .unwrap()
+                        .downcast_ref::<BlikTexture>()
+                        .unwrap();
+                    assert!(!a.gpu.is_ready());
+                    assert!(!other.can_reuse_texture(a));
+                    let mut recorded = recorder.finish_recorded().unwrap();
+                    let graph = recorded.take_graph().unwrap().unwrap();
+                    assert_eq!(graph.intermediate_pass_count(), 2);
+                    let mut receipt = blik
+                        .submit_graph_target(
+                            graph,
+                            &atlas,
+                            factory.create_render_target(24, 18).unwrap(),
+                        )
+                        .unwrap();
+                    assert!(!a.gpu.is_ready());
+                    let actual = blik
+                        .wait_target(&mut receipt)
+                        .unwrap()
+                        .into_texture()
+                        .unwrap()
+                        .read_pixels()
+                        .unwrap();
+                    assert!(a.gpu.is_ready());
+                    assert!(!other.can_reuse_texture(a));
+                    let expected = legacy.finish_frame_readback().unwrap();
+                    for y in 0..18 {
+                        for x in 0..24 {
+                            let [a, r, g, b] = expected.pixel(x, y).to_be_bytes();
+                            let start = (y * 24 + x) as usize * 4;
+                            for (p, q) in actual[start..start + 4].iter().copied().zip([r, g, b, a])
+                            {
+                                let diff = p.abs_diff(q);
+                                max_diff = max_diff.max(diff);
+                                assert!(
+                                    diff <= 2,
+                                    "frame {frame}, scale {scale}, rotation {transform}, {x},{y}: {p} vs {q}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Cached output from a canceled graph cannot be inherited by the
+        // same renderer in a later attempt (nor by another same-device owner).
+        let context = OutputRenderContext {
+            native_target_size: size,
+            logical_viewport: Rect::from(size),
+            native_content_rect: Rect::from(size),
+            ..Default::default()
+        };
+        recorder.begin(context.clone()).unwrap();
+        let mut discarded = None;
+        assert!(recorder.render_to_texture(
+            &mut discarded,
+            Rect::new(0, 0, 4, 4),
+            Rect::default(),
+            &mut |r| r.fill_rect(Rect::new(0, 0, 4, 4), color(1., 1., 1., 1.))
+        ));
+        recorder.cancel_recording();
+        recorder.begin(context).unwrap();
+        assert!(!recorder.can_reuse_texture(discarded.as_deref().unwrap()));
+        recorder.cancel_recording();
+        println!("16 nested/repair frames, 6912 pixels, max channel delta {max_diff}");
     }
 }

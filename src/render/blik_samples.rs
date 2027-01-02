@@ -131,7 +131,6 @@ struct FrameSample {
     readers: Vec<Reader>,
     _claim: ForeignStorageClaim,
     prepared: Option<PreparedDmaBufSample>,
-    used: bool,
     attempted: bool,
     completed: bool,
 }
@@ -174,6 +173,29 @@ impl Drop for FrameSample {
         // current foreign graphics owner is withdrawn from new claims.
         *self.binding.state.borrow_mut() = BindingState::Unavailable;
         self.binding.claims.withdraw();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DrawSamples {
+    bindings: Vec<Rc<SampleBinding>>,
+}
+impl DrawSamples {
+    pub fn mark_drawn(&mut self, texture: &BlikImportedTexture) {
+        if !self
+            .bindings
+            .iter()
+            .any(|b| Rc::ptr_eq(b, &texture.binding))
+        {
+            self.bindings.push(texture.binding.clone());
+        }
+    }
+    pub fn append(&mut self, other: Self) {
+        for binding in other.bindings {
+            if !self.bindings.iter().any(|b| Rc::ptr_eq(b, &binding)) {
+                self.bindings.push(binding);
+            }
+        }
     }
 }
 
@@ -272,7 +294,6 @@ impl FrameSamples {
             readers: vec![Reader::new(sample)],
             _claim: claim,
             prepared: Some(prepared),
-            used: false,
             attempted: false,
             completed: false,
         });
@@ -286,21 +307,15 @@ impl FrameSamples {
             .and_then(|entry| entry.prepared.as_ref().map(|p| p.texture().clone()))
     }
 
-    pub fn mark_drawn(&mut self, texture: &BlikImportedTexture) {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| Rc::ptr_eq(&e.binding, &texture.binding))
-        {
-            entry.used = true;
-        }
-    }
-
-    /// Completely clipped samples had no actual display-list draw. Their
-    /// unsubmitted semaphore preparations must roll back, not create
-    /// synthetic ownership work or fail an otherwise complete frame.
-    pub fn prune_unused(&mut self) {
-        self.entries.retain(|entry| entry.used);
+    /// Completely clipped or overwritten samples must roll back instead of
+    /// claiming GPU access. The final union describes actual root and child
+    /// painter lists, not just samples retained during preflight.
+    pub fn prune_unused(&mut self, used: &DrawSamples) {
+        self.entries.retain(|entry| {
+            used.bindings
+                .iter()
+                .any(|binding| Rc::ptr_eq(binding, &entry.binding))
+        });
     }
 
     pub fn take_pending(&mut self) -> Vec<SyncFence> {

@@ -174,6 +174,64 @@ pub struct RenderState {
     pub frame_period: f64,
     pub backdrop_scope: u64,
 }
+#[cfg(feature = "vulkan")]
+pub(super) struct RenderPaintState {
+    output: OutputRenderContext,
+    scale: f64,
+    source: ColorDescription,
+    presentation: Option<PresentationSubmission>,
+    capturing: bool,
+    backdrop_scope: u64,
+    paint_clip: Option<Rect>,
+    auth_painted: bool,
+    pub(super) rounded: Vec<RoundedShape>,
+    window_corners: Option<WindowCorners>,
+    opacity: f32,
+    overwrite: bool,
+    suppress_outlines: bool,
+    suppress_blur: bool,
+    reveal_hidden: bool,
+}
+#[cfg(feature = "vulkan")]
+impl RenderPaintState {
+    pub(super) fn take(state: &mut RenderState) -> Self {
+        Self {
+            output: state.output_context().clone(),
+            scale: state.raster_scale(),
+            source: state.source_color_description(),
+            presentation: state.presentation_submission.take(),
+            capturing: state.capturing,
+            backdrop_scope: std::mem::take(&mut state.backdrop_scope),
+            paint_clip: state.paint_clip.take(),
+            auth_painted: state.auth_ui_painted,
+            rounded: state.rounded_clips().to_vec(),
+            window_corners: state.window_corners,
+            opacity: state.opacity_scale,
+            overwrite: state.overwrite_opaque,
+            suppress_outlines: state.suppress_window_outlines,
+            suppress_blur: state.suppress_background_blur,
+            reveal_hidden: state.reveal_hidden_surfaces,
+        }
+    }
+    pub(super) fn restore(&mut self, state: &mut RenderState) {
+        state.set_output_context(self.output.clone());
+        state.set_raster_scale(self.scale);
+        state.set_source_color_description(self.source);
+        state.presentation_submission = self.presentation.take();
+        state.capturing = self.capturing;
+        state.backdrop_scope = self.backdrop_scope;
+        state.paint_clip = self.paint_clip;
+        state.auth_ui_painted = self.auth_painted;
+        state.replace_rounded_clips(std::mem::take(&mut self.rounded));
+        state.window_corners = self.window_corners;
+        state.opacity_scale = self.opacity;
+        state.overwrite_opaque = self.overwrite;
+        state.suppress_window_outlines = self.suppress_outlines;
+        state.suppress_background_blur = self.suppress_blur;
+        state.reveal_hidden_surfaces = self.reveal_hidden;
+    }
+}
+
 impl Default for RenderState {
     fn default() -> Self {
         Self {

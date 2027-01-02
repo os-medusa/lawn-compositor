@@ -18,7 +18,7 @@ use super::{
     renderer::{
         AnimationLandingTexture, AnimationSnapshot, AnimationSnapshotCallback,
         AnimationSnapshotRequest, Color, MappedRect, RenderState, Renderer, ShadowLobe,
-        TextureUploader, WindowCorners, opaque_backdrop,
+        TextureUploader, opaque_backdrop,
     },
     rounded_shape::{RoundedShape, continuous_corners},
     shape_mask::{ShapeRaster, rasterize_shape},
@@ -1811,26 +1811,14 @@ impl VulkanRenderer {
         if !scale.is_finite() || scale <= 0. {
             return Err(VulkanError::Invalid("nested raster scale"));
         }
-        // Source GlRenderPass fractional allocation and pixel-aligned
-        // coverage, independent of current native output transform.
         let origin = self.state.output_context().logical_viewport.top_left();
-        let origin = PointF::new(f64::from(origin.x), f64::from(origin.y));
-        let device_rect = RectF::new(
-            (f64::from(bounds.x()) - origin.x) * scale,
-            (f64::from(bounds.y()) - origin.y) * scale,
-            f64::from(bounds.width()) * scale,
-            f64::from(bounds.height()) * scale,
-        );
-        let coverage = device_rect.to_enclosing_rect();
-        let fractional = i32::from(scale != scale.floor());
-        let size = Size::new(
-            ((f64::from(bounds.width()) * scale).ceil() as i32)
-                .checked_add(fractional)
-                .ok_or(VulkanError::Invalid("nested texture width"))?,
-            ((f64::from(bounds.height()) * scale).ceil() as i32)
-                .checked_add(fractional)
-                .ok_or(VulkanError::Invalid("nested texture height"))?,
-        );
+        let geometry = super::raster_geometry::NestedTextureGeometry::new(
+            bounds,
+            PointF::new(f64::from(origin.x), f64::from(origin.y)),
+            scale,
+        )
+        .ok_or(VulkanError::Invalid("nested texture geometry"))?;
+        let size = geometry.size;
         let mut scissor = Rect::from(size);
         let mut previous = None;
         if !repaint.is_empty()
@@ -1842,15 +1830,7 @@ impl VulkanRenderer {
             && old.image().belongs_to(&self.device)
             && self.sample_ready(&old.image())
         {
-            let partial = RectF::new(
-                (f64::from(repaint.x()) - origin.x) * scale,
-                (f64::from(repaint.y()) - origin.y) * scale,
-                f64::from(repaint.width()) * scale,
-                f64::from(repaint.height()) * scale,
-            )
-            .to_enclosing_rect()
-            .translated(-coverage.x(), -coverage.y())
-            .intersected(scissor);
+            let partial = geometry.repaint_scissor(repaint);
             if !partial.is_empty() && partial != scissor {
                 scissor = partial;
                 previous = Some(old.image());
@@ -1866,18 +1846,13 @@ impl VulkanRenderer {
         } else {
             bounds.intersected(repaint.adjusted(-1, -1, 1, 1))
         };
-        let texture_content =
-            device_rect.translated(-f64::from(coverage.x()), -f64::from(coverage.y()));
+        let texture_content = geometry.content;
         let spec = NestedSpec {
             target,
             output,
             content: Rect::from(size),
             texture_content: Some(texture_content),
-            origin: origin
-                + PointF::new(
-                    f64::from(coverage.x()) / scale,
-                    f64::from(coverage.y()) / scale,
-                ),
+            origin: geometry.origin,
             scissor,
             clip: Some(clip),
             previous,
@@ -4555,66 +4530,22 @@ struct NestedSpec {
     clear_clips: bool,
 }
 struct NestedState {
-    output: OutputRenderContext,
-    scale: f64,
-    source: ColorDescription,
-    presentation: Option<PresentationSubmission>,
-    capturing: bool,
-    backdrop_scope: u64,
-    paint_clip: Option<Rect>,
-    auth_painted: bool,
-    rounded: Vec<RoundedShape>,
+    paint: super::renderer::RenderPaintState,
     outline: RoundedShape,
     outline_width: f64,
-    window_corners: Option<WindowCorners>,
-    opacity: f32,
-    overwrite: bool,
-    suppress_outlines: bool,
-    suppress_blur: bool,
-    reveal_hidden: bool,
 }
 impl NestedState {
     fn take(renderer: &mut VulkanRenderer) -> Self {
         Self {
-            output: renderer.state.output_context().clone(),
-            scale: renderer.state.raster_scale(),
-            source: renderer.state.source_color_description(),
-            presentation: renderer.state.presentation_submission.take(),
-            capturing: renderer.state.capturing,
-            backdrop_scope: std::mem::take(&mut renderer.state.backdrop_scope),
-            paint_clip: renderer.state.paint_clip.take(),
-            auth_painted: renderer.state.auth_ui_painted,
-            rounded: renderer.state.rounded_clips().to_vec(),
+            paint: super::renderer::RenderPaintState::take(&mut renderer.state),
             outline: renderer.outline,
             outline_width: renderer.outline_width,
-            window_corners: renderer.state.window_corners,
-            opacity: renderer.state.opacity_scale,
-            overwrite: renderer.state.overwrite_opaque,
-            suppress_outlines: renderer.state.suppress_window_outlines,
-            suppress_blur: renderer.state.suppress_background_blur,
-            reveal_hidden: renderer.state.reveal_hidden_surfaces,
         }
     }
     fn restore(&mut self, renderer: &mut VulkanRenderer) {
-        renderer.state.set_output_context(self.output.clone());
-        renderer.state.set_raster_scale(self.scale);
-        renderer.state.set_source_color_description(self.source);
-        renderer.state.presentation_submission = self.presentation.take();
-        renderer.state.capturing = self.capturing;
-        renderer.state.backdrop_scope = self.backdrop_scope;
-        renderer.state.paint_clip = self.paint_clip;
-        renderer.state.auth_ui_painted = self.auth_painted;
-        renderer
-            .state
-            .replace_rounded_clips(std::mem::take(&mut self.rounded));
+        self.paint.restore(&mut renderer.state);
         renderer.outline = self.outline;
         renderer.outline_width = self.outline_width;
-        renderer.state.window_corners = self.window_corners;
-        renderer.state.opacity_scale = self.opacity;
-        renderer.state.overwrite_opaque = self.overwrite;
-        renderer.state.suppress_window_outlines = self.suppress_outlines;
-        renderer.state.suppress_background_blur = self.suppress_blur;
-        renderer.state.reveal_hidden_surfaces = self.reveal_hidden;
     }
 }
 /// Root desk-capture guard; reuse the ordinary nested state snapshot but
@@ -4762,7 +4693,7 @@ impl<'a> NestedGuard<'a> {
         let expected = if self.clear_clips {
             &[][..]
         } else {
-            self.state.rounded.as_slice()
+            self.state.paint.rounded.as_slice()
         };
         if self.renderer.state.rounded_clips() != expected {
             self.renderer

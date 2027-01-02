@@ -312,3 +312,37 @@ rotations at both scales; all 10,368 pixel positions matched exactly.
 Ten Blik tests and 35 legacy Vulkan tests passed. This does not yet
 qualify private render-to-texture, crossfade, backdrop, capture or native
 session activation.
+
+### Retained nested texture passes and partial repaint
+
+Core Blik `26f6ba6353b36087a0cd99b22ddec7d232fcc999` introduces an
+explicit retained write-once layer: the exact successful graphics fence
+publishes only opted-in layer images, not private backdrop intermediates,
+and an external consumer's release observation is insufficient.
+`b077508aa8a1fceeda8bc3263b78abe11268549b` stages these allocations
+directly from TextureFactory without creating an auxiliary renderer.
+Linux adapter `0904a650e1a4ab79f0cce991f1bc958cb3c8d115` contains both.
+165 library tests, the dedicated real retained-layer test and 13 adapter
+tests passed, including combined external-sample/target retirement.
+
+The Lawn child painter shares logical rendering-state snapshot and exact
+fractional texture allocation geometry with the legacy implementation.
+It retains one renderer identity, restores parent state and painter list
+on scope exit/unwind, and submits nested children through a single frame
+graph. A partial repaint copies the four non-overlapping unchanged
+rectangles via exact nearest image sampling into a cleared new backing;
+only the repair scissor receives new paint. This is copy-on-write, never
+an in-place mutation of an in-flight image. Cache reuse requires its exact
+renderer owner and ready GPU texture or the precise current graph's
+producer. Sample leases are deduplicated for actual root and child draws;
+overwritten unused claims roll back.
+
+The 16 offscreen differential frames exercised nested children, full and
+partial repair, all rotations, scales 1/1.5 and fractional backing content;
+all 6,912 pixels matched the previous Vulkan renderer exactly. Tests
+also rejected a canceled producer and a different live recorder even
+on the same Vulkan device. Eleven Blik tests and 35 legacy Vulkan tests
+passed. Real GBM root graph with nested children remains a separate
+qualification from the offscreen differential and existing real native
+single-list and core external graph tests. Secure output, readback,
+backdrop/blur and activation remain gated.

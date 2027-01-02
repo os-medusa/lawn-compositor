@@ -331,3 +331,66 @@ pub(super) fn grid_triangle_vertices(
     }
     Some(result.into_boxed_slice())
 }
+
+/// Fractional backing allocation and exact visible content rectangle for
+/// a logical private texture pass. Independent of output orientation.
+pub(super) struct NestedTextureGeometry {
+    pub size: Size,
+    pub origin: PointF,
+    pub content: RectF,
+    coverage: lawn_toolkit::base::geometry::Rect,
+    viewport_origin: PointF,
+    scale: f64,
+}
+impl NestedTextureGeometry {
+    pub(super) fn new(
+        bounds: lawn_toolkit::base::geometry::Rect,
+        viewport_origin: PointF,
+        scale: f64,
+    ) -> Option<Self> {
+        if bounds.is_empty() || !scale.is_finite() || scale <= 0. {
+            return None;
+        }
+        let device_rect = RectF::new(
+            (f64::from(bounds.x()) - viewport_origin.x) * scale,
+            (f64::from(bounds.y()) - viewport_origin.y) * scale,
+            f64::from(bounds.width()) * scale,
+            f64::from(bounds.height()) * scale,
+        );
+        let coverage = device_rect.to_enclosing_rect();
+        let fractional = i32::from(scale != scale.floor());
+        let size = Size::new(
+            ((f64::from(bounds.width()) * scale).ceil() as i32).checked_add(fractional)?,
+            ((f64::from(bounds.height()) * scale).ceil() as i32).checked_add(fractional)?,
+        );
+        if size.is_empty() {
+            return None;
+        }
+        Some(Self {
+            size,
+            origin: viewport_origin
+                + PointF::new(
+                    f64::from(coverage.x()) / scale,
+                    f64::from(coverage.y()) / scale,
+                ),
+            content: device_rect.translated(-f64::from(coverage.x()), -f64::from(coverage.y())),
+            coverage,
+            viewport_origin,
+            scale,
+        })
+    }
+    pub(super) fn repaint_scissor(
+        &self,
+        repaint: lawn_toolkit::base::geometry::Rect,
+    ) -> lawn_toolkit::base::geometry::Rect {
+        RectF::new(
+            (f64::from(repaint.x()) - self.viewport_origin.x) * self.scale,
+            (f64::from(repaint.y()) - self.viewport_origin.y) * self.scale,
+            f64::from(repaint.width()) * self.scale,
+            f64::from(repaint.height()) * self.scale,
+        )
+        .to_enclosing_rect()
+        .translated(-self.coverage.x(), -self.coverage.y())
+        .intersected(lawn_toolkit::base::geometry::Rect::from(self.size))
+    }
+}

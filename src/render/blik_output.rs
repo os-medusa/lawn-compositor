@@ -304,23 +304,56 @@ impl BlikOutputImage {
             return Err(invalid("Blik foreign graphics owner withdrawn"));
         }
         recorded.validate_for(&owner.texture_factory(), self.attrs.size())?;
+        let graph = recorded.take_graph()?;
         if recorded.samples.is_empty() {
+            if let Some(graph) = graph {
+                let sync = producer_sync(&self.attrs, producer_release)?;
+                // SAFETY: same exact native backing handoff as ordinary submit.
+                let receipt = unsafe {
+                    self.image.submit_graph(
+                        &mut owner.renderer,
+                        graph,
+                        &owner.atlas,
+                        sync,
+                        ForeignAcquireLayout::DiscardContents,
+                        ForeignReleaseLayout::General,
+                    )
+                }
+                .map_err(io::Error::other)?;
+                return Ok(BlikOutputSubmission {
+                    attrs: self.attrs,
+                    receipt,
+                    exported: false,
+                    samples: None,
+                });
+            }
             return unsafe { self.submit(owner, &recorded.list, producer_release) };
         }
         let sync = producer_sync(&self.attrs, producer_release)?;
         let samples = recorded.samples.take_for_submit()?;
-        // SAFETY: all PreparedSample dependencies revalidated and exact
-        // foreign claims retained by recorded.samples. Target proof supplied.
+        // SAFETY: all claims revalidated and retained, with the exact same
+        // native target proof. Every nested and root read shares this issue.
         let (receipt, sample_receipt) = unsafe {
-            self.image.submit_with_samples(
-                &mut owner.renderer,
-                &recorded.list,
-                &owner.atlas,
-                samples,
-                sync,
-                ForeignAcquireLayout::DiscardContents,
-                ForeignReleaseLayout::General,
-            )
+            match graph {
+                Some(graph) => self.image.submit_graph_with_samples(
+                    &mut owner.renderer,
+                    graph,
+                    &owner.atlas,
+                    samples,
+                    sync,
+                    ForeignAcquireLayout::DiscardContents,
+                    ForeignReleaseLayout::General,
+                ),
+                None => self.image.submit_with_samples(
+                    &mut owner.renderer,
+                    &recorded.list,
+                    &owner.atlas,
+                    samples,
+                    sync,
+                    ForeignAcquireLayout::DiscardContents,
+                    ForeignReleaseLayout::General,
+                ),
+            }
         }
         .map_err(io::Error::other)?;
         Ok(BlikOutputSubmission {
@@ -451,23 +484,56 @@ impl BlikReleasedOutput {
             return Err(invalid("Blik foreign graphics owner withdrawn"));
         }
         recorded.validate_for(&owner.texture_factory(), self.attrs.size())?;
+        let graph = recorded.take_graph()?;
         if recorded.samples.is_empty() {
+            if let Some(graph) = graph {
+                let sync = producer_sync(&self.attrs, consumer_release)?;
+                // SAFETY: same exact native backing handoff as ordinary submit.
+                let receipt = unsafe {
+                    self.image.submit_graph(
+                        &mut owner.renderer,
+                        graph,
+                        &owner.atlas,
+                        sync,
+                        ForeignAcquireLayout::General,
+                        ForeignReleaseLayout::General,
+                    )
+                }
+                .map_err(io::Error::other)?;
+                return Ok(BlikOutputSubmission {
+                    attrs: self.attrs,
+                    receipt,
+                    exported: false,
+                    samples: None,
+                });
+            }
             return unsafe { self.submit(owner, &recorded.list, consumer_release) };
         }
         let sync = producer_sync(&self.attrs, consumer_release)?;
         let samples = recorded.samples.take_for_submit()?;
-        // SAFETY: new consumer proof for this target; exact scene claims
-        // retained and revalidated immediately before the shared submission.
+        // SAFETY: all claims revalidated and retained, with the exact same
+        // native target proof. Every nested and root read shares this issue.
         let (receipt, sample_receipt) = unsafe {
-            self.image.submit_with_samples(
-                &mut owner.renderer,
-                &recorded.list,
-                &owner.atlas,
-                samples,
-                sync,
-                ForeignAcquireLayout::General,
-                ForeignReleaseLayout::General,
-            )
+            match graph {
+                Some(graph) => self.image.submit_graph_with_samples(
+                    &mut owner.renderer,
+                    graph,
+                    &owner.atlas,
+                    samples,
+                    sync,
+                    ForeignAcquireLayout::General,
+                    ForeignReleaseLayout::General,
+                ),
+                None => self.image.submit_with_samples(
+                    &mut owner.renderer,
+                    &recorded.list,
+                    &owner.atlas,
+                    samples,
+                    sync,
+                    ForeignAcquireLayout::General,
+                    ForeignReleaseLayout::General,
+                ),
+            }
         }
         .map_err(io::Error::other)?;
         Ok(BlikOutputSubmission {
