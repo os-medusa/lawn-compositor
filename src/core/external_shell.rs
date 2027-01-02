@@ -39,6 +39,9 @@ mod retry;
 
 const MAX_FAILURES: u32 = 4;
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
+// Longer than the client's separate geometry and initial-root timeouts.
+// This outer bound also covers a hang before its own loop/timers start.
+const STARTUP_GRACE: Duration = Duration::from_secs(45);
 const STOP_WAIT: Duration = Duration::from_millis(500);
 // One fixed native Shell program. It is never an ordinary client or a
 // selection inferred from the environment, packages or client metadata.
@@ -221,6 +224,49 @@ impl ChildStop {
     }
 }
 
+/// One deadline per child generation. Process lifetime alone never earns
+/// the stable-uptime reset. No recurring health poll or secondary event loop.
+struct StartupWatch {
+    deadline: Rc<Timer>,
+    qualified_at: Cell<Option<Instant>>,
+}
+impl StartupWatch {
+    fn new(ev: &Rc<EventLoop>) -> Rc<Self> {
+        let deadline = Timer::new(ev);
+        deadline.set_single_shot(true);
+        Rc::new(Self {
+            deadline,
+            qualified_at: Cell::new(None),
+        })
+    }
+
+    fn arm(
+        self: &Rc<Self>,
+        grace: Duration,
+        mapped: impl Fn() -> bool + 'static,
+        expired: impl Fn() + 'static,
+    ) -> io::Result<()> {
+        self.qualified_at.take();
+        let weak = Rc::downgrade(self);
+        self.deadline.on_timeout(move |_| {
+            if let Some(watch) = weak.upgrade() {
+                if mapped() {
+                    watch.qualified_at.set(Some(Instant::now()));
+                } else {
+                    expired();
+                }
+            }
+        });
+        self.deadline.start_with(grace)
+    }
+
+    fn finished_stably(&self) -> bool {
+        self.qualified_at
+            .take()
+            .is_some_and(|t| t.elapsed() >= STABLE_UPTIME)
+    }
+}
+
 struct Component {
     this: Weak<Self>,
     ev: Weak<EventLoop>,
@@ -233,7 +279,7 @@ struct Component {
     process: Rc<Process>,
     termination: ChildStop,
     timer: Rc<Timer>,
-    started_at: Cell<Option<Instant>>,
+    startup_watch: Rc<StartupWatch>,
     stopped: Cell<bool>,
 }
 impl Component {
@@ -273,7 +319,7 @@ impl Component {
             termination: ChildStop::new(ev, &process),
             process,
             timer: Timer::new(ev),
-            started_at: None.into(),
+            startup_watch: StartupWatch::new(ev),
             stopped: false.into(),
         });
         this.timer.set_single_shot(true);
@@ -375,7 +421,25 @@ impl Component {
         });
     }
 
+    fn startup_expired(&self) {
+        if self.stopped.get() {
+            return;
+        }
+        match self.unified_gate() {
+            retry::Gate::Terminal => self.terminal_unified(),
+            retry::Gate::Inactive => {
+                self.unified.policy.borrow_mut().inactive();
+                self.reap_withdrawn_child();
+            }
+            retry::Gate::Active => {
+                warn("lawn-shell startup timed out before an accepted surface mapped");
+                self.reap_withdrawn_child();
+            }
+        }
+    }
+
     fn revoke_child(&self) {
+        self.startup_watch.deadline.stop();
         // Disarm the exact current availability notification before dropping
         // its lease. A queued event from a predecessor cannot touch a successor.
         self.terminal_subscription.take();
@@ -464,11 +528,9 @@ impl Component {
         if self.process.is_running() {
             return;
         }
-        self.started_at.set(Some(Instant::now()));
         match self.start_child() {
             Ok(()) => {}
             Err(StartChildError::Deferred) => {
-                self.started_at.take();
                 if self.unified_gate() == retry::Gate::Terminal {
                     self.terminal_unified();
                 } else {
@@ -545,6 +607,28 @@ impl Component {
                 }
             })
             .ok_or(io::ErrorKind::NotConnected)?;
+        // Arm only on this newly admitted generation. Every revoke/reap cancels
+        // the timer before a replacement can be spawned.
+        let source = self.this.clone();
+        let receiver = self.this.clone();
+        self.startup_watch.arm(
+            STARTUP_GRACE,
+            move || {
+                source.upgrade().is_some_and(|this| {
+                    this.unified_gate() == retry::Gate::Active
+                        && this
+                            .authority
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(SupervisedShellLease::has_mapped_root)
+                })
+            },
+            move || {
+                if let Some(this) = receiver.upgrade() {
+                    this.startup_expired();
+                }
+            },
+        )?;
         self.terminal_subscription.replace(Some(terminal));
         self.authority.replace(Some(lease));
         Ok(())
@@ -552,16 +636,16 @@ impl Component {
     fn ended(&self, code: i32, signal: bool) {
         self.termination.reaped();
         self.revoke_child();
-        let uptime = self.started_at.take();
+        let stable = self.startup_watch.finished_stably();
         if self.stopped.get() {
             return;
         }
         let unified = &self.unified;
-        let decision = unified.policy.borrow_mut().ended(
-            self.unified_gate(),
-            uptime.is_some_and(|since| since.elapsed() >= STABLE_UPTIME),
-            Instant::now(),
-        );
+        let decision =
+            unified
+                .policy
+                .borrow_mut()
+                .ended(self.unified_gate(), stable, Instant::now());
         match decision {
             retry::Exit::Retry {
                 interrupted: true, ..
@@ -814,6 +898,56 @@ mod tests {
         assert_eq!(ev.run().unwrap(), 0);
         assert!(!stop.grace.is_active());
         assert!(!stop.requested.get());
+    }
+
+    #[test]
+    fn startup_deadline_reaps_live_child_without_a_mapped_root() {
+        use crate::compositor::fence_watch::SurfaceDispatcher;
+        use crate::wayland::privileged_client::PrivilegedClients;
+
+        let ev = EventLoop::new().unwrap();
+        let server =
+            ProtocolState::create_server(SurfaceDispatcher::new(ev.clone()), false).unwrap();
+        let clients = PrivilegedClients::new(&server);
+        let factory = clients.supervised_shell_connections();
+        let (peer, lease) = factory.create_for(SHELL_TARGET).unwrap();
+        let process = Process::new(&ev);
+        process.set_inherited_fd(Some(peer.as_fd())).unwrap();
+        process.start("/bin/sleep", &["20"]).unwrap();
+        process.set_inherited_fd(None).unwrap();
+        drop(peer);
+        lease.activate(process.pid().unwrap()).unwrap();
+        let current = Rc::new(RefCell::new(Some(lease)));
+        let (sample, retire) = (current.clone(), current.clone());
+        let watchdog = StartupWatch::new(&ev);
+        let stop = Rc::new(ChildStop::new(&ev, &process));
+        let (target, on_timeout) = (process.clone(), stop.clone());
+        watchdog
+            .arm(
+                Duration::from_millis(1),
+                move || {
+                    sample
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(SupervisedShellLease::has_mapped_root)
+                },
+                move || {
+                    retire.take();
+                    on_timeout.begin(&target);
+                },
+            )
+            .unwrap();
+        let weak_ev = Rc::downgrade(&ev);
+        process.on_finished(move |_, _, _| {
+            stop.reaped();
+            weak_ev.upgrade().unwrap().quit(0);
+        });
+        ev.start_timer(Duration::from_secs(5), false, |ev| ev.quit(1))
+            .unwrap();
+        assert_eq!(ev.run().unwrap(), 0);
+        assert!(current.borrow().is_none());
+        assert!(watchdog.qualified_at.get().is_none());
+        assert!(!process.is_running());
     }
 
     #[test]

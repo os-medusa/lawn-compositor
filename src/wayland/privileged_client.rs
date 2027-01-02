@@ -382,6 +382,13 @@ impl SupervisedShellLease<ProtocolState> {
         Ok(())
     }
 
+    pub(crate) fn has_mapped_root(&self) -> bool {
+        self.passive_availability
+            .borrow()
+            .as_ref()
+            .is_some_and(PassiveAvailabilityLease::has_mapped_root)
+    }
+
     /// Local terminal observation of the exact installed passive registration.
     /// The caller must still match the event to its currently owned lease.
     pub(crate) fn on_passive_terminal(

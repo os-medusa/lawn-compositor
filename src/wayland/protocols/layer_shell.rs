@@ -354,6 +354,21 @@ pub(crate) struct PassiveAvailabilityLease {
     terminal: Rc<Signal<PassiveAvailabilityLoss>>,
 }
 impl PassiveAvailabilityLease {
+    /// Startup progress for this child only. Do not infer presentation,
+    /// completion of Shell startup or input rights from a mapped root.
+    pub(crate) fn has_mapped_root(&self) -> bool {
+        self.owner.upgrade().is_some_and(|owner| {
+            owner.roots.borrow().iter().any(|root| {
+                root.accepted.get()
+                    && root
+                        .manager
+                        .upgrade()
+                        .is_some_and(|manager| Arc::ptr_eq(manager.availability(), &self.state))
+                    && root.current_for_admission()
+            })
+        })
+    }
+
     pub(crate) fn on_terminal(
         &self,
         callback: impl Fn(PassiveAvailabilityTerminal) + 'static,
