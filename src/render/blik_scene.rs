@@ -12,6 +12,7 @@ use super::{
     foreign_storage::ForeignStorageClaims,
     glass::{BackdropItem, GlassParams},
     output_render_context::OutputRenderContext,
+    raster_geometry::{RasterGeometry, Vertex},
     renderer::{Color, RenderState, Renderer, ShadowLobe, TextureUploader},
     rounded_shape::RoundedShape,
     sync_fence::{FenceStatus, SyncFence},
@@ -20,8 +21,8 @@ use super::{
 };
 use blik_runtime::{
     ClipCornerCurve, ClipOperation, ClipScope, Color as BlikColor, DisplayList, GpuTexture,
-    ImageBrushSprite, Quad, Rect as BlikRect, RoundedClip, RoundedClipCoverage, SpriteKind,
-    SpriteTransform, TextureFactory,
+    ImageBrushSprite, MeshVertex, Quad, Rect as BlikRect, RoundedClip, RoundedClipCoverage,
+    SpriteKind, SpriteTransform, TextureFactory, TextureMesh,
 };
 use lawn_toolkit::{
     base::{
@@ -70,6 +71,7 @@ pub struct BlikSceneRecorder {
     pending_acquires: Vec<SyncFence>,
     retryable_failure: bool,
     clip_run: Option<ClipRun>,
+    mesh_vertices: usize,
 }
 
 // Adjacent draws with the same mask stack share one painter range rather
@@ -121,6 +123,7 @@ impl BlikSceneRecorder {
             pending_acquires: Vec::new(),
             retryable_failure: false,
             clip_run: None,
+            mesh_vertices: 0,
         }
     }
 
@@ -188,6 +191,7 @@ impl BlikSceneRecorder {
         self.pending_acquires.clear();
         self.retryable_failure = false;
         self.clip_run = None;
+        self.mesh_vertices = 0;
         self.list = Some(DisplayList::new(BlikColor::TRANSPARENT));
         Ok(())
     }
@@ -252,6 +256,7 @@ impl BlikSceneRecorder {
     pub(crate) fn cancel_recording(&mut self) {
         self.list = None;
         self.clip_run = None;
+        self.mesh_vertices = 0;
         self.context = None;
         self.samples = FrameSamples::default();
         self.state.paint_clip = None;
@@ -522,6 +527,97 @@ impl BlikSceneRecorder {
         Some(converted)
     }
 
+    fn texture_for_draw(&mut self, texture: &dyn Texture, alpha: f32) -> Option<GpuTexture> {
+        let gpu = if let Some(local) = texture.downcast_ref::<BlikTexture>() {
+            local.gpu.clone()
+        } else if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
+            let Some(gpu) = self.samples.texture(imported) else {
+                self.fail("imported texture without exact prepared sample lease");
+                return None;
+            };
+            gpu
+        } else {
+            self.fail("foreign or unqualified sample texture");
+            return None;
+        };
+        if !self.factory.owns(&gpu)
+            || !alpha.is_finite()
+            || !(0.0..=1.0).contains(&alpha)
+            || (texture.format().has_alpha() && texture.metadata().content_opaque.get())
+        {
+            self.fail("unsupported Blik texture/alpha semantics");
+            return None;
+        }
+        Some(gpu)
+    }
+
+    fn raster_geometry(&self) -> Option<RasterGeometry> {
+        let c = self.context.as_ref()?;
+        Some(RasterGeometry {
+            origin: PointF::new(
+                f64::from(c.logical_viewport.x()),
+                f64::from(c.logical_viewport.y()),
+            ),
+            scale: c.scale,
+            transform: c.transform,
+            size: c.native_target_size,
+            precision_bits: self.factory.device().raster_subpixel_precision_bits(),
+        })
+    }
+
+    fn record_mesh(&mut self, texture: &dyn Texture, vertices: &[Vertex], alpha: f32) {
+        if !self.valid() || vertices.is_empty() {
+            return;
+        }
+        let Some(total) = self
+            .mesh_vertices
+            .checked_add(vertices.len())
+            .filter(|n| *n <= TextureMesh::MAX_VERTICES)
+        else {
+            self.fail("Blik recording mesh vertex budget");
+            return;
+        };
+        let Some(gpu) = self.texture_for_draw(texture, alpha) else {
+            return;
+        };
+        let Some(clip) = self.device_clip() else {
+            return;
+        };
+        let size = self.viewport_size();
+        let vertices = vertices
+            .iter()
+            .map(|v| {
+                MeshVertex::new(
+                    [
+                        (f64::from(v[0]) + 1.) * f64::from(size.width) * 0.5,
+                        (f64::from(v[1]) + 1.) * f64::from(size.height) * 0.5,
+                    ],
+                    [v[2], v[3]],
+                )
+            })
+            .collect();
+        let Ok(mesh) = TextureMesh::new(gpu, vertices) else {
+            self.fail("invalid Blik texture mesh");
+            return;
+        };
+        if self.list.as_ref().unwrap().draws.len() >= MAX_RECORDED_DRAWS {
+            self.fail("Blik recording draw budget");
+            return;
+        }
+        if !self.update_clip_run(None) {
+            return;
+        }
+        self.paint_started = true;
+        self.mesh_vertices = total;
+        self.list.as_mut().unwrap().push_texture_mesh(
+            mesh.with_clip(clip)
+                .with_tint(BlikColor::rgba(1., 1., 1., alpha)),
+        );
+        if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
+            self.samples.mark_drawn(imported);
+        }
+    }
+
     fn record_texture(
         &mut self,
         texture: &dyn Texture,
@@ -532,26 +628,9 @@ impl BlikSceneRecorder {
         if !self.valid() || target.is_empty() {
             return;
         }
-        let gpu = if let Some(local) = texture.downcast_ref::<BlikTexture>() {
-            local.gpu.clone()
-        } else if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
-            let Some(gpu) = self.samples.texture(imported) else {
-                self.fail("imported texture without exact prepared sample lease");
-                return;
-            };
-            gpu
-        } else {
-            self.fail("foreign or unqualified sample texture");
+        let Some(gpu) = self.texture_for_draw(texture, alpha) else {
             return;
         };
-        if !self.factory.owns(&gpu)
-            || !alpha.is_finite()
-            || !(0.0..=1.0).contains(&alpha)
-            || (texture.format().has_alpha() && texture.metadata().content_opaque.get())
-        {
-            self.fail("unsupported Blik texture/alpha semantics");
-            return;
-        }
         // A Wayland buffer transform and viewport crop define an axis
         // permutation in normalized texture coordinates. Sample the *whole*
         // image, not a clamped atlas tile, preserving linear filter neighbors.
@@ -564,7 +643,14 @@ impl BlikSceneRecorder {
             && mapping.m12() != 0.
             && mapping.m21() != 0.;
         if !diagonal && !swapped {
-            self.fail("unsupported Blik texture mapping");
+            let Some(vertices) = self
+                .raster_geometry()
+                .and_then(|g| g.quad(target, &AffineTransform::default(), mapping))
+            else {
+                self.fail("invalid Blik mapped geometry");
+                return;
+            };
+            self.record_mesh(texture, &vertices, alpha);
             return;
         }
         let w = f64::from(texture.size().width);
@@ -739,6 +825,7 @@ impl Renderer for BlikSceneRecorder {
             self.paint_started = true;
             self.list = Some(DisplayList::new(color));
             self.clip_run = None;
+            self.mesh_vertices = 0;
             self.samples = FrameSamples::default();
         }
     }
@@ -786,20 +873,74 @@ impl Renderer for BlikSceneRecorder {
         transform: &AffineTransform,
         alpha: f32,
     ) {
-        if transform.m11() != 1.0
-            || transform.m22() != 1.0
-            || transform.m12() != 0.0
-            || transform.m21() != 0.0
-            || transform.dx() != 0.0
-            || transform.dy() != 0.0
-        {
-            self.fail("transformed texture not qualified");
+        if !self.valid() || target.is_empty() {
             return;
         }
-        self.draw_texture_f(texture, target, alpha);
+        if *transform == AffineTransform::default() {
+            self.draw_texture_f(texture, target, alpha);
+            return;
+        }
+        let Some(vertices) = self
+            .raster_geometry()
+            .and_then(|g| g.quad(target, transform, &AffineTransform::default()))
+        else {
+            self.fail("invalid Blik transformed geometry");
+            return;
+        };
+        self.record_mesh(texture, &vertices, alpha);
     }
-    fn draw_texture_grid(&mut self, _: &dyn Texture, _: &[PointF], _: i32, _: i32, _: f32) {
-        self.fail("mesh texture not qualified");
+    fn draw_texture_grid(
+        &mut self,
+        texture: &dyn Texture,
+        points: &[PointF],
+        columns: i32,
+        rows: i32,
+        alpha: f32,
+    ) {
+        if !self.valid() || columns < 1 || rows < 1 {
+            return;
+        }
+        let (columns, rows) = (columns as usize, rows as usize);
+        let Some(count) = (columns + 1)
+            .checked_mul(rows + 1)
+            .filter(|n| *n == points.len())
+        else {
+            return;
+        };
+        if !alpha.is_finite() || points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+            self.fail("nonfinite Blik texture grid");
+            return;
+        }
+        if count > u16::MAX as usize {
+            // Preserve the existing out-of-index-range source contract only.
+            let (mut left, mut right, mut top, mut bottom) =
+                (points[0].x, points[0].x, points[0].y, points[0].y);
+            for p in points {
+                left = left.min(p.x);
+                right = right.max(p.x);
+                top = top.min(p.y);
+                bottom = bottom.max(p.y);
+            }
+            self.draw_texture_f(texture, RectF::from_edges(left, top, right, bottom), alpha);
+            return;
+        }
+        if columns
+            .checked_mul(rows)
+            .and_then(|n| n.checked_mul(6))
+            .and_then(|n| n.checked_add(self.mesh_vertices))
+            .is_none_or(|n| n > TextureMesh::MAX_VERTICES)
+        {
+            self.fail("Blik grid vertex budget");
+            return;
+        }
+        let Some(vertices) = self
+            .raster_geometry()
+            .and_then(|g| g.grid(points, columns, rows, &AffineTransform::default(), false))
+        else {
+            self.fail("invalid Blik texture grid");
+            return;
+        };
+        self.record_mesh(texture, &vertices, alpha);
     }
     fn draw_cross_fade(
         &mut self,
@@ -1449,5 +1590,123 @@ mod geometry_tests {
             }
         }
         println!("72 rounded outline frames, 31104 pixels, max channel delta {max_diff}");
+    }
+    #[test]
+    #[ignore = "requires Vulkan ICD; offscreen only"]
+    fn transformed_texture_and_deformed_grid_use_shared_raster_geometry() {
+        let size = Size::new(24, 18);
+        let mut blik = OffscreenRenderer::new(24, 18).unwrap();
+        let atlas = blik.create_atlas(1, 1, 1).unwrap();
+        let mut recorder = BlikSceneRecorder::new(blik.texture_factory());
+        let device = VulkanDevice::open_offscreen().unwrap();
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut legacy = VulkanRenderer::new(device).unwrap();
+        let pixels: Vec<u8> = (0..4)
+            .flat_map(|y| (0..4).flat_map(move |x| [x * 40 + 20, y * 40 + 10, (x + y) * 25, 255]))
+            .collect();
+        let black = Color {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        };
+        let transforms = [
+            AffineTransform::new(1., 0., 0.25, 1., -5.5, 0.5),
+            AffineTransform::new(0.8, 0.6, -0.6, 0.8, 10., 10.),
+            AffineTransform::new(-1., 0., 0., 1., -14.5, 0.5),
+        ];
+        let mut max_diff = 0;
+        for scale in [1., 1.5] {
+            for transform in 0..4 {
+                let (w, h) = if transform % 2 == 0 {
+                    (24., 18.)
+                } else {
+                    (18., 24.)
+                };
+                let context = OutputRenderContext {
+                    logical_viewport: Rect::new(-12, 20, (w / scale) as i32, (h / scale) as i32),
+                    native_target_size: size,
+                    native_content_rect: Rect::from(size),
+                    scale,
+                    transform,
+                    ..Default::default()
+                };
+                for geometry in &transforms {
+                    legacy.set_output_context(context.clone());
+                    assert!(legacy.begin_frame(target.clone()));
+                    recorder.begin(context.clone()).unwrap();
+                    let a = recorder
+                        .create_owned_texture(Size::new(4, 4), &pixels, 16, PixelFormat::Rgba8888)
+                        .unwrap();
+                    let b = legacy
+                        .create_owned_texture(Size::new(4, 4), &pixels, 16, PixelFormat::Rgba8888)
+                        .unwrap();
+                    let mesh: Vec<_> = (0..=2)
+                        .flat_map(|y| {
+                            (0..=3).map(move |x| {
+                                PointF::new(
+                                    -10. + x as f64 * 2.5 + y as f64 * 0.35,
+                                    25.5 + y as f64 * 2. + (x % 2) as f64 * 0.45,
+                                )
+                            })
+                        })
+                        .collect();
+                    let shape = RoundedShape {
+                        bounds: RectF::new(-11.25, 21.25, 11., 11.),
+                        radius: 2.5,
+                        ..Default::default()
+                    };
+                    for (r, tex) in [
+                        (&mut recorder as &mut dyn Renderer, a.as_ref()),
+                        (&mut legacy as &mut dyn Renderer, b.as_ref()),
+                    ] {
+                        r.clear(black);
+                        r.push_rounded_clip(shape);
+                        r.draw_texture_transformed(
+                            tex,
+                            RectF::new(-10., 22., 5., 4.),
+                            geometry,
+                            0.7,
+                        );
+                        r.draw_texture_grid(tex, &mesh, 3, 2, 0.8);
+                        r.pop_rounded_clip();
+                        r.draw_texture_mapped_rects(
+                            tex,
+                            &[MappedRect {
+                                target: RectF::new(-4.5, 21.5, 3., 3.),
+                                mapping: AffineTransform::new(0.7, 0.2, 0.1, 0.7, 0.0, 0.0),
+                            }],
+                            1.,
+                        );
+                    }
+                    let list = recorder.finish().unwrap();
+                    assert_eq!(
+                        list.draws
+                            .iter()
+                            .filter(|d| matches!(d, blik_runtime::Draw::TextureMesh(_)))
+                            .count(),
+                        3
+                    );
+                    let actual = blik.render_display_list(&list, &atlas).unwrap();
+                    let expected = legacy.finish_frame_readback().unwrap();
+                    for y in 0..18 {
+                        for x in 0..24 {
+                            let [a, r, g, b] = expected.pixel(x, y).to_be_bytes();
+                            let start = (y * 24 + x) as usize * 4;
+                            for (p, q) in actual[start..start + 4].iter().copied().zip([r, g, b, a])
+                            {
+                                let diff = p.abs_diff(q);
+                                max_diff = max_diff.max(diff);
+                                assert!(
+                                    diff <= 1,
+                                    "scale {scale}, rotation {transform}, {geometry:?}, {x},{y}: {p} vs {q}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("24 transformed/grid frames, 10368 pixels, max channel delta {max_diff}");
     }
 }

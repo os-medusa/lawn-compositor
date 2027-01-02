@@ -287,3 +287,28 @@ pipeline is necessary. 72 offscreen comparisons across three radii,
 three widths, all output rotations and both scales, with a nested
 excluded mask and translucent color, matched all 31,104 pixels exactly
 on Radeon. Nine Blik tests and 35 legacy Vulkan tests passed.
+
+### Textured triangle meshes and deformation
+
+Core Blik `a434f2a9603e20c020e09627ba179770b2cd62bd` provides
+painter-ordered textured triangles using a lazy mesh pipeline sharing
+the existing sprite descriptor and fragment/clip code. Bounded vertex
+uploads are retained by the owning pipeline slot and reused only after
+its exact fence. The mesh has no dependency on a compositor or Wayland.
+The existing Linux adapter includes this core at
+`abecae56d3dadbccdd2461f6d944b5c9c838ebee`. All 165 GPU/CPU library
+tests, three dedicated mesh tests and 13 adapter tests passed. The real
+external sample test now reads two externally produced images in the
+same graph using both mesh and sprite draws with exact wait/release ownership.
+
+Lawn factors the source raster geometry and shared-vertex tie handling
+out of the legacy renderer into a common, device-independent helper.
+Arbitrary affine transforms, non-axis UV mappings and valid deformed
+grid draws now use real mesh draws and the existing sampled-buffer
+owners. The texture brush remains the optimized axis-aligned path.
+The 24 differential frames exercised skew, rotation, reflection,
+non-affine grids, arbitrary UVs, opacity and analytic clips on all output
+rotations at both scales; all 10,368 pixel positions matched exactly.
+Ten Blik tests and 35 legacy Vulkan tests passed. This does not yet
+qualify private render-to-texture, crossfade, backdrop, capture or native
+session activation.
