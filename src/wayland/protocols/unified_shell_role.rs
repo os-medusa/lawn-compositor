@@ -1,6 +1,6 @@
 //! Typed passive lifecycle on the existing native session/root owner.
-//! This module does not register a global or start a host. Only the accepted
-//! Panel appearance and read-only global menu children are implemented.
+//! This module does not register a global or start a host. The typed
+//! observation children reuse the current existing service owners.
 //! The manager stays unavailable until the complete host and operation lifecycle is ready.
 
 pub mod protocol {
@@ -44,7 +44,8 @@ pub mod protocol {
 use super::ProtocolState;
 use crate::wayland::privileged_client::{PrivilegeGate, ShellComponent, UnifiedHostObservation};
 use protocol::{
-    lawn_dock_role_v1 as dock, lawn_panel_role_v1 as panel, lawn_shell_role_manager_v1 as manager,
+    lawn_dock_role_v1 as dock, lawn_panel_role_v1 as panel,
+    lawn_shell_dock_task_factory_v1 as task_factory, lawn_shell_role_manager_v1 as manager,
 };
 use std::cell::Cell;
 use wayland_server::{
@@ -353,5 +354,54 @@ impl Dispatch<dock::LawnDockRoleV1, ()> for ProtocolState {
 
     fn destroyed(state: &mut Self, _: ClientId, resource: &dock::LawnDockRoleV1, _: &()) {
         state.retire_passive_shell_role(&resource.id(), ShellComponent::Dock);
+    }
+}
+
+// The version-3 typed factory exists independently of the legacy task
+// global. No global is registered in this slice; binding alone would give
+// neither data nor role permission.
+pub(super) struct TaskFactoryData(PrivilegeGate);
+struct TaskFactoryBinding(Option<UnifiedHostObservation>);
+
+impl GlobalDispatch<task_factory::LawnShellDockTaskFactoryV1, TaskFactoryData> for ProtocolState {
+    fn can_view(client: Client, data: &TaskFactoryData) -> bool {
+        data.0.is_supervised_unified_host(&client)
+    }
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        client: &Client,
+        new: New<task_factory::LawnShellDockTaskFactoryV1>,
+        data: &TaskFactoryData,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        let host = data.0.observe_supervised_unified_host(client);
+        init.init(new, TaskFactoryBinding(host));
+    }
+}
+
+impl Dispatch<task_factory::LawnShellDockTaskFactoryV1, TaskFactoryBinding> for ProtocolState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &task_factory::LawnShellDockTaskFactoryV1,
+        request: task_factory::Request,
+        binding: &TaskFactoryBinding,
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            task_factory::Request::Destroy => {}
+            task_factory::Request::GetTaskManager { role, id } => {
+                if resource.version() != 3
+                    || !binding.0.as_ref().is_some_and(|host| host.matches(client))
+                    || !role.client().is_some_and(|owner| owner.id() == client.id())
+                {
+                    resource.post_error(0u32, "unavailable scoped Dock task factory");
+                    return;
+                }
+                state.bind_scoped_dock_task_manager(client, &role.id(), id, init);
+            }
+        }
     }
 }

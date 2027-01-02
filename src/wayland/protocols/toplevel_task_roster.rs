@@ -24,6 +24,26 @@ pub(super) fn row_fits_wire(strings: [&str; 5]) -> bool {
     size <= MAX_ROW_WIRE_BYTES
 }
 
+#[derive(Clone, Copy)]
+enum RosterScope<'a> {
+    Legacy,
+    Scoped(&'a ObjectId),
+}
+impl RosterScope<'_> {
+    fn matches_task(self, binding: &TaskBinding, list: &ObjectId) -> bool {
+        match (self, binding.scope.as_ref()) {
+            (Self::Legacy, None) => true,
+            (Self::Scoped(manager), Some(scope)) => {
+                scope.manager == *manager && scope.list == *list
+            }
+            _ => false,
+        }
+    }
+    fn scoped(self) -> bool {
+        matches!(self, Self::Scoped(_))
+    }
+}
+
 struct Row {
     toplevel: handle::ExtForeignToplevelHandleV1,
     task: task::LawnToplevelTaskV1,
@@ -41,6 +61,7 @@ fn collect_rows(
     tree: &SurfaceHierarchy,
     client: &Client,
     list_id: &ObjectId,
+    scope: RosterScope<'_>,
 ) -> Option<Vec<Row>> {
     let wm = owner.manager.upgrade()?;
     if !wm.surface_dispatcher().owns_hierarchy(tree) {
@@ -61,12 +82,13 @@ fn collect_rows(
         let mut listed = issued
             .iter()
             .filter(|h| &h.list_id == list_id)
-            .filter_map(|h| h.resource.upgrade().ok());
-        let Some(toplevel) = listed.next() else {
+            .filter_map(|h| Some((h.scoped, h.resource.upgrade().ok()?)));
+        let Some((scoped, toplevel)) = listed.next() else {
             continue;
         };
         let window = current.get(window_id)?;
-        if listed.next().is_some()
+        if scoped != scope.scoped()
+            || listed.next().is_some()
             || !entry.dock_listed.get()
             || !entry.window.ptr_eq(&Rc::downgrade(window))
             || toplevel.data::<u64>() != Some(&owner.id)
@@ -103,8 +125,13 @@ fn collect_rows(
         let Ok(task) = binding.resource.upgrade() else {
             continue;
         };
+        let wire_owner = match scope {
+            RosterScope::Scoped(_) => task.data::<ScopedTaskData>().map(|data| data.0),
+            RosterScope::Legacy => task.data::<u64>().copied(),
+        };
         if id != &task.id()
-            || task.data::<u64>() != Some(&owner.id)
+            || wire_owner != Some(owner.id)
+            || !scope.matches_task(binding, list_id)
             || !task.client().is_some_and(|c| c.id() == client.id())
             || !binding.entry.ptr_eq(&Rc::downgrade(entry))
             || armed.contains_key(&binding.handle)
@@ -149,17 +176,27 @@ fn active_list(
     client: &Client,
     manager: &manager::LawnToplevelTaskManagerV1,
     list: &list::ExtForeignToplevelListV1,
+    scope: RosterScope<'_>,
 ) -> bool {
     // Reuse the existing session/Dock admission. Do not mutate privileges,
     // refresh observers, or treat an observation as a task-action token.
-    if !owner.dock_authorized(client)
-        || owner.global.borrow().is_none()
+    if owner.global.borrow().is_none()
         || owner.manager.upgrade().is_none()
-        || manager.data::<u64>() != Some(&owner.id)
         || !manager.client().is_some_and(|c| c.id() == client.id())
         || list.data::<u64>() != Some(&owner.id)
         || !list.client().is_some_and(|c| c.id() == client.id())
     {
+        return false;
+    }
+    if let RosterScope::Scoped(id) = scope {
+        return id == &manager.id()
+            && owner
+                .tasks
+                .scoped_manager_current(owner, id, client)
+                .as_ref()
+                == Some(&list.id());
+    }
+    if !owner.dock_authorized(client) || manager.data::<u64>() != Some(&owner.id) {
         return false;
     }
     let manager_active = owner
@@ -167,13 +204,13 @@ fn active_list(
         .managers
         .borrow()
         .get(&manager.id())
-        .is_some_and(|b| b.available.get() && b.resource.id() == manager.id());
+        .is_some_and(|b| b.scope.is_none() && b.available.get() && b.resource.id() == manager.id());
     manager_active
         && owner
             .clients
             .borrow()
             .get(&list.id())
-            .is_some_and(|b| !b.stopped.get() && b.resource.id() == list.id())
+            .is_some_and(|b| b.scope.is_none() && !b.stopped.get() && b.resource.id() == list.id())
 }
 
 fn failed(
@@ -192,8 +229,48 @@ pub(super) fn observe(
     list: &list::ExtForeignToplevelListV1,
     cookie: u32,
 ) {
+    observe_inner(
+        state,
+        client,
+        manager,
+        id,
+        list,
+        cookie,
+        RosterScope::Legacy,
+    )
+}
+
+pub(super) fn observe_scoped(
+    state: &ProtocolState,
+    client: &Client,
+    manager: &manager::LawnToplevelTaskManagerV1,
+    id: u64,
+    list: &list::ExtForeignToplevelListV1,
+    cookie: u32,
+) {
+    observe_inner(
+        state,
+        client,
+        manager,
+        &id,
+        list,
+        cookie,
+        RosterScope::Scoped(&manager.id()),
+    )
+}
+
+fn observe_inner(
+    state: &ProtocolState,
+    client: &Client,
+    manager: &manager::LawnToplevelTaskManagerV1,
+    id: &u64,
+    list: &list::ExtForeignToplevelListV1,
+    cookie: u32,
+    scope: RosterScope<'_>,
+) {
     use manager::RosterStatus::{Complete, Incomplete, Retired};
-    let Some(owner) = owner_from(state, id).filter(|o| active_list(o, client, manager, list))
+    let Some(owner) =
+        owner_from(state, id).filter(|o| active_list(o, client, manager, list, scope))
     else {
         failed(manager, cookie, Retired);
         return;
@@ -202,8 +279,8 @@ pub(super) fn observe(
     // Assemble/validate *all* rows, then emit inside this same read boundary
     // so deferred changes cannot precede a stale "complete" response.
     let result = state.surfaces.try_read(|tree| {
-        let rows = collect_rows(&owner, tree, client, &list.id());
-        if !active_list(&owner, client, manager, list) {
+        let rows = collect_rows(&owner, tree, client, &list.id(), scope);
+        if !active_list(&owner, client, manager, list, scope) {
             failed(manager, cookie, Retired);
             return;
         }
@@ -240,7 +317,7 @@ pub(super) fn observe(
         manager.roster_done(cookie, hi, lo, Complete);
     });
     if result.is_err() {
-        let status = if active_list(&owner, client, manager, list) {
+        let status = if active_list(&owner, client, manager, list, scope) {
             Incomplete
         } else {
             Retired

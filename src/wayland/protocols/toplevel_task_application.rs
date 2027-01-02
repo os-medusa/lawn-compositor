@@ -96,7 +96,8 @@ impl Snapshot {
 }
 fn publish(owner: &ForeignToplevelList, b: &TaskBinding) {
     let Ok(r) = b.resource.upgrade() else { return };
-    if r.version() < 2
+    if b.scope.is_some()
+        || r.version() < 2
         || !r.client().is_some_and(|c| owner.dock_authorized(&c))
         || !b.entry.upgrade().is_some_and(|e| {
             e.dock_listed.get()
@@ -167,7 +168,7 @@ pub(super) fn attach(
     b: &Rc<TaskBinding>,
     e: &Entry,
 ) {
-    if !b.resource.upgrade().is_ok_and(|r| r.version() >= 2) {
+    if b.scope.is_some() || !b.resource.upgrade().is_ok_and(|r| r.version() >= 2) {
         return;
     }
     let Some(root) = e.window.upgrade().and_then(|w| w.root_surface()) else {
@@ -209,6 +210,9 @@ pub(super) fn menu_action(
     t: &SurfaceHierarchy,
     revision: Option<(u32, i32)>,
 ) -> bool {
+    if b.scope.is_some() {
+        return false;
+    }
     let Some(m) = w
         .root_surface()
         .and_then(|root| t.surface(root))
@@ -279,7 +283,7 @@ pub(super) fn close_group(
     let tracker = server.serial_tracker();
     let bindings = owner.tasks.tasks.borrow();
     let mut selected = BTreeSet::new();
-    for b in bindings.values() {
+    for b in bindings.values().filter(|binding| binding.scope.is_none()) {
         let Ok(r) = b.resource.upgrade() else {
             continue;
         };

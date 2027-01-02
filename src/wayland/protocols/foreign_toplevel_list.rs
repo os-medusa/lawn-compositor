@@ -190,6 +190,77 @@ impl ForeignToplevelList {
         })
     }
 
+    /// Resolve only the original issued metadata handle, not a handle on
+    /// another list, a previous incarnation or a capture list.
+    fn scoped_task_entry(
+        &self,
+        client: &Client,
+        list_id: &ObjectId,
+        handle_id: &ObjectId,
+    ) -> Option<Rc<Entry>> {
+        let binding = self.clients.borrow().get(list_id).cloned()?;
+        if binding.resource.id() != *list_id
+            || binding
+                .resource
+                .upgrade()
+                .ok()
+                .and_then(|resource| resource.data::<u64>().copied())
+                != Some(self.id)
+            || !self.scoped_binding_current(&binding, client)
+        {
+            return None;
+        }
+        let entry = self.handles.borrow().get(handle_id)?.upgrade()?;
+        let window = entry.window.upgrade()?;
+        if !Self::scoped_entry(&entry) || !self.manager.upgrade()?.has_window(&window) {
+            return None;
+        }
+        let valid = entry
+            .handles
+            .borrow()
+            .iter()
+            .filter(|issued| {
+                issued.scoped
+                    && issued.list_id == *list_id
+                    && issued.resource.id() == *handle_id
+                    && issued.resource.upgrade().ok().is_some_and(|resource| {
+                        resource.data::<u64>() == Some(&self.id)
+                            && resource
+                                .client()
+                                .is_some_and(|actual| actual.id() == client.id())
+                    })
+            })
+            .count()
+            == 1;
+        valid.then_some(entry)
+    }
+
+    fn current_scoped_list(
+        &self,
+        client: &Client,
+        role: &Rc<PassiveShellAssociation>,
+    ) -> Option<ObjectId> {
+        let clients = self.clients.borrow();
+        let mut lists = clients.iter().filter(|(_, binding)| {
+            binding
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.role.upgrade())
+                .is_some_and(|actual| Rc::ptr_eq(&actual, role))
+                && self.scoped_binding_current(binding, client)
+        });
+        let (id, binding) = lists.next()?;
+        (binding.resource.id() == *id
+            && binding
+                .resource
+                .upgrade()
+                .ok()
+                .and_then(|resource| resource.data::<u64>().copied())
+                == Some(self.id)
+            && lists.next().is_none())
+        .then(|| id.clone())
+    }
+
     /// Withdraw the entire scoped lineage before notifying its peer. The
     /// original capture list and ordinary Dock resources are not affected.
     fn retire_scoped_list(&self, list_id: &ObjectId, notify_finished: bool) {
@@ -202,6 +273,7 @@ impl ForeignToplevelList {
         let Some(binding) = binding else { return };
         let first = !binding.stopped.replace(true);
         self.clients.borrow_mut().remove(list_id);
+        self.tasks.retire_scoped_list(list_id);
         let entries: Vec<_> = self.entries.borrow().values().cloned().collect();
         let mut handles = Vec::new();
         for entry in entries {
@@ -596,7 +668,7 @@ impl ForeignToplevelList {
         let entries: Vec<_> = self.entries.borrow().values().cloned().collect();
         for e in entries {
             self.update_geometry(t, &e);
-            self.tasks.send_entry(self, &e);
+            self.tasks.send_entry_in(self, &e, t);
         }
         self.previews.refresh(self, t);
     }
@@ -786,7 +858,7 @@ impl WindowObserver for ForeignToplevelList {
     fn on_window_bounds_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: Rect) {
         if let Some(e) = self.entry(w) {
             self.update_geometry(t, &e);
-            self.tasks.send_entry(self, &e);
+            self.tasks.send_entry_in(self, &e, t);
         }
         self.previews.refresh(self, t);
     }
@@ -798,14 +870,14 @@ impl WindowObserver for ForeignToplevelList {
     ) {
         if let Some(e) = self.entry(w) {
             self.update_geometry(t, &e);
-            self.tasks.send_entry(self, &e);
+            self.tasks.send_entry_in(self, &e, t);
         }
         self.previews.refresh(self, t);
     }
     fn on_window_task_eligibility_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
         self.reconcile_all_dock(t);
         self.previews.refresh(self, t);
-        self.tasks.send_window(self, w);
+        self.tasks.send_window(self, w, t);
     }
     fn on_window_transient_parent_changed(
         &self,
@@ -814,22 +886,22 @@ impl WindowObserver for ForeignToplevelList {
         _: Option<&Window>,
     ) {
         self.reconcile_all_dock(t);
-        self.tasks.send_transient_subtree(self, w);
+        self.tasks.send_transient_subtree(self, w, t);
     }
     fn on_window_activation_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: bool) {
         self.refresh_shadow_geometry(t, w);
-        self.tasks.send_window(self, w);
+        self.tasks.send_window(self, w, t);
     }
     fn on_window_hidden_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
         self.previews.refresh(self, t);
-        self.tasks.send_window(self, w);
+        self.tasks.send_window(self, w, t);
     }
     fn on_window_desk_hidden_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
         self.previews.refresh(self, t);
-        self.tasks.send_window(self, w);
+        self.tasks.send_window(self, w, t);
     }
-    fn on_window_responsive_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
-        self.tasks.send_window(self, w);
+    fn on_window_responsive_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        self.tasks.send_window(self, w, t);
     }
     fn on_window_visibility_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: bool) {
         self.refresh_shadow_geometry(t, w);

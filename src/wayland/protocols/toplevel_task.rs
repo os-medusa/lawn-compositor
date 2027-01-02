@@ -10,6 +10,9 @@ mod application;
 #[path = "toplevel_task_roster.rs"]
 mod roster;
 
+#[path = "toplevel_task_scoped.rs"]
+mod scoped;
+
 #[cfg(test)]
 #[path = "toplevel_task_roster_wire_tests.rs"]
 mod roster_wire_tests;
@@ -71,7 +74,21 @@ pub(super) fn protected_family(w: &Window) -> bool {
     false
 }
 
+// Server-owned metadata lineage; no client-provided role names, permissions,
+// input or capture information enter these typed child dispatches.
+struct ScopedManagerData(u64);
+struct ScopedTaskData(u64);
+struct ScopedManager {
+    role: Weak<PassiveShellAssociation>,
+    list: ObjectId,
+}
+struct ScopedTask {
+    manager: ObjectId,
+    list: ObjectId,
+}
 struct ManagerBinding {
+    scope: Option<ScopedManager>,
+
     resource: WlWeak<manager::LawnToplevelTaskManagerV1>,
     available: Cell<bool>,
     edge: RefCell<Option<Weak<crate::wayland::protocols::layer_shell::LayerSurface>>>,
@@ -132,6 +149,7 @@ fn current_snapshot(owner: &ForeignToplevelList, e: &Entry) -> Option<Snapshot> 
     })
 }
 struct TaskBinding {
+    scope: Option<ScopedTask>,
     identity_since: Cell<Instant>,
     application: application::ApplicationBinding,
     resource: WlWeak<task::LawnToplevelTaskV1>,
@@ -161,7 +179,10 @@ impl TaskRuntime {
         }
     }
     pub(super) fn has_handle(&self, id: &ObjectId) -> bool {
-        self.tasks.borrow().values().any(|b| &b.handle == id)
+        self.tasks
+            .borrow()
+            .values()
+            .any(|b| b.scope.is_none() && &b.handle == id)
     }
     pub(super) fn enabled(&self) -> bool {
         self.grant.is_some()
@@ -222,7 +243,27 @@ impl TaskRuntime {
         self.close_matching(|b| &b.handle == id);
     }
     pub(super) fn refresh(&self, owner: &ForeignToplevelList) {
+        let scoped: Vec<_> = self
+            .managers
+            .borrow()
+            .iter()
+            .filter(|(_, binding)| binding.scope.is_some())
+            .map(|(id, binding)| (id.clone(), binding.resource.clone()))
+            .collect();
+        for (id, resource) in scoped {
+            if !resource
+                .upgrade()
+                .ok()
+                .and_then(|r| r.client())
+                .is_some_and(|client| self.scoped_manager_current(owner, &id, &client).is_some())
+            {
+                self.retire_scoped_manager(&id, true);
+            }
+        }
         for (id, b) in self.managers.borrow().iter() {
+            if b.scope.is_some() {
+                continue;
+            }
             if let Ok(r) = b.resource.upgrade() {
                 let available = r.client().is_some_and(|c| owner.dock_authorized(&c));
                 if !available {
@@ -233,12 +274,31 @@ impl TaskRuntime {
                 }
             }
         }
-        self.close_matching(|b| {
-            b.resource
+        // Collect stale exact task IDs without holding the task map mutably
+        // across the scoped validation (which reads the canonical binding).
+        let stale: Vec<_> = self.tasks.borrow().values().cloned().collect();
+        for binding in stale {
+            if binding.scope.is_none() {
+                continue;
+            }
+            if !binding
+                .resource
                 .upgrade()
                 .ok()
                 .and_then(|r| r.client())
-                .is_none_or(|c| !owner.dock_authorized(&c))
+                .is_some_and(|client| self.scoped_task_current(owner, &binding, &client).is_some())
+            {
+                let id = binding.resource.id();
+                self.close_matching(|task| task.resource.id() == id);
+            }
+        }
+        self.close_matching(|b| {
+            b.scope.is_none()
+                && b.resource
+                    .upgrade()
+                    .ok()
+                    .and_then(|r| r.client())
+                    .is_none_or(|c| !owner.dock_authorized(&c))
         });
     }
     pub(super) fn session_transition(&self, owner: &ForeignToplevelList) {
@@ -258,32 +318,55 @@ impl TaskRuntime {
             }
         }
     }
-    pub(super) fn send_window(&self, owner: &ForeignToplevelList, w: &Window) {
+    pub(super) fn send_window(
+        &self,
+        owner: &ForeignToplevelList,
+        w: &Window,
+        tree: &SurfaceHierarchy,
+    ) {
         if let Some(e) = owner.entry(w) {
-            self.send_entry(owner, &e);
+            self.send_entry_in(owner, &e, tree);
         }
     }
     /// Desk and pinned state are inherited from the transient root. Changing
     /// a parent may change both for a whole subtree without changing its
     /// visibility or issuing a separate desk-assignment notification.
-    pub(super) fn send_transient_subtree(&self, owner: &ForeignToplevelList, root: &Window) {
+    pub(super) fn send_transient_subtree(
+        &self,
+        owner: &ForeignToplevelList,
+        root: &Window,
+        tree: &SurfaceHierarchy,
+    ) {
         if !self.enabled() {
             return;
         }
-        self.send_window(owner, root);
+        self.send_window(owner, root, tree);
         let mut seen = HashSet::from([root.id()]);
         let mut pending = root.transient_children();
         while let Some(w) = pending.pop() {
             if seen.insert(w.id()) {
-                self.send_window(owner, &w);
+                self.send_window(owner, &w, tree);
                 pending.extend(w.transient_children());
             }
         }
     }
     pub(super) fn send_entry(&self, owner: &ForeignToplevelList, e: &Rc<Entry>) {
-        let Some(snapshot) = current_snapshot(owner, e) else {
-            return;
-        };
+        self.send_entry_inner(owner, e, None);
+    }
+    pub(super) fn send_entry_in(
+        &self,
+        owner: &ForeignToplevelList,
+        e: &Rc<Entry>,
+        tree: &SurfaceHierarchy,
+    ) {
+        self.send_entry_inner(owner, e, Some(tree));
+    }
+    fn send_entry_inner(
+        &self,
+        owner: &ForeignToplevelList,
+        e: &Rc<Entry>,
+        tree: Option<&SurfaceHierarchy>,
+    ) {
         let bindings: Vec<_> = self
             .tasks
             .borrow()
@@ -295,9 +378,34 @@ impl TaskRuntime {
             let Ok(r) = b.resource.upgrade() else {
                 continue;
             };
-            if !r.client().is_some_and(|c| owner.dock_authorized(&c)) {
+            let Some(client) = r.client() else {
+                continue;
+            };
+            if b.scope.is_some() {
+                let Some(tree) = tree else {
+                    continue;
+                };
+                if !self
+                    .scoped_task_current(owner, &b, &client)
+                    .is_some_and(|entry| {
+                        Rc::ptr_eq(&entry, e)
+                            && entry.window.upgrade().is_some_and(|w| {
+                                owner
+                                    .manager
+                                    .upgrade()
+                                    .is_some_and(|wm| wm.surface_dispatcher().owns_hierarchy(tree))
+                                    && task_listable(tree, &w)
+                            })
+                    })
+                {
+                    continue;
+                }
+            } else if !owner.dock_authorized(&client) {
                 continue;
             }
+            let Some(snapshot) = current_snapshot(owner, e) else {
+                continue;
+            };
             if b.last.borrow().as_ref() == Some(&snapshot) {
                 continue;
             }
@@ -317,8 +425,29 @@ impl DesksObserver for ForeignToplevelList {
         // without a separate child notification. Refresh the existing
         // tracked task snapshots; send_entry suppresses unchanged events.
         let entries: Vec<_> = self.entries.borrow().values().cloned().collect();
-        for entry in entries {
-            self.tasks.send_entry(self, &entry);
+        for entry in &entries {
+            self.tasks.send_entry(self, entry);
+        }
+        // This existing observer does not carry the hierarchy. Replay only
+        // through its native owner boundary; the deferred pass rereads the
+        // canonical window/task maps instead of retaining old state.
+        if self
+            .tasks
+            .tasks
+            .borrow()
+            .values()
+            .any(|binding| binding.scope.is_some())
+            && let Some(wm) = self.manager.upgrade()
+        {
+            let owner = self.this.clone();
+            wm.surface_dispatcher().mutate_when_idle(move |tree| {
+                if let Some(owner) = owner.upgrade() {
+                    let entries: Vec<_> = owner.entries.borrow().values().cloned().collect();
+                    for entry in entries {
+                        owner.tasks.send_entry_in(&owner, &entry, tree);
+                    }
+                }
+            });
         }
     }
 }
@@ -346,6 +475,7 @@ impl GlobalDispatch<manager::LawnToplevelTaskManagerV1, GlobalData> for Protocol
         owner.tasks.managers.borrow_mut().insert(
             r.id(),
             ManagerBinding {
+                scope: None,
                 resource: r.downgrade(),
                 available: Cell::new(available),
                 edge: Default::default(),
@@ -445,15 +575,25 @@ impl Dispatch<manager::LawnToplevelTaskManagerV1, u64> for ProtocolState {
                 .borrow()
                 .get(&toplevel.id())
                 .and_then(Weak::upgrade);
-            let Some(e) = entry.filter(|e| e.dock_listed.get()).filter(|e| {
-                e.window
-                    .upgrade()
-                    .is_some_and(|w| s.surfaces.read(|t| task_listable(t, &w)))
-            }) else {
+            let Some(e) = entry
+                .filter(|e| {
+                    e.dock_listed.get()
+                        && e.handles
+                            .borrow()
+                            .iter()
+                            .any(|issued| !issued.scoped && issued.resource.id() == toplevel.id())
+                })
+                .filter(|e| {
+                    e.window
+                        .upgrade()
+                        .is_some_and(|w| s.surfaces.read(|t| task_listable(t, &w)))
+                })
+            else {
                 r.closed();
                 return;
             };
             let binding = Rc::new(TaskBinding {
+                scope: None,
                 identity_since: Cell::new(Instant::now()),
                 application: Default::default(),
                 resource: r.downgrade(),
@@ -495,7 +635,7 @@ fn apply_action(
     action: Action,
     serial: u32,
 ) -> bool {
-    if !owner.dock_authorized(client) {
+    if b.scope.is_some() || !owner.dock_authorized(client) {
         return false;
     }
     let Some(w) = b
