@@ -162,7 +162,7 @@ impl PublisherBinding {
 
     /// Always observe on the idle native owner turn; never query settled
     /// geometry while mutating the SurfaceHierarchy or running reflow.
-    pub(super) fn current(&self, placement: &Placement) -> bool {
+    fn owner_current(&self, placement: &Placement) -> bool {
         self.epoch == placement.epoch
             && self.manager.ptr_eq(&placement.manager)
             && self.targets == placement.targets
@@ -174,6 +174,22 @@ impl PublisherBinding {
                 .zip(self.manager.upgrade())
                 .is_some_and(|(client, manager)| manager.current(&client, self.epoch))
             && self.source.is_current()
+    }
+
+    /// Unrelated event-loop turns must not rebuild all output rows. The
+    /// revision belongs to this exact service/manager and is never reused.
+    pub(super) fn retained(&self, placement: &Placement) -> bool {
+        self.owner_current(placement)
+            && self
+                .service
+                .upgrade()
+                .is_some_and(|service| service.retains_geometry_revision(self.revision))
+    }
+
+    /// Check the actual rows before issuing an observation or admitting a
+    /// role. A retained revision alone is never authorization.
+    pub(super) fn current(&self, placement: &Placement) -> bool {
+        self.owner_current(placement)
             && self
                 .service
                 .upgrade()

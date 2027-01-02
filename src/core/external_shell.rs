@@ -184,6 +184,43 @@ impl From<io::ErrorKind> for StartChildError {
     }
 }
 
+/// Withdrawals on the running compositor never wait inside its dispatch loop.
+/// The Process owns a single direct child and signals its pidfd, not a numeric PID.
+struct ChildStop {
+    grace: Rc<Timer>,
+    requested: Cell<bool>,
+}
+impl ChildStop {
+    fn new(ev: &Rc<EventLoop>, process: &Rc<Process>) -> Self {
+        let grace = Timer::new(ev);
+        grace.set_single_shot(true);
+        let process = Rc::downgrade(process);
+        grace.on_timeout(move |_| {
+            if let Some(process) = process.upgrade() {
+                process.kill();
+            }
+        });
+        Self {
+            grace,
+            requested: Cell::new(false),
+        }
+    }
+    fn begin(&self, process: &Process) {
+        if !process.is_running() || self.requested.replace(true) {
+            return;
+        }
+        process.terminate();
+        if self.grace.start_with(STOP_WAIT).is_err() {
+            // Fail closed if there is no timer; the pidfd watch still owns reap.
+            process.kill();
+        }
+    }
+    fn reaped(&self) {
+        self.grace.stop();
+        self.requested.set(false);
+    }
+}
+
 struct Component {
     this: Weak<Self>,
     ev: Weak<EventLoop>,
@@ -194,6 +231,7 @@ struct Component {
     terminal_subscription: RefCell<Option<Subscription>>,
     authority: RefCell<Option<SupervisedShellLease<ProtocolState>>>,
     process: Rc<Process>,
+    termination: ChildStop,
     timer: Rc<Timer>,
     started_at: Cell<Option<Instant>>,
     stopped: Cell<bool>,
@@ -232,6 +270,7 @@ impl Component {
             connections,
             terminal_subscription: RefCell::default(),
             authority: RefCell::default(),
+            termination: ChildStop::new(ev, &process),
             process,
             timer: Timer::new(ev),
             started_at: None.into(),
@@ -375,19 +414,8 @@ impl Component {
     fn reap_withdrawn_child(&self) {
         self.timer.stop();
         self.revoke_child(); // revoke before touching the original direct child
-        if !self.process.is_running() {
-            return; // its real finish callback owns the next retry
-        }
-        self.process.terminate();
-        // Keep the real finished callback. It advances the pending policy
-        // only after the original direct child's actual bounded reap; never
-        // start a replacement while this Process still owns it.
-        self.finish_stop();
-        if self.process.is_running() {
-            // Failure to reap the exact old child cannot authorize another
-            // one. Escalate only through the existing permanent stop path.
-            self.terminal_unified();
-        }
+        // The real finished callback alone advances the existing retry policy.
+        self.termination.begin(&self.process);
     }
 
     fn terminal_unified(&self) {
@@ -396,7 +424,6 @@ impl Component {
         }
         warn("Unable to continue lawn-shell on the original supervised native owner");
         self.begin_stop(); // authority first, then signal the exact child
-        self.finish_stop(); // the original bounded direct-child reap
     }
 
     fn start(&self) {
@@ -523,6 +550,7 @@ impl Component {
         Ok(())
     }
     fn ended(&self, code: i32, signal: bool) {
+        self.termination.reaped();
         self.revoke_child();
         let uptime = self.started_at.take();
         if self.stopped.get() {
@@ -567,12 +595,10 @@ impl Component {
         self.timer.stop();
         self.remove_unified_observer();
         self.revoke_child(); // revoke before signaling the child
-        self.process.on_finished(|_, _, _| {});
-        if self.process.is_running() {
-            self.process.terminate();
-        }
+        self.termination.begin(&self.process);
     }
-    fn finish_stop(&self) {
+    // Only at final compositor shutdown: the event loop may never dispatch again.
+    fn finish_shutdown(&self) {
         if !self.process.wait_for_finished(STOP_WAIT).unwrap_or(false) {
             let _ = self.process.kill();
             let _ = self.process.wait_for_finished(STOP_WAIT);
@@ -710,7 +736,7 @@ impl ExternalShell {
         if let Some(component) = self.component.take() {
             // Revoke the one exact direct child before bounded wait.
             component.begin_stop();
-            component.finish_stop();
+            component.finish_shutdown();
         }
     }
 }
@@ -730,6 +756,66 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn withdrawing_term_resistant_child_keeps_owner_turns_live_until_pidfd_reap() {
+        let ev = EventLoop::new().unwrap();
+        let process = Process::new(&ev);
+        let stop = Rc::new(ChildStop::new(&ev, &process));
+        let progressed = Rc::new(Cell::new(false));
+        let (on_stop, on_turn, weak_ev) = (stop.clone(), progressed.clone(), Rc::downgrade(&ev));
+        process.on_standard_output(move |process, _| {
+            // The child acknowledges only after it installed SIG_IGN.
+            on_stop.begin(process);
+            on_stop.begin(process); // duplicate withdrawal is idempotent
+            let marker = on_turn.clone();
+            weak_ev.upgrade().unwrap().post(move |_| marker.set(true));
+        });
+        let (weak_ev, on_reap) = (Rc::downgrade(&ev), stop.clone());
+        process.on_finished(move |_, code, signal| {
+            on_reap.reaped();
+            assert!(signal);
+            assert_eq!(code, libc::SIGKILL);
+            assert!(
+                progressed.get(),
+                "a posted owner turn must run before escalation"
+            );
+            weak_ev.upgrade().unwrap().quit(0);
+        });
+        process
+            .start(
+                "/bin/sh",
+                &["-c", "trap '' TERM; printf ready; exec sleep 20"],
+            )
+            .unwrap();
+        ev.start_timer(Duration::from_secs(5), false, |ev| ev.quit(1))
+            .unwrap();
+        assert_eq!(ev.run().unwrap(), 0);
+        assert!(!process.is_running());
+        assert!(!stop.requested.get());
+        assert!(!stop.grace.is_active());
+    }
+
+    #[test]
+    fn direct_child_that_accepts_term_is_reaped_and_cancels_escalation() {
+        let ev = EventLoop::new().unwrap();
+        let process = Process::new(&ev);
+        let stop = Rc::new(ChildStop::new(&ev, &process));
+        let (weak_ev, on_reap) = (Rc::downgrade(&ev), stop.clone());
+        process.on_finished(move |_, code, signal| {
+            on_reap.reaped();
+            assert!(signal);
+            assert_eq!(code, libc::SIGTERM);
+            weak_ev.upgrade().unwrap().quit(0);
+        });
+        process.start("/bin/sleep", &["20"]).unwrap();
+        stop.begin(&process);
+        ev.start_timer(Duration::from_secs(5), false, |ev| ev.quit(1))
+            .unwrap();
+        assert_eq!(ev.run().unwrap(), 0);
+        assert!(!stop.grace.is_active());
+        assert!(!stop.requested.get());
+    }
+
     #[test]
     fn normal_shell_requires_the_fixed_verified_installation() {
         let root = Temp(std::env::temp_dir().join(format!(

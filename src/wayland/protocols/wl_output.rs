@@ -374,7 +374,7 @@ impl OutputRegistry {
         resource: &wl_output::WlOutput,
     ) -> Option<OutputId> {
         let id = resource.data::<OutputData>()?.0;
-        self.output_name_from_resource(resource).map(|_| id)
+        self.active_binding(resource, id).map(|_| id)
     }
     pub(super) fn id_by_name(&self, name: &str) -> Option<OutputId> {
         self.0
@@ -385,7 +385,7 @@ impl OutputRegistry {
             .map(|(id, _)| *id)
     }
     /// Read-side identity proof: an ambiguous active name is not a mapping.
-    pub(super) fn unique_active_output(&self, name: &str) -> Option<(OutputId, Output)> {
+    fn unique_active(&self, name: &str) -> Option<(OutputId, Rc<OutputState>)> {
         let registry = self.0.borrow();
         let mut matching = registry
             .outputs
@@ -395,8 +395,14 @@ impl OutputRegistry {
         if matching.next().is_some() {
             return None;
         }
-        let metrics = output.metrics.borrow().clone();
-        Some((*id, metrics))
+        Some((*id, output.clone()))
+    }
+    pub(super) fn unique_active_output_id(&self, name: &str) -> Option<OutputId> {
+        self.unique_active(name).map(|(id, _)| id)
+    }
+    pub(super) fn unique_active_output(&self, name: &str) -> Option<(OutputId, Output)> {
+        let (id, output) = self.unique_active(name)?;
+        Some((id, output.metrics.borrow().clone()))
     }
     /// Notify only live mapping changes; color, membership and identical
     /// metric updates do not invalidate ordinary resting geometry.
@@ -420,8 +426,12 @@ impl OutputRegistry {
     ) -> lawn_toolkit::base::signal::Subscription {
         self.1.connect(f)
     }
-    pub fn output_name_from_resource(&self, resource: &wl_output::WlOutput) -> Option<String> {
-        let output = self.get(resource.data::<OutputData>()?.0)?;
+    fn active_binding(
+        &self,
+        resource: &wl_output::WlOutput,
+        id: OutputId,
+    ) -> Option<Rc<OutputState>> {
+        let output = self.get(id)?;
         if !output.active.get()
             || !output
                 .bindings
@@ -431,8 +441,11 @@ impl OutputRegistry {
         {
             return None;
         }
-        let name = output.metrics.borrow().name.clone();
-        Some(name)
+        Some(output)
+    }
+    pub fn output_name_from_resource(&self, resource: &wl_output::WlOutput) -> Option<String> {
+        let output = self.active_binding(resource, resource.data::<OutputData>()?.0)?;
+        Some(output.metrics.borrow().name.clone())
     }
     pub fn for_each_output_binding(
         &self,
@@ -470,6 +483,7 @@ impl OutputRegistry {
     }
     pub(super) fn clear(&self) {
         let outputs = std::mem::take(&mut self.0.borrow_mut().outputs);
+        let had_active = outputs.values().any(|output| output.active.get());
         // Source destroyState: retained color/capture references must become
         // inert even when the display is destroyed without individual output
         // withdrawals. Seal every output before notifying any observer.
@@ -487,6 +501,9 @@ impl OutputRegistry {
             .collect::<Vec<_>>();
         // Cancel outstanding removal timers and release bindings first.
         drop(outputs);
+        if had_active {
+            self.2.emit(());
+        }
         for capture in retired {
             capture.changed.emit(());
         }

@@ -183,6 +183,27 @@ pub(super) struct Intent {
     pub legacy_strength: Option<f64>,
 }
 #[derive(Clone, Copy)]
+pub(super) enum RefreshCause {
+    Observation,
+    ExplicitTransition,
+}
+
+impl Intent {
+    pub(super) fn apply(self, light: &NightLight, cause: RefreshCause) {
+        // Lifecycle and timer refreshes must not move the end of a ramp.
+        // A new SetNightLight command, however, supplies its own duration.
+        if light.target_color() == self.color
+            && !(matches!(cause, RefreshCause::ExplicitTransition) && light.is_animating())
+        {
+            return;
+        }
+        match self.legacy_strength {
+            Some(strength) => light.animate_to(strength, self.duration_ms),
+            None => light.animate_color_to(self.color, self.duration_ms),
+        }
+    }
+}
+#[derive(Clone, Copy)]
 struct Legacy {
     strength: f64,
     duration_ms: u32,
@@ -311,6 +332,68 @@ fn local_minute() -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_legacy_duration_replaces_ramp_but_observation_keeps_its_deadline() {
+        use std::time::Instant;
+        let main = crate::core::main_loop::MainLoop::new().unwrap();
+        let now = Rc::new(Cell::new(Instant::now()));
+        let applied = Rc::new(Cell::new(ColorTransform::default()));
+        let light = NightLight::with_clock(
+            main.event_loop(),
+            Rc::new({
+                let applied = applied.clone();
+                move |color| applied.set(color)
+            }),
+            Rc::new({
+                let now = now.clone();
+                move || now.get()
+            }),
+        );
+        let storage = std::env::temp_dir().join(format!(
+            "lawn-night-light-{}",
+            lawn_toolkit::base::uuid::Uuid::generate()
+        ));
+        let policy = NightLightPolicy::new(main.event_loop(), &storage.join("display.json"));
+        let advance = |ms| {
+            now.set(now.get() + Duration::from_millis(ms));
+            light.step_for_testing();
+        };
+        policy.legacy(1., 10_000);
+        policy
+            .intent()
+            .unwrap()
+            .apply(&light, RefreshCause::ExplicitTransition);
+        advance(2_500);
+        assert_eq!(light.strength(), 0.25);
+        policy.legacy(1., 1_000);
+        policy
+            .intent()
+            .unwrap()
+            .apply(&light, RefreshCause::ExplicitTransition);
+        advance(500);
+        assert_eq!(light.strength(), 0.625);
+        policy
+            .intent()
+            .unwrap()
+            .apply(&light, RefreshCause::Observation);
+        advance(500);
+        assert!(!light.is_animating());
+        assert_eq!(applied.get(), NightLight::transform_for(1.));
+
+        policy.legacy(0., 10_000);
+        policy
+            .intent()
+            .unwrap()
+            .apply(&light, RefreshCause::ExplicitTransition);
+        advance(2_500);
+        policy.legacy(0., 0);
+        policy
+            .intent()
+            .unwrap()
+            .apply(&light, RefreshCause::ExplicitTransition);
+        assert!(!light.is_animating());
+        assert!(applied.get().is_identity());
+    }
     #[test]
     fn local_intervals_wrap_and_include_only_start() {
         let mut c = NightLightConfig {

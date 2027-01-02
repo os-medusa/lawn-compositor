@@ -230,6 +230,48 @@ fn attach_publication(f: &Fixture) -> (GeometryPeer, Rc<RefCell<Vec<u64>>>, Subs
 }
 
 #[test]
+fn retained_geometry_checks_only_resample_on_source_change() {
+    let f = Fixture::new(false);
+    let (peer, events, _sub) = attach_publication(&f);
+    let revision = events.borrow()[0];
+    let owner = f.observation().0.upgrade().unwrap();
+    let samples = owner.geometry_samples.get();
+    for _ in 0..100 {
+        f.main.event_loop().dispatch().unwrap();
+        assert!(peer.service.retains_geometry_revision(revision));
+    }
+    assert_eq!(owner.geometry_samples.get(), samples);
+    // During a borrowed tree even a Ready revision cannot attest to an
+    // idle owner. A real reservation then invalidates the old receipt.
+    f.dispatcher
+        .mutate(|t| {
+            assert!(!peer.service.retains_geometry_revision(revision));
+            f.manager
+                .set_exclusive_zone(t, 42, ScreenEdge::Bottom, 20, "settled-B", false);
+        })
+        .unwrap();
+    assert!(!peer.service.retains_geometry_revision(revision));
+    f.main.event_loop().dispatch().unwrap();
+    let next = *events.borrow().last().unwrap();
+    assert!(next > revision);
+    assert!(peer.service.retains_geometry_revision(next));
+    assert!(!peer.service.retains_geometry_revision(revision));
+    assert_eq!(owner.geometry_samples.get(), samples + 1);
+    // Returning to exactly the old geometry never revives its revision.
+    f.dispatcher
+        .mutate(|t| f.manager.clear_exclusive_zone(t, 42))
+        .unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    assert!(!peer.service.retains_geometry_revision(revision));
+    assert!(!peer.service.retains_geometry_revision(next));
+    assert_eq!(owner.geometry_samples.get(), samples + 2);
+    let final_revision = *events.borrow().last().unwrap();
+    assert!(peer.service.retains_geometry_revision(final_revision));
+    f.outputs.clear();
+    assert!(!peer.service.retains_geometry_revision(final_revision));
+}
+
+#[test]
 fn geometry_publication_is_pure_coalesced_and_retries_only_pending_source() {
     let f = Fixture::new(false);
     let (peer, events, _subscription) = attach_publication(&f);

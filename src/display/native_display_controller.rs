@@ -27,7 +27,7 @@ use super::{
     native_wake_retry::NativeWakeRetry,
     night_light::NightLight,
     night_light_policy::{
-        NightLightChangeError, NightLightConfig, NightLightPolicy, NightLightState,
+        NightLightChangeError, NightLightConfig, NightLightPolicy, NightLightState, RefreshCause,
         STATUS_DEFERRED, STATUS_LEGACY, STATUS_NEUTRAL, STATUS_REQUESTED, STATUS_UNAVAILABLE,
     },
     night_light_temperature::NEUTRAL_KELVIN,
@@ -501,7 +501,7 @@ impl NativeDisplayController {
                     let weak = weak.clone();
                     move |_| {
                         if let Some(owner) = weak.upgrade() {
-                            owner.refresh_night_light();
+                            owner.refresh_night_light(RefreshCause::Observation);
                         }
                     }
                 });
@@ -582,7 +582,7 @@ impl NativeDisplayController {
                     if let Some(owner) = weak.upgrade() {
                         if let Some(schedule) = &owner.night_light_policy {
                             schedule.legacy(strength, duration);
-                            owner.refresh_night_light();
+                            owner.refresh_night_light(RefreshCause::ExplicitTransition);
                         } else {
                             owner.night_light.animate_to(strength, i64::from(duration));
                         }
@@ -1206,11 +1206,11 @@ impl NativeDisplayController {
                 if let Some(schedule) = &owner.night_light_policy {
                     schedule.posted.set(false);
                 }
-                owner.refresh_night_light();
+                owner.refresh_night_light(RefreshCause::Observation);
             }
         });
     }
-    fn refresh_night_light(self: &Rc<Self>) {
+    fn refresh_night_light(self: &Rc<Self>, cause: RefreshCause) {
         let Some(schedule) = &self.night_light_policy else {
             return;
         };
@@ -1234,14 +1234,7 @@ impl NativeDisplayController {
             && (!schedule.should_tick() || schedule.timer.is_active())
             && self.night_light_counts(schedule.requested.get()).0 != 0;
         if let Some(intent) = intent.filter(|_| eligible) {
-            if self.night_light.target_color() != intent.color {
-                if let Some(strength) = intent.legacy_strength {
-                    self.night_light.animate_to(strength, intent.duration_ms);
-                } else {
-                    self.night_light
-                        .animate_color_to(intent.color, intent.duration_ms);
-                }
-            }
+            intent.apply(&self.night_light, cause);
         } else {
             // A scheduled boundary or in-progress animation may encounter a
             // preview, secure transition or sleep. Keep the last *requested*
