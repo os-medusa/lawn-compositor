@@ -238,10 +238,20 @@ pub(super) struct NativeCommitWork<'a> {
     pub(super) fences: Vec<(u64, std::os::fd::BorrowedFd<'a>)>,
 }
 
-/// An exact set of queue prefixes. No layout traversal or dynamic sync flag
-/// can grant content application; only this private admission value can.
+/// An exact set of queue prefixes, including structural observations which
+/// do not consult acquire waits or state admission.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ReadyBatch(BTreeMap<SurfaceId, u64>);
+struct CommitPrefixes(BTreeMap<SurfaceId, u64>);
+
+/// A single-use publication proof from this hierarchy's current admission
+/// pass. Consume immediately, with no callback or intervening mutation.
+struct AdmittedBatch(CommitPrefixes);
+
+enum AdmissionBlocked {
+    Waiting,
+    Rejected,
+    Changed,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Placement {
@@ -1596,9 +1606,9 @@ impl SurfaceHierarchy {
     /// Prefix closure of immutable dependency cutoffs. Sequence strictly
     /// decreases along every edge. Use an iterative worklist: nested surface
     /// trees and many preceding CUs do not consume the call stack here.
-    fn dependency_prefixes(&self, roots: impl IntoIterator<Item = CuId>) -> ReadyBatch {
+    fn dependency_prefixes(&self, roots: impl IntoIterator<Item = CuId>) -> CommitPrefixes {
         let mut todo: Vec<_> = roots.into_iter().collect();
-        let mut batch = ReadyBatch::default();
+        let mut batch = CommitPrefixes::default();
         while let Some(target) = todo.pop() {
             let Some(s) = self.surfaces.get(&target.surface) else {
                 continue;
@@ -1704,7 +1714,7 @@ impl SurfaceHierarchy {
         children
     }
 
-    fn prune_applied_edges(&mut self, batch: &ReadyBatch) {
+    fn prune_applied_edges(&mut self, batch: &CommitPrefixes) {
         // A remaining capture can lose its endpoint only when the batch
         // consumes a surface that has ever been a child. Cancellation and
         // mode loss still project all edges at their own transition.
@@ -1893,8 +1903,8 @@ impl SurfaceHierarchy {
     /// A read-only virtual drain of ordinary DCU heads, with every fence
     /// hypothetically satisfied. This is only a structural support proof:
     /// the actual publisher still checks all constraints before applying.
-    fn structurally_supported(&self) -> ReadyBatch {
-        let mut supported = ReadyBatch::default();
+    fn structurally_supported(&self) -> CommitPrefixes {
+        let mut supported = CommitPrefixes::default();
         loop {
             let candidates = self.active_cus.iter().filter_map(|&id| {
                 let cutoff = supported.0.get(&id).copied().unwrap_or(0);
@@ -2331,7 +2341,7 @@ impl SurfaceHierarchy {
         }
     }
 
-    fn batch_ready(&mut self, batch: &ReadyBatch) -> bool {
+    fn batch_ready(&mut self, batch: &CommitPrefixes) -> bool {
         batch.0.iter().all(|(id, cutoff)| {
             self.surfaces.get_mut(id).is_some_and(|s| {
                 s.held
@@ -2442,33 +2452,51 @@ impl SurfaceHierarchy {
                 if rejected.contains(&candidate) {
                     continue;
                 }
-                let batch = self.dependency_prefixes([candidate]);
-                if batch.0.get(&candidate.surface) != Some(&candidate.sequence)
-                    || !self.batch_ready(&batch)
-                {
-                    continue;
+                match self.admit_candidate(candidate) {
+                    Err(AdmissionBlocked::Waiting) => continue,
+                    Err(AdmissionBlocked::Rejected) => {
+                        rejected.insert(candidate);
+                        continue;
+                    }
+                    Err(AdmissionBlocked::Changed) => {
+                        rejected.insert(candidate);
+                        advanced = true; // reconsider newly independent heads
+                        break;
+                    }
+                    Ok(batch) => {
+                        self.apply_batch(batch);
+                        rejected.clear();
+                        advanced = true;
+                        break;
+                    }
                 }
-                let valid = self.validate_batch(&batch);
-                if self.dependency_prefixes([candidate]) != batch {
-                    // A mutable validation observer may destroy a surface or
-                    // change mode. Do not publish a stale admitted batch.
-                    rejected.insert(candidate);
-                    advanced = true; // reconsider newly independent heads
-                    break;
-                }
-                if !valid {
-                    rejected.insert(candidate);
-                    continue;
-                }
-                self.apply_batch(batch);
-                rejected.clear();
-                advanced = true;
-                break;
             }
             if !advanced {
                 break;
             }
         }
+    }
+
+    /// Keep the complete existing check at the sole boundary between a
+    /// structural dependency selection and active-content publication.
+    fn admit_candidate(&mut self, candidate: CuId) -> Result<AdmittedBatch, AdmissionBlocked> {
+        let batch = self.dependency_prefixes([candidate]);
+        if batch.0.get(&candidate.surface) != Some(&candidate.sequence)
+            || !self.batch_ready(&batch)
+        {
+            return Err(AdmissionBlocked::Waiting);
+        }
+        let valid = self.validate_batch(&batch);
+        // A mutable validation observer may destroy a surface or change
+        // mode. Do not publish a stale dependency selection, even if the
+        // callback itself returned a positive state validation.
+        if self.dependency_prefixes([candidate]) != batch {
+            return Err(AdmissionBlocked::Changed);
+        }
+        if !valid {
+            return Err(AdmissionBlocked::Rejected);
+        }
+        Ok(AdmittedBatch(batch))
     }
 
     fn prefix_viewport_error(&self, id: SurfaceId, cutoff: u64) -> ViewportError {
@@ -2484,7 +2512,7 @@ impl SurfaceHierarchy {
         )
     }
 
-    fn validate_batch(&mut self, batch: &ReadyBatch) -> bool {
+    fn validate_batch(&mut self, batch: &CommitPrefixes) -> bool {
         for (&id, &cutoff) in &batch.0 {
             if !self.surfaces.contains_key(&id) {
                 return false;
@@ -2504,7 +2532,7 @@ impl SurfaceHierarchy {
         true
     }
 
-    fn apply_batch(&mut self, batch: ReadyBatch) {
+    fn apply_batch(&mut self, AdmittedBatch(batch): AdmittedBatch) {
         let mut repaint = batch.0.keys().any(|&id| self.effectively_visible(id));
         let mut notifications = Vec::new();
         let mut layout_changes = Vec::new();
