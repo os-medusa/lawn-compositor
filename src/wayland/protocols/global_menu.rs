@@ -2,7 +2,7 @@
 //! The Panel draws the UI. Application menu models remain the only action owners.
 use super::{
     ProtocolState,
-    layer_shell::PassiveShellAssociation,
+    layer_shell::ShellDataRole,
     unified_shell_role::{LEGACY_PANEL_OBSERVATION_VERSION, optional_panel_observation},
 };
 use crate::{
@@ -226,7 +226,7 @@ struct Source {
 enum BindingScope {
     Legacy,
     Scoped {
-        role: Weak<PassiveShellAssociation>,
+        role: Weak<ShellDataRole>,
         optional: bool,
         _retirement: Subscription,
     },
@@ -425,7 +425,7 @@ impl GlobalMenuRuntime {
     fn authorized(&self, client: &Client) -> bool {
         self.gate.is_supervised_shell(client, ShellComponent::Panel)
     }
-    fn scoped_current(&self, role: &PassiveShellAssociation, client: &Client) -> bool {
+    fn scoped_current(&self, role: &ShellDataRole, client: &Client) -> bool {
         self.admitted()
             && role
                 .panel_appearance_context(client, &self.session)
@@ -699,7 +699,7 @@ impl GlobalMenuRuntime {
     pub(super) fn bind_role(
         self: &Rc<Self>,
         client: &Client,
-        role: &Rc<PassiveShellAssociation>,
+        role: &Rc<ShellDataRole>,
         id: New<wire::CutefishGlobalMenuV1>,
         tree: &SurfaceDispatcher,
         init: &mut DataInit<'_, ProtocolState>,
@@ -710,7 +710,7 @@ impl GlobalMenuRuntime {
     fn bind_role_with(
         self: &Rc<Self>,
         client: &Client,
-        role: &Rc<PassiveShellAssociation>,
+        role: &Rc<ShellDataRole>,
         tree: &SurfaceDispatcher,
         create: impl FnOnce() -> wire::CutefishGlobalMenuV1,
     ) -> bool {
@@ -1064,7 +1064,7 @@ impl GlobalMenuRuntime {
 pub(super) fn bind_optional_role(
     state: &ProtocolState,
     client: &Client,
-    role: Option<Rc<PassiveShellAssociation>>,
+    role: Option<Rc<ShellDataRole>>,
     id: New<wire::CutefishGlobalMenuV1>,
     init: &mut DataInit<'_, ProtocolState>,
 ) {

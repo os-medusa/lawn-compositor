@@ -2,7 +2,7 @@
 //! remain untouched. No app-id, namespace or caller-provided surface IDs.
 use super::{
     ProtocolState,
-    layer_shell::{LayerSurface, PassiveShellAssociation},
+    layer_shell::{LayerSurface, ShellDataRole},
     wl_output::OutputId,
 };
 use crate::{
@@ -77,7 +77,7 @@ impl StatusHostRegistry {
     /// The canonical registry's actual WM/session and the original accepted
     /// Panel role must agree. A Unified connection alone is not a status SDK
     /// client or permission to place compositor-owned status items.
-    fn scoped_output(&self, role: &PassiveShellAssociation, client: &Client) -> Option<OutputId> {
+    fn scoped_output(&self, role: &ShellDataRole, client: &Client) -> Option<OutputId> {
         if self.stopped.get() {
             return None;
         }
@@ -221,7 +221,7 @@ enum HostScope {
         epoch: u64,
     },
     Passive {
-        role: Weak<PassiveShellAssociation>,
+        role: Weak<ShellDataRole>,
         output: OutputId,
     },
 }
@@ -274,7 +274,7 @@ impl StatusHost {
 
     fn new_passive(
         registry: &Rc<StatusHostRegistry>,
-        role: &Rc<PassiveShellAssociation>,
+        role: &Rc<ShellDataRole>,
         output: OutputId,
         resource: &host::LawnStatusHostV1,
     ) -> Rc<Self> {
@@ -655,7 +655,7 @@ impl ProtocolState {
     pub(super) fn bind_passive_status_host(
         &mut self,
         client: &Client,
-        role: Option<Rc<PassiveShellAssociation>>,
+        role: Option<Rc<ShellDataRole>>,
         resource: &host::LawnStatusHostV1,
     ) {
         let Some((registry, role)) = self.status_host_global.clone().zip(role) else {

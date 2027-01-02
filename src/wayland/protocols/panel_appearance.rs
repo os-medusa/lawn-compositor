@@ -2,7 +2,7 @@
 //! replacement snapshots make output teardown and lock transitions atomic.
 use super::{
     ProtocolState,
-    layer_shell::{LayerGeometryObservation, LayerGeometrySample, PassiveShellAssociation},
+    layer_shell::{LayerGeometryObservation, LayerGeometrySample, ShellDataRole},
     unified_shell_role::{LEGACY_PANEL_OBSERVATION_VERSION, optional_panel_observation},
 };
 use crate::{
@@ -74,7 +74,7 @@ impl LastPanelSnapshot {
     }
 }
 struct RoleAppearance {
-    role: Weak<PassiveShellAssociation>,
+    role: Weak<ShellDataRole>,
     resource: WlWeak<ResourceType>,
     version: u32,
     _retirement: Subscription,
@@ -165,7 +165,7 @@ impl PanelAppearanceRuntime {
     pub(super) fn bind_role(
         self: &Rc<Self>,
         client: &Client,
-        role: &Rc<PassiveShellAssociation>,
+        role: &Rc<ShellDataRole>,
         id: New<ResourceType>,
         init: &mut DataInit<'_, ProtocolState>,
     ) -> bool {
@@ -175,7 +175,7 @@ impl PanelAppearanceRuntime {
     fn bind_role_with(
         self: &Rc<Self>,
         client: &Client,
-        role: &Rc<PassiveShellAssociation>,
+        role: &Rc<ShellDataRole>,
         create: impl FnOnce() -> ResourceType,
     ) -> bool {
         if self.global.borrow().is_none()
@@ -437,7 +437,7 @@ impl PanelAppearanceRuntime {
 pub(super) fn bind_optional_role(
     state: &ProtocolState,
     client: &Client,
-    role: Option<Rc<PassiveShellAssociation>>,
+    role: Option<Rc<ShellDataRole>>,
     id: New<ResourceType>,
     init: &mut DataInit<'_, ProtocolState>,
 ) {

@@ -1,4 +1,4 @@
-use super::{ProtocolState, layer_shell::PassiveShellAssociation};
+use super::{ProtocolState, layer_shell::ShellDataRole};
 #[path = "dock_preview.rs"]
 mod dock_preview;
 #[path = "toplevel_task.rs"]
@@ -49,7 +49,7 @@ struct ClientBinding {
     scope: Option<ScopedDockList>,
 }
 struct ScopedDockList {
-    role: Weak<PassiveShellAssociation>,
+    role: Weak<ShellDataRole>,
     _retirement: Subscription,
 }
 // The issued handle keeps the exact list identity that announced it.
@@ -123,7 +123,7 @@ impl ForeignToplevelList {
             self.capture_authorized(c) && e.listed.get()
         }
     }
-    fn scoped_role_current(&self, client: &Client, role: &PassiveShellAssociation) -> bool {
+    fn scoped_role_current(&self, client: &Client, role: &ShellDataRole) -> bool {
         if self.global.borrow().is_none() || !self.tasks.enabled() {
             return false;
         }
@@ -235,11 +235,7 @@ impl ForeignToplevelList {
         valid.then_some(entry)
     }
 
-    fn current_scoped_list(
-        &self,
-        client: &Client,
-        role: &Rc<PassiveShellAssociation>,
-    ) -> Option<ObjectId> {
+    fn current_scoped_list(&self, client: &Client, role: &Rc<ShellDataRole>) -> Option<ObjectId> {
         let clients = self.clients.borrow();
         let mut lists = clients.iter().filter(|(_, binding)| {
             binding
@@ -323,7 +319,7 @@ impl ForeignToplevelList {
         }
     }
 
-    fn can_attach_scoped_list(&self, client: &Client, role: &Rc<PassiveShellAssociation>) -> bool {
+    fn can_attach_scoped_list(&self, client: &Client, role: &Rc<ShellDataRole>) -> bool {
         self.scoped_role_current(client, role)
             && !self.clients.borrow().values().any(|binding| {
                 binding
@@ -338,7 +334,7 @@ impl ForeignToplevelList {
         &self,
         client: &Client,
         resource: &list::ExtForeignToplevelListV1,
-        role: &Rc<PassiveShellAssociation>,
+        role: &Rc<ShellDataRole>,
     ) {
         self.refresh_scoped_lists();
         if !self.can_attach_scoped_list(client, role) {

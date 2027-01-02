@@ -79,7 +79,7 @@ pub(super) fn protected_family(w: &Window) -> bool {
 struct ScopedManagerData(u64);
 struct ScopedTaskData(u64);
 struct ScopedManager {
-    role: Weak<PassiveShellAssociation>,
+    role: Weak<ShellDataRole>,
     list: ObjectId,
 }
 struct ScopedTask {

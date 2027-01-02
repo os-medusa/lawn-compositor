@@ -1526,3 +1526,45 @@ fn settled_geometry_observes_actual_mapped_layer_reservation() {
     go.send(()).unwrap();
     worker.join().unwrap();
 }
+
+#[test]
+fn data_role_keeps_exact_identity_and_retires_once_without_root_authority() {
+    use super::unified_shell_role::protocol::{
+        lawn_dock_role_v1::LawnDockRoleV1, lawn_panel_role_v1::LawnPanelRoleV1,
+    };
+    use std::os::unix::net::UnixStream;
+
+    // Real distinct Wayland server resources, but no protocol peer traffic
+    // or admitted root. A resource identity by itself supplies no authority.
+    let f = Fixture::new(false);
+    let (server_socket, _client_socket) = UnixStream::pair().unwrap();
+    let client = f.server.insert_client(server_socket).unwrap();
+    let panel = client
+        .create_resource::<LawnPanelRoleV1, (), ProtocolState>(&f.server.handle(), 1, ())
+        .unwrap();
+    let dock = client
+        .create_resource::<LawnDockRoleV1, (), ProtocolState>(&f.server.handle(), 1, ())
+        .unwrap();
+    let role = ShellDataRole {
+        root: Weak::new(),
+        wire: RoleWire::Panel(panel.downgrade()),
+        retired: Cell::new(false),
+        role_retired: Signal::default(),
+    };
+    assert!(role.matches(&panel.id(), DataScope::PanelObservations));
+    assert!(!role.matches(&dock.id(), DataScope::PanelObservations));
+    assert!(!role.matches(&panel.id(), DataScope::DockInventory));
+    assert!(
+        role.current_root(&client, DataScope::PanelObservations)
+            .is_none()
+    );
+
+    let events = Rc::new(Cell::new(0));
+    let counted = events.clone();
+    let _subscription = role.on_role_retired(move |()| counted.set(counted.get() + 1));
+    role.retire();
+    role.retire();
+    assert_eq!(events.get(), 1);
+    assert!(!role.matches(&panel.id(), DataScope::PanelObservations));
+    assert!(role.panel_appearance_geometry().is_none());
+}

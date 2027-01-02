@@ -426,7 +426,7 @@ pub(super) struct PassiveShellAssociation {
     wire: RoleWire,
     lifecycle: u64,
     profile: SurfaceProfile,
-    data_scope: DataScope,
+    data_roles: RefCell<Vec<Rc<ShellDataRole>>>,
     resources: SurfaceResources,
     root: SurfaceId,
     root_resource: WlWeak<WlSurface>,
@@ -438,9 +438,66 @@ pub(super) struct PassiveShellAssociation {
     accepted: Cell<bool>,
     // Scoped children must not follow the same layer through a remap.
     accepted_window: RefCell<Weak<Window>>,
-    role_retired: Signal<()>,
     retired: Cell<bool>,
     retirement_queued: Cell<bool>,
+}
+
+/// A data subscription is an independent resource lifetime tied to one exact
+/// accepted root. Existing legacy roles use their typed wire for both the
+/// root and its single observation; downstream readers retain only this
+/// narrower owner, never an arbitrary surface placement capability.
+pub(super) struct ShellDataRole {
+    root: Weak<PassiveShellAssociation>,
+    wire: RoleWire,
+    retired: Cell<bool>,
+    role_retired: Signal<()>,
+}
+
+impl ShellDataRole {
+    fn new(root: &Rc<PassiveShellAssociation>, wire: RoleWire) -> Rc<Self> {
+        Rc::new(Self {
+            root: Rc::downgrade(root),
+            wire,
+            retired: Cell::new(false),
+            role_retired: Signal::default(),
+        })
+    }
+
+    fn scope(&self) -> DataScope {
+        self.wire.data_scope()
+    }
+
+    fn matches(&self, id: &ObjectId, scope: DataScope) -> bool {
+        !self.retired.get() && self.scope() == scope && self.wire.id() == *id
+    }
+
+    fn retire(&self) {
+        if !self.retired.replace(true) {
+            self.role_retired.emit(());
+        }
+    }
+
+    fn current_root(
+        &self,
+        client: &Client,
+        scope: DataScope,
+    ) -> Option<Rc<PassiveShellAssociation>> {
+        if self.retired.get() || self.scope() != scope || !self.wire.live(client) {
+            return None;
+        }
+        let root = self.root.upgrade()?;
+        if !root.accepted.get()
+            || !root.current_for_admission()
+            || !root
+                .data_roles
+                .borrow()
+                .iter()
+                .any(|role| std::ptr::eq(role.as_ref(), self))
+        {
+            return None;
+        }
+        Some(root)
+    }
 }
 
 impl PassiveShellSession {
@@ -979,7 +1036,12 @@ impl PassiveShellSession {
             .roots
             .borrow()
             .iter()
-            .find(|role| role.data_scope == scope && role.wire.id() == *id)
+            .find(|root| {
+                root.data_roles
+                    .borrow()
+                    .iter()
+                    .any(|role| role.matches(id, scope))
+            })
             .cloned();
         if let Some(role) = role {
             role.retire();
@@ -1076,14 +1138,19 @@ impl PassiveShellAssociation {
             });
         }
     }
+}
 
+impl ShellDataRole {
     pub(super) fn on_role_retired(&self, callback: impl Fn(()) + 'static) -> Subscription {
         self.role_retired.connect(callback)
     }
 
     pub(super) fn panel_appearance_geometry(&self) -> Option<LayerGeometryObservation> {
+        if self.retired.get() {
+            return None;
+        }
         Some(LayerGeometryObservation(
-            self.owner.upgrade()?.registry.clone(),
+            self.root.upgrade()?.owner.upgrade()?.registry.clone(),
         ))
     }
 
@@ -1094,29 +1161,23 @@ impl PassiveShellAssociation {
         client: &Client,
         session: &Rc<SessionController>,
     ) -> Option<(OutputId, Rc<WindowManager>)> {
-        if !self.accepted.get()
-            || self.data_scope != DataScope::PanelObservations
-            || !self.wire.live(client)
-            || !self.current_for_admission()
-        {
-            return None;
-        }
-        let owner = self.owner.upgrade()?;
+        let root = self.current_root(client, DataScope::PanelObservations)?;
+        let owner = root.owner.upgrade()?;
         if !Rc::ptr_eq(&owner.session.upgrade()?, session) {
             return None;
         }
         let registry = owner.registry.upgrade()?;
-        let layer = self.layer.borrow().upgrade()?;
-        let window = layer.current_mapped_window(self.root)?;
+        let layer = root.layer.borrow().upgrade()?;
+        let window = layer.current_mapped_window(root.root)?;
         let spec = layer.spec.get();
-        if !Rc::ptr_eq(&window, &self.accepted_window.borrow().upgrade()?)
+        if !Rc::ptr_eq(&window, &root.accepted_window.borrow().upgrade()?)
             || spec.zone != 0
             || spec.exclusive_keyboard
             || spec.anchors != 13
         {
             return None;
         }
-        Some((self.output, registry.manager.upgrade()?))
+        Some((root.output, registry.manager.upgrade()?))
     }
 
     /// Dock metadata uses the same accepted mapping and actual WM/session
@@ -1127,14 +1188,10 @@ impl PassiveShellAssociation {
         session: &Rc<SessionController>,
         windows: &Rc<WindowManager>,
     ) -> bool {
-        if !self.accepted.get()
-            || self.data_scope != DataScope::DockInventory
-            || !self.wire.live(client)
-            || !self.current_for_admission()
-        {
+        let Some(root) = self.current_root(client, DataScope::DockInventory) else {
             return false;
-        }
-        let Some(owner) = self.owner.upgrade() else {
+        };
+        let Some(owner) = root.owner.upgrade() else {
             return false;
         };
         if !owner
@@ -1149,19 +1206,21 @@ impl PassiveShellAssociation {
         {
             return false;
         }
-        let Some(layer) = self.layer.borrow().upgrade() else {
+        let Some(layer) = root.layer.borrow().upgrade() else {
             return false;
         };
         let spec = layer.spec.get();
         layer
-            .current_mapped_window(self.root)
-            .zip(self.accepted_window.borrow().upgrade())
+            .current_mapped_window(root.root)
+            .zip(root.accepted_window.borrow().upgrade())
             .is_some_and(|(mapped, accepted)| Rc::ptr_eq(&mapped, &accepted))
             && spec.zone == 0
             && !spec.exclusive_keyboard
             && matches!(spec.anchors, 14 | 2 | 7 | 4 | 11 | 8)
     }
+}
 
+impl PassiveShellAssociation {
     fn host_current(&self) -> bool {
         if self.retired.get() {
             return false;
@@ -1320,7 +1379,12 @@ impl PassiveShellRootOwner for PassiveShellAssociation {
     fn mark_retired(&self) {
         self.applied_passive.take();
         if !self.retired.replace(true) {
-            self.role_retired.emit(());
+            // Retire the independent observations before root destruction
+            // or any reentrant data-service callback.
+            let roles = self.data_roles.borrow().clone();
+            for role in roles {
+                role.retire();
+            }
             self.wire.revoked();
         }
     }
@@ -2618,25 +2682,24 @@ impl ProtocolState {
         }
     }
 
-    pub(super) fn panel_appearance_role(
-        &self,
-        id: &ObjectId,
-    ) -> Option<Rc<PassiveShellAssociation>> {
-        self.passive_shell_owner()?
-            .roots
-            .borrow()
-            .iter()
-            .find(|role| role.data_scope == DataScope::PanelObservations && role.wire.id() == *id)
-            .cloned()
+    fn shell_data_role(&self, id: &ObjectId, scope: DataScope) -> Option<Rc<ShellDataRole>> {
+        let owner = self.passive_shell_owner()?;
+        let roots = owner.roots.borrow();
+        roots.iter().find_map(|root| {
+            root.data_roles
+                .borrow()
+                .iter()
+                .find(|role| role.matches(id, scope))
+                .cloned()
+        })
     }
 
-    pub(super) fn dock_inventory_role(&self, id: &ObjectId) -> Option<Rc<PassiveShellAssociation>> {
-        self.passive_shell_owner()?
-            .roots
-            .borrow()
-            .iter()
-            .find(|role| role.data_scope == DataScope::DockInventory && role.wire.id() == *id)
-            .cloned()
+    pub(super) fn panel_appearance_role(&self, id: &ObjectId) -> Option<Rc<ShellDataRole>> {
+        self.shell_data_role(id, DataScope::PanelObservations)
+    }
+
+    pub(super) fn dock_inventory_role(&self, id: &ObjectId) -> Option<Rc<ShellDataRole>> {
+        self.shell_data_role(id, DataScope::DockInventory)
     }
 
     pub(super) fn retire_passive_shell_role(&self, id: &ObjectId, scope: DataScope) {
@@ -2698,7 +2761,11 @@ impl ProtocolState {
                 || !owner.placement_allows(&manager, lifecycle, profile.placement(), facts.output)
                 || owner.roots.borrow().iter().any(|role| {
                     role.profile == profile
-                        || role.data_scope == data_scope
+                        || role
+                            .data_roles
+                            .borrow()
+                            .iter()
+                            .any(|child| child.scope() == data_scope)
                         || role.root == facts.surface.root
                 })
             {
@@ -2710,7 +2777,7 @@ impl ProtocolState {
                 wire: wire.clone(),
                 lifecycle,
                 profile,
-                data_scope,
+                data_roles: Default::default(),
                 resources: self.surface_resources.clone(),
                 root: facts.surface.root,
                 root_resource: root.downgrade(),
@@ -2721,10 +2788,12 @@ impl ProtocolState {
                 applied_passive: Cell::new(None),
                 accepted: Cell::new(false),
                 accepted_window: Default::default(),
-                role_retired: Default::default(),
                 retired: Cell::new(false),
                 retirement_queued: Cell::new(false),
             });
+            role.data_roles
+                .borrow_mut()
+                .push(ShellDataRole::new(&role, wire.clone()));
             let erased: Rc<dyn PassiveShellRootOwner> = role.clone();
             if !role.host_current() || !tree.prepare_passive_shell_root(role.root, &erased) {
                 return None;

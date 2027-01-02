@@ -42,7 +42,7 @@ impl TaskRuntime {
         owner: &ForeignToplevelList,
         client: &Client,
         resource: &manager::LawnToplevelTaskManagerV1,
-        role: &Rc<PassiveShellAssociation>,
+        role: &Rc<ShellDataRole>,
     ) -> bool {
         if resource.version() != 3
             || resource.data::<ScopedManagerData>().map(|data| data.0) != Some(owner.id)
