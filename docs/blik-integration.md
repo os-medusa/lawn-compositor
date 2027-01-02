@@ -204,3 +204,28 @@ The real GBM render-node test exercises the typed ordinary native
 entrypoint and this rejection while keeping all KMS events simulated.
 This does not mean the full SceneOutputDrawHost session/startup, native
 physical presentation, or arbitrary client protocol has been qualified.
+
+### Quarter-turn geometry and whole-image sampling
+
+Blik core `31794cb473c494699a76663b8909028afa4abd82` adds a
+role-neutral device-space rectangular clip to affine image brushes.
+The Linux adapter integrates it at `557e7944b40158fb743dd5717a6c2ccd436f1873`.
+Lawn maps logical scene coordinates into target-local physical pixels
+using the same four quarter-turn conventions as the existing renderer.
+Output scale may be fractional when the viewport exactly matches the
+physical extent and all painted and clip edges are integral physical
+pixels. The texture path now maps continuous source texels through an
+affine brush, rather than an integer sprite tile clamped to the crop.
+Orthogonal flips, quarter-turn mappings and fractional texel crops
+retain full-image linear filtering and the same imported sample owners.
+
+The real offscreen Vulkan differential test compares 48 frames at
+scales 1 and 1.5, all four output rotations, negative/nonzero viewport
+origin and six full/cropped/rotated/mirrored texture mappings against
+the existing Vulkan renderer. All 20,736 pixels matched byte-for-byte
+on RADV. All six Blik compositor tests and 35 existing Vulkan renderer
+tests also passed, including the real GBM sampled scene and pool.
+The generic brush tests and Linux adapter tests passed (5 and 13).
+This is not general fractional physical-edge fidelity: sample-center
+ties, rounded/excluded clips, arbitrary geometry, letterboxed native
+content and non-exact viewport extents remain unqualified.

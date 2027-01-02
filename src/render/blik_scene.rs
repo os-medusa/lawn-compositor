@@ -19,8 +19,8 @@ use super::{
     vulkan_image::GuardedPixels,
 };
 use blik_runtime::{
-    Color as BlikColor, DisplayList, GpuTexture, Quad, Rect as BlikRect, SourceRect, SpriteKind,
-    TextureFactory, TextureSprite,
+    Color as BlikColor, DisplayList, GpuTexture, ImageBrushSprite, Quad, Rect as BlikRect,
+    SpriteKind, SpriteTransform, TextureFactory,
 };
 use lawn_toolkit::{
     base::{
@@ -124,7 +124,7 @@ impl BlikSceneRecorder {
     }
 
     /// Full-frame qualification only; no physical presentation token.
-    /// Start with exact unrotated SDR output geometry at integral scale.
+    /// Require an exact SDR viewport and qualified physical raster edges.
     pub fn begin(&mut self, context: OutputRenderContext) -> io::Result<()> {
         self.begin_mode(context, false)
     }
@@ -143,17 +143,21 @@ impl BlikSceneRecorder {
         let size = context.native_target_size;
         let scale = context.scale;
         let viewport = context.logical_viewport;
+        let (logical_width, logical_height) = if matches!(context.transform, 1 | 3) {
+            (viewport.height(), viewport.width())
+        } else {
+            (viewport.width(), viewport.height())
+        };
         if (!native && context.frame != 0)
-            || context.transform != 0
+            || !matches!(context.transform, 0..=3)
             || context.has_hdr_content
             || context.color_mode != OutputColorMode::Sdr
             || size.is_empty()
             || viewport.is_empty()
             || !scale.is_finite()
             || scale < 1.0
-            || scale.fract() != 0.0
-            || f64::from(viewport.width()) * scale != f64::from(size.width)
-            || f64::from(viewport.height()) * scale != f64::from(size.height)
+            || f64::from(logical_width) * scale != f64::from(size.width)
+            || f64::from(logical_height) * scale != f64::from(size.height)
             || (!context.native_content_rect.is_empty()
                 && context.native_content_rect != Rect::from(size))
         {
@@ -270,16 +274,29 @@ impl BlikSceneRecorder {
         true
     }
 
+    fn device_point(context: &OutputRenderContext, logical: PointF) -> PointF {
+        let origin = context.logical_viewport.top_left();
+        let x = (logical.x - f64::from(origin.x)) * context.scale;
+        let y = (logical.y - f64::from(origin.y)) * context.scale;
+        let w = f64::from(context.native_target_size.width);
+        let h = f64::from(context.native_target_size.height);
+        match context.transform {
+            1 => PointF::new(y, h - x),
+            2 => PointF::new(w - x, h - y),
+            3 => PointF::new(w - y, x),
+            _ => PointF::new(x, y),
+        }
+    }
+
     fn device_rect(&mut self, logical: RectF) -> Option<BlikRect> {
         let context = self.context.as_ref()?;
-        let origin = context.logical_viewport.top_left();
-        let scale = context.scale;
-        let edges = [
-            (logical.left() - f64::from(origin.x)) * scale,
-            (logical.top() - f64::from(origin.y)) * scale,
-            (logical.right() - f64::from(origin.x)) * scale,
-            (logical.bottom() - f64::from(origin.y)) * scale,
-        ];
+        let a = Self::device_point(context, logical.top_left());
+        let b = Self::device_point(context, logical.bottom_right());
+        if [a.x, a.y, b.x, b.y].iter().any(|v| !v.is_finite()) {
+            self.fail("nonfinite Blik raster edge");
+            return None;
+        }
+        let edges = [a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)];
         // Do not silently change the existing fractional-edge raster rules.
         // Require exact representable device-pixel edges for this slice.
         if edges
@@ -359,53 +376,81 @@ impl BlikSceneRecorder {
             self.fail("unsupported Blik texture/alpha semantics");
             return;
         }
-        // Source Rect accepts integer positive texel spans. Flips, rotations
-        // and fractional crops must be ported with exact sampling parity.
-        if mapping.m12() != 0. || mapping.m21() != 0. || mapping.m11() <= 0. || mapping.m22() <= 0.
-        {
+        // A Wayland buffer transform and viewport crop define an axis
+        // permutation in normalized texture coordinates. Sample the *whole*
+        // image, not a clamped atlas tile, preserving linear filter neighbors.
+        let diagonal = mapping.m12() == 0.
+            && mapping.m21() == 0.
+            && mapping.m11() != 0.
+            && mapping.m22() != 0.;
+        let swapped = mapping.m11() == 0.
+            && mapping.m22() == 0.
+            && mapping.m12() != 0.
+            && mapping.m21() != 0.;
+        if !diagonal && !swapped {
             self.fail("unsupported Blik texture mapping");
             return;
         }
         let w = f64::from(texture.size().width);
         let h = f64::from(texture.size().height);
-        let texels = [
-            mapping.dx() * w,
-            mapping.dy() * h,
-            mapping.m11() * w,
-            mapping.m22() * h,
-        ];
-        if texels
-            .iter()
-            .any(|&v| !v.is_finite() || v < 0. || v.fract() != 0. || v > u32::MAX as f64)
-            || texels[2] == 0.
-            || texels[3] == 0.
-            || texels[0] + texels[2] > w
-            || texels[1] + texels[3] > h
-        {
-            self.fail("invalid or fractional Blik texture crop");
+        let texel = |x, y| {
+            let p = mapping.map(PointF::new(x, y));
+            PointF::new(p.x * w, p.y * h)
+        };
+        let [s0, s1, s2, s3] = [texel(0., 0.), texel(1., 0.), texel(0., 1.), texel(1., 1.)];
+        if [s0, s1, s2, s3].iter().any(|p| {
+            !p.x.is_finite() || !p.y.is_finite() || p.x < 0. || p.y < 0. || p.x > w || p.y > h
+        }) {
+            self.fail("invalid Blik texture crop");
             return;
         }
-        let Some(bounds) = self.device_rect(target) else {
+        let Some(_) = self.device_rect(target) else {
             return;
         };
         let Some(clip) = self.device_clip() else {
             return;
         };
-        let sprite = TextureSprite::new(gpu, bounds)
-            .with_source(SourceRect::new(
-                texels[0] as u32,
-                texels[1] as u32,
-                texels[2] as u32,
-                texels[3] as u32,
-            ))
-            .with_clip(clip)
-            .with_tint(BlikColor::rgba(1., 1., 1., alpha));
+        let context = self.context.as_ref().unwrap();
+        let d0 = Self::device_point(context, target.top_left());
+        let d1 = Self::device_point(context, target.top_right());
+        let d2 = Self::device_point(context, target.bottom_left());
+        let sx = s1 - s0;
+        let sy = s2 - s0;
+        let dx = d1 - d0;
+        let dy = d2 - d0;
+        let det = sx.x * sy.y - sx.y * sy.x;
+        let a = (dx.x * sy.y - dy.x * sx.y) / det;
+        let b = (dy.x * sx.x - dx.x * sy.x) / det;
+        let c = (dx.y * sy.y - dy.y * sx.y) / det;
+        let d = (dy.y * sx.x - dx.y * sy.x) / det;
+        let tx = d0.x - a * s0.x - b * s0.y;
+        let ty = d0.y - c * s0.x - d * s0.y;
+        let texel_bounds = BlikRect::new(
+            s0.x.min(s3.x) as f32,
+            s0.y.min(s3.y) as f32,
+            (s0.x - s3.x).abs() as f32,
+            (s0.y - s3.y).abs() as f32,
+        );
+        let sprite = ImageBrushSprite::new(
+            gpu,
+            texel_bounds,
+            SpriteTransform::new(
+                [[a as f32, b as f32], [c as f32, d as f32]],
+                [tx as f32, ty as f32],
+            ),
+        )
+        .with_clip(clip)
+        .with_tint(BlikColor::rgba(1., 1., 1., alpha));
+        if sprite.validate().is_err() {
+            self.fail("invalid Blik affine brush");
+            return;
+        }
         if self.list.as_ref().unwrap().draws.len() >= MAX_RECORDED_DRAWS {
             self.fail("Blik recording draw budget");
             return;
         }
         self.paint_started = true;
-        self.list.as_mut().unwrap().push_texture(sprite);
+        self.list.as_mut().unwrap().push_image_brush(sprite);
         if let Some(imported) = texture.downcast_ref::<BlikImportedTexture>() {
             self.samples.mark_drawn(imported);
         }
@@ -803,5 +848,120 @@ impl crate::backend::drm::scene_output_host::NativeFrameRenderer for BlikSceneRe
     fn before_target_finish(&mut self) -> crate::backend::drm::scene_output_host::DrawCompletion {
         // Actual proof comes from the issuing target, never an inferred mark.
         Default::default()
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    use crate::render::{
+        renderer::MappedRect, vulkan_device::VulkanDevice, vulkan_image::VulkanTarget,
+        vulkan_renderer::VulkanRenderer,
+    };
+    use blik_runtime::OffscreenRenderer;
+
+    #[test]
+    #[ignore = "requires Vulkan ICD; offscreen only"]
+    fn rotated_scaled_cropped_brushes_match_legacy_vulkan() {
+        let size = Size::new(24, 18);
+        let mut blik = OffscreenRenderer::new(24, 18).unwrap();
+        let atlas = blik.create_atlas(1, 1, 1).unwrap();
+        let mut recorder = BlikSceneRecorder::new(blik.texture_factory());
+        let device = VulkanDevice::open_offscreen().unwrap();
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut legacy = VulkanRenderer::new(device).unwrap();
+        let pixels: Vec<u8> = (0..4)
+            .flat_map(|y| (0..4).flat_map(move |x| [x * 48 + 10, y * 48 + 20, (x + y) * 30, 255]))
+            .collect();
+        let source = Size::new(4, 4);
+        let mappings = [
+            AffineTransform::default(),
+            AffineTransform::new(-1., 0., 0., 1., 1., 0.),
+            AffineTransform::new(0., 1., -1., 0., 1., 0.),
+            AffineTransform::new(0., -1., 1., 0., 0., 1.),
+            // Fractional texel crop with asymmetric offsets.
+            AffineTransform::new(0.625, 0., 0., 0.5, 0.125, 0.1875),
+            AffineTransform::new(0., -0.5, -0.625, 0., 0.75, 0.6875),
+        ];
+        let black = Color {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        };
+        let white = Color {
+            r: 1.,
+            g: 1.,
+            b: 1.,
+            a: 1.,
+        };
+        let mut max_diff = 0u8;
+        for scale in [1., 1.5] {
+            for transform in 0..4 {
+                let (w, h) = if transform % 2 == 0 {
+                    (24., 18.)
+                } else {
+                    (18., 24.)
+                };
+                let context = OutputRenderContext {
+                    logical_viewport: Rect::new(-12, 20, (w / scale) as i32, (h / scale) as i32),
+                    native_target_size: size,
+                    native_content_rect: Rect::from(size),
+                    scale,
+                    transform,
+                    ..Default::default()
+                };
+                for mapping in &mappings {
+                    legacy.set_output_context(context.clone());
+                    assert!(legacy.begin_frame(target.clone()));
+                    recorder.begin(context.clone()).unwrap();
+                    let a = recorder
+                        .create_owned_texture(source, &pixels, 16, PixelFormat::Rgba8888)
+                        .unwrap();
+                    let b = legacy
+                        .create_owned_texture(source, &pixels, 16, PixelFormat::Rgba8888)
+                        .unwrap();
+                    let mapped = MappedRect {
+                        target: RectF::new(-10., 22., 8., 8.),
+                        mapping: mapping.clone(),
+                    };
+                    for (renderer, texture) in [
+                        (&mut recorder as &mut dyn Renderer, a.as_ref()),
+                        (&mut legacy as &mut dyn Renderer, b.as_ref()),
+                    ] {
+                        renderer.clear(black);
+                        renderer.fill_rect(Rect::new(-12, 20, 2, 2), white);
+                        renderer.draw_texture_mapped_rects(
+                            texture,
+                            std::slice::from_ref(&mapped),
+                            1.,
+                        );
+                    }
+                    let list = recorder.finish().unwrap();
+                    let actual = blik.render_display_list(&list, &atlas).unwrap();
+                    let expected = legacy.finish_frame_readback().unwrap();
+                    for y in 0..18 {
+                        for x in 0..24 {
+                            let [a, r, g, b] = expected.pixel(x, y).to_be_bytes();
+                            let offset = (y * 24 + x) as usize * 4;
+                            for (channel, (p, q)) in actual[offset..offset + 4]
+                                .iter()
+                                .copied()
+                                .zip([r, g, b, a])
+                                .enumerate()
+                            {
+                                let diff = p.abs_diff(q);
+                                max_diff = max_diff.max(diff);
+                                assert!(
+                                    diff <= 1,
+                                    "scale {scale}, rotation {transform}, {mapping:?}, {x},{y} channel {channel}: {p} vs {q}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("48 offscreen comparisons, 20736 pixels, max channel delta {max_diff}");
     }
 }
